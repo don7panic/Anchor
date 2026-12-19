@@ -1,0 +1,832 @@
+// @vitest-environment happy-dom
+import type {
+  EvidenceRecord,
+  ReportBundle,
+  ResearchMode,
+  SessionTurn,
+  SkillSummary,
+  WorkbenchEvent,
+} from "@anchor/shared";
+import { WORKBENCH_SCHEMA_VERSION } from "@anchor/shared";
+import { mount } from "@vue/test-utils";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { nextTick } from "vue";
+import App from "../src/App.vue";
+import ChatComposer, { type ChatComposerSubmitPayload } from "../src/components/ChatComposer.vue";
+import ConversationTurn from "../src/components/ConversationTurn.vue";
+import SpecialistActivityCard from "../src/components/SpecialistActivityCard.vue";
+import {
+  type BridgeWebSocket,
+  type SpecialistActivityState,
+  type TurnStreamState,
+  type WebSocketConstructor,
+  resetBridgeClient,
+  useBridgeClient,
+} from "../src/composables/useBridgeClient.js";
+
+const ALL_16_SKILLS: SkillSummary[] = [
+  {
+    id: "company-snapshot",
+    name: "Company Snapshot",
+    group: "Companies",
+    description: "Quick company price, valuation, and financials snapshot.",
+    recommendedTools: ["yahoo_quote", "sec_company_facts"],
+  },
+  {
+    id: "earnings-preview",
+    name: "Earnings Preview",
+    group: "Companies",
+    description: "Pre-earnings checklist for upcoming quarterly report.",
+    recommendedTools: ["sec_company_facts", "sec_filings"],
+  },
+  {
+    id: "earnings-review",
+    name: "Earnings Review",
+    group: "Companies",
+    description: "Post-earnings analysis of revenue, margins, EPS, and cash flow.",
+    recommendedTools: ["sec_company_facts", "sec_filings"],
+  },
+  {
+    id: "filing-review",
+    name: "Filing Review",
+    group: "Companies",
+    description: "Deep dive into SEC 10-K / 10-Q / 8-K filings.",
+    recommendedTools: ["sec_filings", "sec_company_facts"],
+  },
+  {
+    id: "full-analysis",
+    name: "Full Analysis",
+    group: "Companies",
+    description: "Comprehensive multi-discipline company analysis.",
+    recommendedTools: ["yahoo_quote", "sec_company_facts", "quant_dcf"],
+  },
+  {
+    id: "dcf-valuation",
+    name: "DCF Valuation",
+    group: "Valuation",
+    description: "Intrinsic value model using discounted cash flows and WACC.",
+    recommendedTools: ["quant_dcf", "sec_company_facts"],
+  },
+  {
+    id: "relative-valuation",
+    name: "Relative Valuation",
+    group: "Valuation",
+    description: "Peer multiples comparison and implied valuation.",
+    recommendedTools: ["yahoo_quote", "quant_screen"],
+  },
+  {
+    id: "scenario-analysis",
+    name: "Scenario Analysis",
+    group: "Valuation",
+    description: "Bull, base, and bear case modeling with signposts.",
+    recommendedTools: ["quant_dcf", "quant_calc"],
+  },
+  {
+    id: "macro-outlook",
+    name: "Macro Outlook",
+    group: "Markets",
+    description: "Treasury yields, credit spreads, indices, and cross-asset correlations.",
+    recommendedTools: ["yahoo_price_history", "quant_correlation"],
+  },
+  {
+    id: "market-brief",
+    name: "Market Brief",
+    group: "Markets",
+    description: "Latest session market brief covering major equity indices.",
+    recommendedTools: ["yahoo_quote", "quant_series"],
+  },
+  {
+    id: "performance-comparison",
+    name: "Performance Comparison",
+    group: "Markets",
+    description: "Side-by-side comparison of 2 to 5 instruments.",
+    recommendedTools: ["quant_series", "quant_risk"],
+  },
+  {
+    id: "sector-review",
+    name: "Sector Review",
+    group: "Markets",
+    description: "Analysis of one market sector over a window.",
+    recommendedTools: ["quant_indicators", "quant_screen"],
+  },
+  {
+    id: "technical-analysis",
+    name: "Technical Analysis",
+    group: "Markets",
+    description: "Price trend, momentum, and volatility bands via technical indicators.",
+    recommendedTools: ["yahoo_price_history", "quant_indicators"],
+  },
+  {
+    id: "portfolio-review",
+    name: "Portfolio Review",
+    group: "Risk",
+    description: "Multi-holding portfolio risk, correlation, and weight optimization.",
+    recommendedTools: ["quant_portfolio_risk", "quant_optimize_portfolio"],
+  },
+  {
+    id: "risk-assessment",
+    name: "Risk Assessment",
+    group: "Risk",
+    description: "Downside risk, deepest drawdown, and 1-day VaR/ES.",
+    recommendedTools: ["quant_risk", "sec_company_facts"],
+  },
+  {
+    id: "thesis-review",
+    name: "Thesis Review",
+    group: "Risk",
+    description: "Structured devil's advocate challenge to an investment thesis.",
+    recommendedTools: ["sec_filings", "quant_calc"],
+  },
+];
+
+function makeEvidence(overrides: Partial<EvidenceRecord>): EvidenceRecord {
+  return {
+    evidenceId: "ev_11111111",
+    sessionId: "sess_conv_1",
+    kind: "data",
+    source: "SEC EDGAR",
+    title: "AAPL FY2025 10-K",
+    url: "https://www.sec.gov/Archives/edgar/data/320193/aapl-10k.htm",
+    asOf: "2026-12-19T10:00:00Z",
+    summary: "Annual revenue grew to $400B.",
+    rawPayload: { revenue: 400_000_000_000 },
+    contentHash: "hash_1111",
+    createdAt: "2026-12-19T10:00:00Z",
+    ...overrides,
+  };
+}
+
+function makeTurn(overrides: Partial<SessionTurn> = {}): SessionTurn {
+  return {
+    id: "turn_1",
+    sessionId: "sess_conv_1",
+    turnIndex: 1,
+    prompt: "分析 AAPL 估值",
+    mode: "auto",
+    agentId: "agy",
+    skillId: "full-analysis",
+    status: "RUNNING",
+    report: null,
+    createdAt: "2026-12-19T10:00:00Z",
+    completedAt: null,
+    ...overrides,
+  };
+}
+
+describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
+  const mountedWrappers: Array<{ unmount: () => void }> = [];
+
+  afterEach(() => {
+    while (mountedWrappers.length > 0) {
+      mountedWrappers.pop()?.unmount();
+    }
+    resetBridgeClient();
+    document.body.innerHTML = "";
+    vi.restoreAllMocks();
+  });
+
+  it("TC-P2-WEB-02: ChatComposer '/' opens 16 Skills in 4 groups, filters, mounts removable chip, toggles Auto/Plan and engine", async () => {
+    const submitted: ChatComposerSubmitPayload[] = [];
+    let cancelled = false;
+
+    const wrapper = mount(ChatComposer, {
+      props: {
+        modelValue: "",
+        skillId: null,
+        mode: "auto" as ResearchMode,
+        agentId: "agy",
+        skills: ALL_16_SKILLS,
+        agentOptions: [
+          { id: "agy", label: "agy", available: true },
+          { id: "codex", label: "codex", available: true },
+        ],
+        "onUpdate:modelValue": (val: string) => wrapper.setProps({ modelValue: val }),
+        "onUpdate:skillId": (val: string | null) => wrapper.setProps({ skillId: val }),
+        "onUpdate:mode": (val: ResearchMode) => wrapper.setProps({ mode: val }),
+        "onUpdate:agentId": (val: string) => wrapper.setProps({ agentId: val }),
+        onSubmit: (payload: ChatComposerSubmitPayload) => submitted.push(payload),
+        onCancel: () => {
+          cancelled = true;
+        },
+      },
+    });
+    mountedWrappers.push(wrapper);
+
+    const textarea = wrapper.find('[data-testid="research-prompt-input"]');
+
+    // Type "/" -> popover shows all 16 skills across 4 groups
+    await textarea.setValue("/");
+    await nextTick();
+
+    const popover = wrapper.find('[data-testid="skill-slash-popover"]');
+    expect(popover.exists()).toBe(true);
+    expect(wrapper.find('[data-testid="skill-group-Companies"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="skill-group-Valuation"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="skill-group-Markets"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="skill-group-Risk"]').exists()).toBe(true);
+    expect(wrapper.findAll('[role="option"]').length).toBe(16);
+
+    // Filter by keyword "dcf" -> matches dcf-valuation
+    await textarea.setValue("/dcf");
+    await nextTick();
+    const filteredOptions = wrapper.findAll('[role="option"]');
+    expect(filteredOptions.length).toBe(1);
+    expect(wrapper.find('[data-testid="skill-option-dcf-valuation"]').exists()).toBe(true);
+
+    // Press Enter to select highlighted skill
+    await textarea.trigger("keydown", { key: "Enter" });
+    await nextTick();
+
+    expect(wrapper.find('[data-testid="skill-slash-popover"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="selected-skill-chip"]').text()).toContain("/dcf-valuation");
+
+    // Remove chip and verify
+    await wrapper.find('[data-testid="clear-skill-btn"]').trigger("click");
+    await nextTick();
+    expect(wrapper.find('[data-testid="selected-skill-chip"]').exists()).toBe(false);
+
+    // Open via trigger button and select with mouse
+    await wrapper.find('[data-testid="skill-slash-trigger"]').trigger("click");
+    await nextTick();
+    expect(wrapper.findAll('[role="option"]').length).toBe(16);
+    await wrapper.find('[data-testid="skill-option-portfolio-review"]').trigger("mousedown");
+    await nextTick();
+    expect(wrapper.find('[data-testid="selected-skill-chip"]').text()).toContain(
+      "/portfolio-review",
+    );
+
+    // Toggle Plan mode and select Codex engine
+    await wrapper.find('[data-testid="mode-toggle-plan"]').trigger("click");
+    await wrapper.find('[data-testid="research-agent-select"]').setValue("codex");
+    await nextTick();
+
+    const agentSelectText = wrapper.find('[data-testid="research-agent-select"]').text();
+    expect(agentSelectText).toContain("Antigravity");
+    expect(agentSelectText).toContain("Codex");
+
+    // Shift+Enter should NOT submit; plain Enter submits
+    await textarea.setValue("请先制定组合风险评估计划");
+    await textarea.trigger("keydown", { key: "Enter", shiftKey: true });
+    expect(submitted.length).toBe(0);
+
+    await textarea.trigger("keydown", { key: "Enter", shiftKey: false });
+    expect(submitted).toEqual([
+      {
+        prompt: "请先制定组合风险评估计划",
+        mode: "plan",
+        agentId: "codex",
+        skillId: "portfolio-review",
+      },
+    ]);
+
+    // While running: submit disabled and cancel button emits cancel
+    await wrapper.setProps({ isRunning: true });
+    await nextTick();
+    expect(
+      (wrapper.find('[data-testid="start-research-btn"]').element as HTMLButtonElement).disabled,
+    ).toBe(true);
+    const stopBtn = wrapper.find('[data-testid="cancel-session-btn"]');
+    expect(stopBtn.exists()).toBe(true);
+    expect(stopBtn.text()).toContain("停止分析");
+    await stopBtn.trigger("click");
+    expect(cancelled).toBe(true);
+    expect(wrapper.text()).not.toMatch(/\b(ACP|MCP|stdio|JSON-RPC|Streamable HTTP)\b/i);
+  });
+
+  it("TC-P2-WEB-03: SpecialistActivityCard renders queued/running/completed/failed states and emits viewEvidence", async () => {
+    const viewCalls: Array<{ evidenceId: string; specialist: SpecialistActivityState }> = [];
+
+    const queuedCard = mount(SpecialistActivityCard, {
+      props: {
+        specialist: {
+          subRunId: "sub_1",
+          agent: "macro",
+          label: "宏观策略研究",
+          brief: "分析美债收益率走势",
+          status: "queued",
+          seq: 1,
+          updatedAt: "2026-12-19T10:00:00Z",
+        },
+      },
+    });
+    mountedWrappers.push(queuedCard);
+    expect(queuedCard.find('[data-testid="specialist-status-badge"]').text()).toBe("排队中");
+    expect(queuedCard.text()).toContain("宏观策略");
+    expect(queuedCard.find('[data-testid="view-specialist-report-btn"]').exists()).toBe(false);
+
+    const runningCard = mount(SpecialistActivityCard, {
+      props: {
+        specialist: {
+          subRunId: "sub_2",
+          agent: "quant",
+          label: "量化与技术研究",
+          brief: "计算年化波动率与最大回撤",
+          status: "running",
+          seq: 2,
+          updatedAt: "2026-12-19T10:00:05Z",
+        },
+      },
+    });
+    mountedWrappers.push(runningCard);
+    expect(runningCard.find('[data-testid="specialist-status-badge"]').text()).toBe("分析中");
+    expect(runningCard.text()).toContain("量化技术");
+
+    const completedCard = mount(SpecialistActivityCard, {
+      props: {
+        specialist: {
+          subRunId: "sub_3",
+          agent: "equity",
+          label: "权益基本面研究",
+          brief: "完成 AAPL 10-K 营收与现金流折现核查",
+          status: "completed",
+          evidenceId: "ev_abcd1234",
+          durationMs: 1500,
+          seq: 3,
+          updatedAt: "2026-12-19T10:00:10Z",
+        },
+      },
+      attrs: {
+        onViewEvidence: (evidenceId: string, specialist: SpecialistActivityState) => {
+          viewCalls.push({ evidenceId, specialist });
+        },
+      },
+    });
+    mountedWrappers.push(completedCard);
+    expect(completedCard.find('[data-testid="specialist-status-badge"]').text()).toBe("已完成");
+    expect(completedCard.text()).toContain("1.5 s");
+    const viewBtn = completedCard.find('[data-testid="view-specialist-report-btn"]');
+    expect(viewBtn.exists()).toBe(true);
+    expect(viewBtn.text()).toContain("查看专家报告");
+    expect(viewBtn.text()).toContain("ev_abcd1234");
+    await viewBtn.trigger("click");
+    expect(viewCalls.length).toBe(1);
+    expect(viewCalls[0]?.evidenceId).toBe("ev_abcd1234");
+
+    const failedCard = mount(SpecialistActivityCard, {
+      props: {
+        specialist: {
+          subRunId: "sub_4",
+          agent: "risk",
+          label: "风险评估",
+          brief: "计算 1-day VaR",
+          status: "failed",
+          error: "数据源超时",
+          seq: 4,
+          updatedAt: "2026-12-19T10:00:15Z",
+        },
+      },
+    });
+    mountedWrappers.push(failedCard);
+    expect(failedCard.find('[data-testid="specialist-status-badge"]').text()).toBe("失败");
+    expect(failedCard.find('[data-testid="specialist-error"]').text()).toContain("数据源超时");
+  });
+
+  it("TC-P2-WEB-03: ConversationTurn expands process while running, auto-collapses on completion, and renders Plan execute button", async () => {
+    const executedPlans: SessionTurn[] = [];
+    const stream: TurnStreamState = {
+      rawTrace: "",
+      thoughtTrace: "",
+      toolCalls: [
+        {
+          seq: 1,
+          turnId: "turn_plan_1",
+          toolName: "yahoo_quote",
+          status: "succeeded",
+          timestamp: "2026-12-19T10:00:01Z",
+        },
+      ],
+      deniedTools: [],
+      specialistRuns: [
+        {
+          subRunId: "sub_eq",
+          agent: "equity",
+          label: "权益基本面研究",
+          brief: "核查营收增速",
+          status: "completed",
+          evidenceId: "ev_99998888",
+          durationMs: 900,
+          seq: 2,
+          updatedAt: "2026-12-19T10:00:02Z",
+        },
+      ],
+      runError: null,
+    };
+
+    const events: WorkbenchEvent[] = [
+      {
+        seq: 1,
+        sessionId: "sess_conv_1",
+        turnId: "turn_plan_1",
+        timestamp: "2026-12-19T10:00:01Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "tool.called",
+        toolName: "yahoo_quote",
+        status: "succeeded",
+      },
+    ];
+
+    const wrapper = mount(ConversationTurn, {
+      props: {
+        turn: makeTurn({
+          id: "turn_plan_1",
+          mode: "plan",
+          status: "RUNNING",
+          skillId: "dcf-valuation",
+          prompt: "制定 AAPL DCF 研究计划",
+        }),
+        stream,
+        events,
+        ticker: "AAPL",
+        isLatestTurn: true,
+        isSessionRunning: true,
+        onExecutePlan: (turn: SessionTurn) => executedPlans.push(turn),
+      },
+    });
+    mountedWrappers.push(wrapper);
+
+    // User bubble shows mode badge & skill chip
+    expect(wrapper.find('[data-testid="turn-mode-badge"]').text()).toContain("计划模式");
+    expect(wrapper.find('[data-testid="turn-skill-chip"]').text()).toContain("/dcf-valuation");
+
+    // While running: process panel is expanded and specialist card is visible
+    expect(wrapper.find('[data-testid="turn-process-body"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="specialist-card-sub_eq"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="execute-plan-btn"]').exists()).toBe(false);
+
+    // Transition to COMPLETED with report -> process auto-collapses, report + execute-plan-btn appear
+    const planBundle: ReportBundle = {
+      schemaVersion: 1,
+      sessionId: "sess_conv_1",
+      title: "AAPL DCF 研究计划",
+      markdown: "## 研究计划\n1. 收集 AAPL 财报 [ev_11111111]。",
+      frozenEvidence: [makeEvidence({ evidenceId: "ev_11111111" })],
+      audit: {
+        validCitations: ["ev_11111111"],
+        missingCitations: [],
+        unusedEvidenceIds: [],
+      },
+      generatedAt: "2026-12-19T10:00:10Z",
+    };
+
+    await wrapper.setProps({
+      turn: makeTurn({
+        id: "turn_plan_1",
+        mode: "plan",
+        status: "COMPLETED",
+        skillId: "dcf-valuation",
+        prompt: "制定 AAPL DCF 研究计划",
+        report: planBundle,
+        completedAt: "2026-12-19T10:00:10Z",
+      }),
+      isSessionRunning: false,
+    });
+    await nextTick();
+
+    expect(wrapper.find('[data-testid="turn-process-body"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="report-reader"]').exists()).toBe(true);
+
+    // User can manually toggle to re-expand process & specialist cards
+    await wrapper.find('[data-testid="turn-process-toggle"]').trigger("click");
+    await nextTick();
+    expect(wrapper.find('[data-testid="turn-process-body"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="specialist-card-sub_eq"]').exists()).toBe(true);
+
+    const execBtn = wrapper.find('[data-testid="execute-plan-btn"]');
+    expect(execBtn.exists()).toBe(true);
+    expect(execBtn.text()).toContain("按此计划执行");
+
+    await execBtn.trigger("click");
+    expect(executedPlans.length).toBe(1);
+    expect(executedPlans[0]?.id).toBe("turn_plan_1");
+  });
+
+  it("App.vue full multi-turn conversational flow: '/' skill, Plan -> Execute Plan -> Specialist report & CitationDrawer, no protocol jargon", async () => {
+    class StubSocket implements BridgeWebSocket {
+      readyState = 1;
+      send(): void {}
+      close(): void {}
+    }
+
+    const requests: Array<{ url: string; method: string; body?: string }> = [];
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const bodyText = typeof init?.body === "string" ? init.body : undefined;
+      requests.push({ url, method, ...(bodyText !== undefined ? { body: bodyText } : {}) });
+
+      if (url.endsWith("/api/preflight")) {
+        return new Response(
+          JSON.stringify({
+            agents: [
+              { id: "agy", name: "Antigravity", available: true, command: "agy" },
+              { id: "codex", name: "Codex", available: true, command: "codex" },
+            ],
+            datasources: {
+              yahoo: true,
+              secEdgar: { configured: true, userAgentSet: true },
+              longport: { configured: false },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/skills")) {
+        return new Response(JSON.stringify({ skills: ALL_16_SKILLS }), { status: 200 });
+      }
+      if (url.endsWith("/api/datasources")) {
+        return new Response(
+          JSON.stringify({
+            yahoo: { enabled: true },
+            secEdgar: { configured: true, userAgentSet: true, masked: "****" },
+            longport: { enabled: false, configured: false, masked: "" },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/sessions") && method === "GET") {
+        return new Response(JSON.stringify({ sessions: [] }), { status: 200 });
+      }
+      if (url.endsWith("/api/sessions") && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            session: {
+              id: "sess_multi_1",
+              title: "AAPL 多专家深度研究",
+              ticker: "AAPL",
+              status: "RUNNING",
+              preferredAgent: "agy",
+              createdAt: "2026-12-19T10:00:00Z",
+              updatedAt: "2026-12-19T10:00:00Z",
+            },
+          }),
+          { status: 201 },
+        );
+      }
+      if (url.endsWith("/api/sessions/sess_multi_1/turns") && method === "POST") {
+        const parsedBody = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
+        return new Response(
+          JSON.stringify({
+            session: {
+              id: "sess_multi_1",
+              title: "AAPL 多专家深度研究",
+              ticker: "AAPL",
+              status: "RUNNING",
+              preferredAgent: String(parsedBody.agentId ?? "agy"),
+              createdAt: "2026-12-19T10:00:00Z",
+              updatedAt: "2026-12-19T10:01:00Z",
+            },
+            turn: {
+              id: "turn_2",
+              sessionId: "sess_multi_1",
+              turnIndex: 2,
+              prompt: String(parsedBody.prompt ?? ""),
+              mode: parsedBody.mode === "plan" ? "plan" : "auto",
+              agentId: String(parsedBody.agentId ?? "agy"),
+              skillId: typeof parsedBody.skillId === "string" ? parsedBody.skillId : null,
+              status: "RUNNING",
+              report: null,
+              createdAt: "2026-12-19T10:01:00Z",
+              completedAt: null,
+            },
+          }),
+          { status: 201 },
+        );
+      }
+      if (url.endsWith("/api/sessions/sess_multi_1") && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            session: {
+              id: "sess_multi_1",
+              title: "AAPL 多专家深度研究",
+              ticker: "AAPL",
+              status: "COMPLETED",
+              preferredAgent: "agy",
+              createdAt: "2026-12-19T10:00:00Z",
+              updatedAt: "2026-12-19T10:00:30Z",
+            },
+            turns: [
+              {
+                id: "turn_1",
+                sessionId: "sess_multi_1",
+                turnIndex: 1,
+                prompt: "制定 AAPL 深度分析计划",
+                mode: "plan",
+                agentId: "agy",
+                skillId: "full-analysis",
+                status: "COMPLETED",
+                report: {
+                  schemaVersion: 1,
+                  sessionId: "sess_multi_1",
+                  title: "AAPL 研究计划",
+                  markdown: "## 计划\n按步骤执行分析 [ev_11111111]。",
+                  frozenEvidence: [makeEvidence({ evidenceId: "ev_11111111" })],
+                  audit: {
+                    validCitations: ["ev_11111111"],
+                    missingCitations: [],
+                    unusedEvidenceIds: [],
+                  },
+                },
+                createdAt: "2026-12-19T10:00:00Z",
+                completedAt: "2026-12-19T10:00:30Z",
+              },
+            ],
+            report: null,
+            evidence: [makeEvidence({ evidenceId: "ev_11111111" })],
+            events: [],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ error: "Not found" }), { status: 404 });
+    });
+
+    const client = useBridgeClient({
+      fetchImpl,
+      WebSocketImpl: StubSocket as unknown as WebSocketConstructor,
+      autoReconnect: false,
+    });
+
+    const wrapper = mount(App, { attachTo: document.body });
+    mountedWrappers.push(wrapper);
+
+    await nextTick();
+    await new Promise((r) => setTimeout(r, 15));
+    await nextTick();
+
+    // Startup calls /api/skills, /api/preflight, /api/sessions
+    expect(requests.some((r) => r.url.endsWith("/api/skills"))).toBe(true);
+    expect(client.skills.value.length).toBe(16);
+
+    // Home renders 4 curated scenario cards
+    expect(wrapper.find('[data-testid="quick-example-0"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="quick-example-1"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="quick-example-2"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="quick-example-3"]').exists()).toBe(true);
+
+    // Type "/" to open 16 Skills popover, pick full-analysis, toggle Plan mode, submit
+    const homeInput = wrapper.find('[data-testid="research-prompt-input"]');
+    await homeInput.setValue("/full");
+    await nextTick();
+    expect(wrapper.find('[data-testid="skill-option-full-analysis"]').exists()).toBe(true);
+    await wrapper.find('[data-testid="skill-option-full-analysis"]').trigger("mousedown");
+    await nextTick();
+
+    await wrapper.find('[data-testid="mode-toggle-plan"]').trigger("click");
+    await homeInput.setValue("制定 AAPL 深度分析计划");
+    await wrapper.find('[data-testid="new-research-form"]').trigger("submit");
+    await nextTick();
+    await new Promise((r) => setTimeout(r, 15));
+    await nextTick();
+
+    const createReq = requests.find((r) => r.url.endsWith("/api/sessions") && r.method === "POST");
+    expect(JSON.parse(createReq?.body ?? "{}")).toMatchObject({
+      prompt: "制定 AAPL 深度分析计划",
+      mode: "plan",
+      skillId: "full-analysis",
+      agentId: "agy",
+    });
+
+    // Simulate Turn 1 plan completion -> loads turn_1 from GET /api/sessions/sess_multi_1
+    await client.getSession("sess_multi_1");
+    await nextTick();
+
+    expect(wrapper.find('[data-testid="conversation-turn-1"]').exists()).toBe(true);
+    const executePlanBtn = wrapper.find('[data-testid="execute-plan-btn"]');
+    expect(executePlanBtn.exists()).toBe(true);
+
+    // Click "按此计划执行" -> creates Turn 2 with mode: "auto"
+    await executePlanBtn.trigger("click");
+    await nextTick();
+    await new Promise((r) => setTimeout(r, 15));
+    await nextTick();
+
+    const turnReq = requests.find((r) => r.url.endsWith("/api/sessions/sess_multi_1/turns"));
+    expect(turnReq).toBeDefined();
+    expect(JSON.parse(turnReq?.body ?? "{}")).toMatchObject({
+      mode: "auto",
+      skillId: "full-analysis",
+    });
+
+    expect(wrapper.find('[data-testid="conversation-turn-2"]').exists()).toBe(true);
+
+    // Ingest Turn 2 specialist.status (queued -> running -> completed) & evidence.recorded
+    client.ingestEvents([
+      {
+        seq: 10,
+        sessionId: "sess_multi_1",
+        turnId: "turn_2",
+        timestamp: "2026-12-19T10:01:05Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "specialist.status",
+        subRunId: "sub_quant_2",
+        agent: "quant",
+        label: "量化与技术研究",
+        brief: "分析 AAPL 波动率与夏普比率 <script>alert(9)</script>",
+        status: "queued",
+      },
+      {
+        seq: 11,
+        sessionId: "sess_multi_1",
+        turnId: "turn_2",
+        timestamp: "2026-12-19T10:01:08Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "specialist.status",
+        subRunId: "sub_quant_2",
+        agent: "quant",
+        label: "量化与技术研究",
+        brief: "分析 AAPL 波动率与夏普比率",
+        status: "running",
+      },
+      {
+        seq: 12,
+        sessionId: "sess_multi_1",
+        turnId: "turn_2",
+        timestamp: "2026-12-19T10:01:12Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "evidence.recorded",
+        evidenceId: "ev_abcd1234",
+        kind: "agent_report",
+        source: "specialist:quant",
+        title: "量化与技术研究 专项报告",
+        asOf: "2026-12-19T10:01:12Z",
+        summary: "AAPL 年化波动率 24.5%，最大回撤 -18.2%。",
+      },
+      {
+        seq: 13,
+        sessionId: "sess_multi_1",
+        turnId: "turn_2",
+        timestamp: "2026-12-19T10:01:13Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "specialist.status",
+        subRunId: "sub_quant_2",
+        agent: "quant",
+        label: "量化与技术研究",
+        brief: "已完成量化指标与风险收益测算",
+        status: "completed",
+        evidenceId: "ev_abcd1234",
+        durationMs: 4200,
+      },
+    ]);
+    await nextTick();
+
+    const turn2 = wrapper.find('[data-testid="conversation-turn-2"]');
+    const specCard = turn2.find('[data-testid="specialist-card-sub_quant_2"]');
+    expect(specCard.exists()).toBe(true);
+    expect(specCard.find('[data-testid="specialist-status-badge"]').text()).toBe("已完成");
+
+    // Click "查看专家报告" -> opens CitationDrawer with agent_report evidence
+    await specCard.find('[data-testid="view-specialist-report-btn"]').trigger("click");
+    await nextTick();
+
+    const drawerEl = document.body.querySelector('[data-testid="citation-drawer"]');
+    expect(drawerEl).not.toBeNull();
+    expect(drawerEl?.textContent).toContain("ev_abcd1234");
+    expect(drawerEl?.textContent).toContain("AAPL 年化波动率 24.5%");
+
+    // Complete Turn 2 with cited report -> click [1] badge -> opens CitationDrawer
+    client.ingestEvents([
+      {
+        seq: 14,
+        sessionId: "sess_multi_1",
+        turnId: "turn_2",
+        timestamp: "2026-12-19T10:01:20Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "run.completed",
+        bundle: {
+          schemaVersion: 1,
+          sessionId: "sess_multi_1",
+          title: "AAPL 多专家深度投研报告",
+          markdown: "综合基本面 [ev_11111111] 与量化分析 [ev_abcd1234]。",
+          frozenEvidence: [
+            makeEvidence({ evidenceId: "ev_11111111" }),
+            makeEvidence({
+              evidenceId: "ev_abcd1234",
+              kind: "agent_report",
+              source: "specialist:quant",
+              title: "量化与技术研究 专项报告",
+              summary: "AAPL 年化波动率 24.5%。",
+            }),
+          ],
+          audit: {
+            validCitations: ["ev_11111111", "ev_abcd1234"],
+            missingCitations: [],
+            unusedEvidenceIds: [],
+          },
+          generatedAt: "2026-12-19T10:01:20Z",
+        },
+      },
+    ]);
+    await nextTick();
+
+    // Click [1] inside Turn 2 report
+    await turn2.find('[data-testid="citation-badge-1"]').trigger("click");
+    await nextTick();
+    expect(document.body.querySelector('[data-testid="citation-drawer"]')?.textContent).toContain(
+      "ev_11111111",
+    );
+
+    // Ensure no protocol jargon anywhere in rendered UI
+    const allText = `${wrapper.text()} ${document.body.textContent ?? ""}`;
+    expect(allText).not.toMatch(/\b(ACP|MCP|stdio|JSON-RPC|Streamable HTTP)\b/i);
+  });
+});

@@ -1,0 +1,487 @@
+import { describe, expect, it } from "vitest";
+import {
+  type CreateSessionRequest,
+  type CreateTurnRequest,
+  type ListSkillsResponse,
+  type SessionDetailResponse,
+  type SessionTurn,
+  type SpecialistStatusEvent,
+  WORKBENCH_SCHEMA_VERSION,
+  createSessionRequestSchema,
+  createTurnRequestSchema,
+  createTurnResponseSchema,
+  evidenceKindSchema,
+  evidenceRecordSchema,
+  listSkillsResponseSchema,
+  researchModeSchema,
+  sessionDetailResponseSchema,
+  sessionTurnSchema,
+  sessionTurnStatusSchema,
+  skillGroupSchema,
+  skillSummarySchema,
+  specialistRoleSchema,
+  specialistStatusEventSchema,
+  specialistStatusSchema,
+  workbenchEventSchema,
+} from "../src/index.js";
+
+const SAMPLE_SESSION = {
+  id: "sess_p2_1",
+  title: "NVDA Deep Research",
+  ticker: "NVDA",
+  status: "COMPLETED" as const,
+  preferredAgent: "agy",
+  createdAt: "2026-12-19T10:00:00Z",
+  updatedAt: "2026-12-19T10:05:00Z",
+};
+
+const SAMPLE_EVIDENCE = {
+  evidenceId: "ev_a1b2c3d4",
+  sessionId: "sess_p2_1",
+  kind: "agent_report" as const,
+  source: "specialist:equity",
+  title: "权益基本面研究 专项报告",
+  url: null,
+  asOf: "2026-12-19T10:02:00Z",
+  summary: "NVDA FY26 data center revenue growth and gross margin trajectory.",
+  rawPayload: {
+    agent: "equity",
+    markdown: "Data center demand remains elevated [ev_a1b2c3d4].",
+  },
+  contentHash: "abcdef0123456789",
+  createdAt: "2026-12-19T10:02:00Z",
+};
+
+const SAMPLE_REPORT = {
+  schemaVersion: 1 as const,
+  sessionId: "sess_p2_1",
+  title: "NVDA Research Plan",
+  markdown: "# Plan\n1. Check SEC filings [ev_a1b2c3d4].",
+  frozenEvidence: [SAMPLE_EVIDENCE],
+  audit: {
+    validCitations: ["ev_a1b2c3d4"],
+    missingCitations: [],
+    unusedEvidenceIds: [],
+  },
+  generatedAt: "2026-12-19T10:05:00Z",
+};
+
+const SAMPLE_TURN: SessionTurn = {
+  id: "turn_1",
+  sessionId: "sess_p2_1",
+  turnIndex: 1,
+  prompt: "Analyze NVDA valuation and key risks",
+  mode: "plan",
+  agentId: "agy",
+  skillId: "full-analysis",
+  status: "COMPLETED",
+  report: SAMPLE_REPORT,
+  createdAt: "2026-12-19T10:00:00Z",
+  completedAt: "2026-12-19T10:05:00Z",
+};
+
+describe("Phase 2 shared contracts (TC-P2-SHARED-01..03)", () => {
+  describe("TC-P2-SHARED-01: evidenceKindSchema & agent_report", () => {
+    it("accepts agent_report alongside Phase 1 kinds and rejects unknown kinds", () => {
+      for (const kind of ["data", "compute", "data_gap", "agent_report"] as const) {
+        expect(evidenceKindSchema.parse(kind)).toBe(kind);
+      }
+
+      expect(evidenceKindSchema.safeParse("unknown").success).toBe(false);
+      expect(evidenceKindSchema.safeParse("").success).toBe(false);
+
+      const parsedRecord = evidenceRecordSchema.parse(SAMPLE_EVIDENCE);
+      expect(parsedRecord.kind).toBe("agent_report");
+      expect(parsedRecord.evidenceId).toBe("ev_a1b2c3d4");
+    });
+  });
+
+  describe("TC-P2-SHARED-02: turnId envelope & specialist.status events", () => {
+    it("parses specialist.status events across all statuses, roles, and optional fields", () => {
+      const roles = ["equity", "macro", "quant", "risk"] as const;
+      const statuses = ["queued", "running", "completed", "failed"] as const;
+
+      for (const role of roles) {
+        expect(specialistRoleSchema.parse(role)).toBe(role);
+      }
+      for (const status of statuses) {
+        expect(specialistStatusSchema.parse(status)).toBe(status);
+      }
+
+      const baseEnvelope = {
+        seq: 10,
+        sessionId: "sess_p2_1",
+        turnId: "turn_2",
+        timestamp: "2026-12-19T10:01:00Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      };
+
+      const queuedEvent: SpecialistStatusEvent = {
+        ...baseEnvelope,
+        type: "specialist.status",
+        subRunId: "sub_01",
+        agent: "equity",
+        label: "权益基本面研究",
+        brief: "Review FY26 SEC 10-K revenue breakdown and margins",
+        status: "queued",
+      };
+      expect(workbenchEventSchema.parse(queuedEvent)).toEqual(queuedEvent);
+
+      const runningEvent: SpecialistStatusEvent = {
+        ...baseEnvelope,
+        seq: 11,
+        type: "specialist.status",
+        subRunId: "sub_01",
+        agent: "macro",
+        label: "宏观策略研究",
+        brief: "Assess rates and semiconductor cycle",
+        status: "running",
+      };
+      expect(workbenchEventSchema.parse(runningEvent)).toEqual(runningEvent);
+
+      const completedEvent: SpecialistStatusEvent = {
+        ...baseEnvelope,
+        seq: 12,
+        type: "specialist.status",
+        subRunId: "sub_01",
+        agent: "quant",
+        label: "量化与技术研究",
+        brief: "Compute volatility, drawdown, and RSI/MACD",
+        status: "completed",
+        evidenceId: "ev_a1b2c3d4",
+        durationMs: 4250,
+      };
+      expect(workbenchEventSchema.parse(completedEvent)).toEqual(completedEvent);
+
+      const failedEvent: SpecialistStatusEvent = {
+        ...baseEnvelope,
+        seq: 13,
+        type: "specialist.status",
+        subRunId: "sub_02",
+        agent: "risk",
+        label: "风险评估",
+        brief: "Run VaR and leverage check",
+        status: "failed",
+        durationMs: 1200,
+        error: "Sub-agent timed out",
+      };
+      expect(workbenchEventSchema.parse(failedEvent)).toEqual(failedEvent);
+    });
+
+    it("rejects invalid specialist.status payloads", () => {
+      const invalidRole = specialistStatusEventSchema.safeParse({
+        seq: 1,
+        sessionId: "sess_p2_1",
+        turnId: "turn_1",
+        timestamp: "2026-12-19T10:01:00Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "specialist.status",
+        subRunId: "sub_01",
+        agent: "unknown_role",
+        label: "Unknown",
+        brief: "Test",
+        status: "running",
+      });
+      expect(invalidRole.success).toBe(false);
+
+      const invalidEvidenceId = specialistStatusEventSchema.safeParse({
+        seq: 2,
+        sessionId: "sess_p2_1",
+        turnId: "turn_1",
+        timestamp: "2026-12-19T10:01:00Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "specialist.status",
+        subRunId: "sub_01",
+        agent: "equity",
+        label: "权益基本面研究",
+        brief: "Test",
+        status: "completed",
+        evidenceId: "e7",
+      });
+      expect(invalidEvidenceId.success).toBe(false);
+
+      const negativeDuration = specialistStatusEventSchema.safeParse({
+        seq: 3,
+        sessionId: "sess_p2_1",
+        timestamp: "2026-12-19T10:01:00Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "specialist.status",
+        subRunId: "sub_01",
+        agent: "risk",
+        label: "风险评估",
+        brief: "Test",
+        status: "completed",
+        durationMs: -10,
+      });
+      expect(negativeDuration.success).toBe(false);
+    });
+
+    it("remains backward-compatible with Phase 1 events without turnId and accepts turnId on existing events", () => {
+      const phase1ToolEvent = {
+        seq: 4,
+        sessionId: "sess_p1",
+        timestamp: "2026-12-19T09:00:00Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "tool.called" as const,
+        toolName: "yahoo_quote",
+        status: "succeeded" as const,
+        durationMs: 180,
+        evidenceId: "ev_11223344",
+      };
+      expect(workbenchEventSchema.parse(phase1ToolEvent)).toEqual(phase1ToolEvent);
+
+      const phase2ToolEvent = {
+        ...phase1ToolEvent,
+        turnId: "turn_1",
+      };
+      expect(workbenchEventSchema.parse(phase2ToolEvent)).toEqual(phase2ToolEvent);
+
+      const emptyTurnId = workbenchEventSchema.safeParse({
+        ...phase1ToolEvent,
+        turnId: "",
+      });
+      expect(emptyTurnId.success).toBe(false);
+    });
+  });
+
+  describe("TC-P2-SHARED-03: session/turn/skills API contracts", () => {
+    it("validates createSessionRequestSchema with optional mode and backward compatibility", () => {
+      expect(researchModeSchema.parse("auto")).toBe("auto");
+      expect(researchModeSchema.parse("plan")).toBe("plan");
+      expect(researchModeSchema.safeParse("manual").success).toBe(false);
+
+      const phase1Req: CreateSessionRequest = {
+        prompt: "Analyze AAPL",
+        agentId: "agy",
+      };
+      expect(createSessionRequestSchema.parse(phase1Req)).toEqual(phase1Req);
+
+      const phase2Req: CreateSessionRequest = {
+        title: "AAPL Plan",
+        ticker: "AAPL",
+        prompt: "Create research plan for AAPL",
+        agentId: "codex",
+        skillId: "full-analysis",
+        mode: "plan",
+      };
+      expect(createSessionRequestSchema.parse(phase2Req)).toEqual(phase2Req);
+
+      expect(
+        createSessionRequestSchema.safeParse({
+          prompt: "",
+          agentId: "agy",
+        }).success,
+      ).toBe(false);
+
+      expect(
+        createSessionRequestSchema.safeParse({
+          prompt: "Analyze AAPL",
+          agentId: "agy",
+          mode: "invalid",
+        }).success,
+      ).toBe(false);
+    });
+
+    it("validates createTurnRequestSchema, createTurnResponseSchema, and sessionTurnSchema", () => {
+      for (const status of [
+        "RUNNING",
+        "COMPLETED",
+        "PAUSED_QUOTA",
+        "INTERRUPTED",
+        "FAILED",
+      ] as const) {
+        expect(sessionTurnStatusSchema.parse(status)).toBe(status);
+      }
+
+      const minimalTurnReq: CreateTurnRequest = {
+        prompt: "Execute the research plan above.",
+      };
+      expect(createTurnRequestSchema.parse(minimalTurnReq)).toEqual(minimalTurnReq);
+
+      const fullTurnReq: CreateTurnRequest = {
+        prompt: "Run DCF sensitivity on WACC",
+        mode: "auto",
+        agentId: "agy",
+        skillId: "dcf-valuation",
+      };
+      expect(createTurnRequestSchema.parse(fullTurnReq)).toEqual(fullTurnReq);
+
+      expect(createTurnRequestSchema.safeParse({ prompt: "" }).success).toBe(false);
+      expect(createTurnRequestSchema.safeParse({ prompt: "Follow up", mode: "fast" }).success).toBe(
+        false,
+      );
+
+      expect(sessionTurnSchema.parse(SAMPLE_TURN)).toEqual(SAMPLE_TURN);
+      expect(
+        sessionTurnSchema.safeParse({
+          ...SAMPLE_TURN,
+          turnIndex: 0,
+        }).success,
+      ).toBe(false);
+
+      const turnResp = createTurnResponseSchema.parse({
+        session: SAMPLE_SESSION,
+        turn: SAMPLE_TURN,
+      });
+      expect(turnResp.turn.turnIndex).toBe(1);
+    });
+
+    it("validates sessionDetailResponseSchema with and without turns[]", () => {
+      const phase1Detail: SessionDetailResponse = {
+        session: SAMPLE_SESSION,
+        report: SAMPLE_REPORT,
+        evidence: [SAMPLE_EVIDENCE],
+      };
+      expect(sessionDetailResponseSchema.parse(phase1Detail)).toEqual(phase1Detail);
+
+      const phase2Detail: SessionDetailResponse = {
+        session: SAMPLE_SESSION,
+        turns: [SAMPLE_TURN],
+        report: SAMPLE_REPORT,
+        evidence: [SAMPLE_EVIDENCE],
+        events: [],
+      };
+      const parsed = sessionDetailResponseSchema.parse(phase2Detail);
+      expect(parsed.turns).toHaveLength(1);
+      expect(parsed.turns?.[0]?.mode).toBe("plan");
+    });
+
+    it("validates skillGroupSchema, skillSummarySchema, and 16-skill listSkillsResponseSchema", () => {
+      const groups = ["Companies", "Valuation", "Markets", "Risk"] as const;
+      for (const group of groups) {
+        expect(skillGroupSchema.parse(group)).toBe(group);
+      }
+      expect(skillGroupSchema.safeParse("Other").success).toBe(false);
+
+      const sixteenSkills: ListSkillsResponse = {
+        skills: [
+          {
+            id: "company-snapshot",
+            name: "Company Snapshot",
+            group: "Companies",
+            description: "Quick company overview",
+            recommendedTools: ["yahoo_quote", "sec_company_facts"],
+          },
+          {
+            id: "earnings-preview",
+            name: "Earnings Preview",
+            group: "Companies",
+            description: "Pre-earnings checklist",
+            recommendedTools: ["yahoo_quote", "sec_filings"],
+          },
+          {
+            id: "earnings-review",
+            name: "Earnings Review",
+            group: "Companies",
+            description: "Post-earnings analysis",
+            recommendedTools: ["sec_company_facts", "quant_calc"],
+          },
+          {
+            id: "filing-review",
+            name: "Filing Review",
+            group: "Companies",
+            description: "10-K/10-Q deep dive",
+            recommendedTools: ["sec_filings"],
+          },
+          {
+            id: "full-analysis",
+            name: "Full Analysis",
+            group: "Companies",
+            description: "Comprehensive equity research",
+            recommendedTools: ["yahoo_quote", "sec_company_facts", "quant_dcf"],
+          },
+          {
+            id: "dcf-valuation",
+            name: "DCF Valuation",
+            group: "Valuation",
+            description: "Discounted cash flow model",
+            recommendedTools: ["sec_company_facts", "quant_dcf"],
+          },
+          {
+            id: "relative-valuation",
+            name: "Relative Valuation",
+            group: "Valuation",
+            description: "Peer multiples comparison",
+            recommendedTools: ["quant_screen", "quant_calc"],
+          },
+          {
+            id: "scenario-analysis",
+            name: "Scenario Analysis",
+            group: "Valuation",
+            description: "Bull/base/bear cases",
+            recommendedTools: ["quant_dcf", "quant_calc"],
+          },
+          {
+            id: "macro-outlook",
+            name: "Macro Outlook",
+            group: "Markets",
+            description: "Macroeconomic regime review",
+            recommendedTools: ["yahoo_price_history", "quant_correlation"],
+          },
+          {
+            id: "market-brief",
+            name: "Market Brief",
+            group: "Markets",
+            description: "Broad market update",
+            recommendedTools: ["yahoo_quote", "quant_series"],
+          },
+          {
+            id: "performance-comparison",
+            name: "Performance Comparison",
+            group: "Markets",
+            description: "Multi-asset return comparison",
+            recommendedTools: ["yahoo_price_history", "quant_series"],
+          },
+          {
+            id: "sector-review",
+            name: "Sector Review",
+            group: "Markets",
+            description: "Sector rotation and fundamentals",
+            recommendedTools: ["quant_screen", "quant_correlation"],
+          },
+          {
+            id: "technical-analysis",
+            name: "Technical Analysis",
+            group: "Markets",
+            description: "Indicators and trend structure",
+            recommendedTools: ["yahoo_price_history", "quant_indicators"],
+          },
+          {
+            id: "portfolio-review",
+            name: "Portfolio Review",
+            group: "Risk",
+            description: "Portfolio risk decomposition",
+            recommendedTools: ["quant_portfolio_risk", "quant_optimize_portfolio"],
+          },
+          {
+            id: "risk-assessment",
+            name: "Risk Assessment",
+            group: "Risk",
+            description: "Downside risk and drawdown review",
+            recommendedTools: ["quant_risk", "sec_filings"],
+          },
+          {
+            id: "thesis-review",
+            name: "Thesis Review",
+            group: "Risk",
+            description: "Stress test investment thesis",
+            recommendedTools: ["quant_calc", "list_evidence"],
+          },
+        ],
+      };
+
+      const parsed = listSkillsResponseSchema.parse(sixteenSkills);
+      expect(parsed.skills).toHaveLength(16);
+
+      expect(
+        skillSummarySchema.safeParse({
+          id: "",
+          name: "Bad",
+          group: "Companies",
+          description: "Missing id",
+          recommendedTools: [],
+        }).success,
+      ).toBe(false);
+    });
+  });
+});

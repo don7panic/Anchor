@@ -1,7 +1,15 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { type SkillGroup, type SkillSummary, skillGroupSchema } from "@anchor/shared";
 import { parse as parseYaml } from "yaml";
+import {
+  BUILTIN_SKILL_CATALOG,
+  type CatalogSkillDefinition,
+  getBuiltinCatalogSkill,
+} from "./catalog.js";
+
+export type { CatalogSkillDefinition };
 
 export interface SkillDefinition {
   id: string;
@@ -9,12 +17,25 @@ export interface SkillDefinition {
   description: string;
   recommendedTools: string[];
   body: string;
+  group?: SkillGroup | undefined;
 }
 
 export interface RenderSkillPromptOptions {
   question: string;
   ticker?: string | undefined;
   priorEvidenceManifest?: string | undefined;
+}
+
+export const SKILL_ALIASES: Readonly<Record<string, string>> = {
+  "equity-full-analysis": "full-analysis",
+};
+
+export function resolveSkillId(skillId: string): string {
+  const normalized = typeof skillId === "string" ? skillId.trim() : "";
+  if (normalized.length === 0) {
+    return "";
+  }
+  return SKILL_ALIASES[normalized] ?? normalized;
 }
 
 export class SkillNotFoundError extends Error {
@@ -104,6 +125,24 @@ function assertRecommendedTools(record: Record<string, unknown>, filePath: strin
   return tools;
 }
 
+function parseOptionalGroup(
+  record: Record<string, unknown>,
+  filePath: string,
+): SkillGroup | undefined {
+  const raw = record.group;
+  if (raw === undefined) {
+    return undefined;
+  }
+  const parsed = skillGroupSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new SkillParseError(
+      filePath,
+      'frontmatter field "group" must be one of Companies, Valuation, Markets, Risk',
+    );
+  }
+  return parsed.data;
+}
+
 function parseSkillFile(filePath: string): SkillDefinition {
   const raw = readFileSync(filePath, "utf8");
   const match = FRONTMATTER_REGEX.exec(raw);
@@ -134,6 +173,7 @@ function parseSkillFile(filePath: string): SkillDefinition {
   const name = assertNonEmptyString(record, "name", filePath);
   const description = assertNonEmptyString(record, "description", filePath);
   const recommendedTools = assertRecommendedTools(record, filePath);
+  const group = parseOptionalGroup(record, filePath);
 
   return {
     id,
@@ -141,11 +181,11 @@ function parseSkillFile(filePath: string): SkillDefinition {
     description,
     recommendedTools,
     body,
+    ...(group !== undefined ? { group } : {}),
   };
 }
 
-function loadAllSkills(skillsDir?: string): SkillDefinition[] {
-  const dir = resolveSkillsDir(skillsDir);
+function loadMarkdownSkillsFromDir(dir: string): SkillDefinition[] {
   if (!existsSync(dir)) {
     return [];
   }
@@ -171,26 +211,131 @@ function loadAllSkills(skillsDir?: string): SkillDefinition[] {
   return skills.sort((a, b) => a.id.localeCompare(b.id));
 }
 
+function loadAllSkills(skillsDir?: string): SkillDefinition[] {
+  const dir = resolveSkillsDir(skillsDir);
+  return loadMarkdownSkillsFromDir(dir);
+}
+
+/**
+ * Lists markdown-based skill definitions from `skillsDir` (or the default skills directory).
+ * Preserves Phase 1 directory listing behavior.
+ */
 export function listSkills(skillsDir?: string): SkillDefinition[] {
   return loadAllSkills(skillsDir);
 }
 
+/**
+ * Loads a skill by ID from `skillsDir` first, falling back to the built-in 16-skill catalog
+ * (with `equity-full-analysis` -> `full-analysis` alias resolution when not directly overridden).
+ */
 export function loadSkill(skillId: string, skillsDir?: string): SkillDefinition {
   const normalizedId = typeof skillId === "string" ? skillId.trim() : "";
-  const skills = loadAllSkills(skillsDir);
+  const dirSkills = loadAllSkills(skillsDir);
 
   if (normalizedId.length === 0) {
     throw new SkillNotFoundError(
       skillId,
-      skills.map((skill) => skill.id),
+      dirSkills.map((skill) => skill.id),
     );
   }
 
-  const found = skills.find((skill) => skill.id === normalizedId);
+  const foundInDir = dirSkills.find((skill) => skill.id === normalizedId);
+  if (foundInDir) {
+    return foundInDir;
+  }
+
+  const resolvedId = resolveSkillId(normalizedId);
+  const foundInCatalog = getBuiltinCatalogSkill(resolvedId);
+  if (foundInCatalog) {
+    return {
+      ...foundInCatalog,
+      recommendedTools: [...foundInCatalog.recommendedTools],
+    };
+  }
+
+  const availableIds = Array.from(
+    new Set([...dirSkills.map((s) => s.id), ...BUILTIN_SKILL_CATALOG.map((s) => s.id)]),
+  ).sort((a, b) => a.localeCompare(b));
+  throw new SkillNotFoundError(normalizedId, availableIds);
+}
+
+/**
+ * Merges the 16 built-in financial research skills with optional local `.md` overrides
+ * from `overrideDir`. Local `.md` files sharing a built-in ID (or alias) override the built-in entry.
+ */
+export function listSkillCatalog(overrideDir?: string): CatalogSkillDefinition[] {
+  const byId = new Map<string, CatalogSkillDefinition>();
+  for (const builtin of BUILTIN_SKILL_CATALOG) {
+    byId.set(builtin.id, {
+      ...builtin,
+      recommendedTools: [...builtin.recommendedTools],
+    });
+  }
+
+  if (overrideDir !== undefined && existsSync(overrideDir)) {
+    const files = readdirSync(overrideDir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith(".md"))
+      .map((entry) => entry.name)
+      .sort((a, b) => a.localeCompare(b));
+
+    const seenOverrideIds = new Set<string>();
+    for (const fileName of files) {
+      const filePath = join(overrideDir, fileName);
+      const parsed = parseSkillFile(filePath);
+      const canonicalId = resolveSkillId(parsed.id);
+      if (seenOverrideIds.has(canonicalId)) {
+        throw new SkillParseError(filePath, `duplicate skill id "${canonicalId}"`);
+      }
+      seenOverrideIds.add(canonicalId);
+
+      const existing = byId.get(canonicalId);
+      byId.set(canonicalId, {
+        id: canonicalId,
+        name: parsed.name,
+        group: parsed.group ?? existing?.group ?? "Companies",
+        description: parsed.description,
+        recommendedTools: [...parsed.recommendedTools],
+        body: parsed.body,
+      });
+    }
+  }
+
+  return Array.from(byId.values());
+}
+
+/**
+ * Returns `SkillSummary[]` aligned with `@anchor/shared` (`GET /api/skills`).
+ */
+export function listSkillSummaries(overrideDir?: string): SkillSummary[] {
+  return listSkillCatalog(overrideDir).map((skill) => ({
+    id: skill.id,
+    name: skill.name,
+    group: skill.group,
+    description: skill.description,
+    recommendedTools: [...skill.recommendedTools],
+  }));
+}
+
+/**
+ * Loads a full skill definition (`SkillSummary` + `body`) from the merged 16-skill catalog,
+ * resolving compatibility aliases (`equity-full-analysis` -> `full-analysis`).
+ */
+export function loadCatalogSkill(skillId: string, overrideDir?: string): CatalogSkillDefinition {
+  const catalog = listSkillCatalog(overrideDir);
+  const resolvedId = resolveSkillId(skillId);
+
+  if (resolvedId.length === 0) {
+    throw new SkillNotFoundError(
+      skillId,
+      catalog.map((skill) => skill.id),
+    );
+  }
+
+  const found = catalog.find((skill) => skill.id === resolvedId);
   if (!found) {
     throw new SkillNotFoundError(
-      normalizedId,
-      skills.map((skill) => skill.id),
+      skillId.trim(),
+      catalog.map((skill) => skill.id),
     );
   }
 
@@ -216,6 +361,7 @@ export function renderSkillPrompt(
   };
 
   const hasQuestionPlaceholder = /\{\{question\}\}/.test(skill.body);
+  const hasTickerPlaceholder = /\{\{ticker\}\}/.test(skill.body);
   const hasManifestPlaceholder = /\{\{priorEvidenceManifest\}\}/.test(skill.body);
 
   // Process conditionals before variable substitution so user text is never interpreted as syntax.
@@ -231,7 +377,11 @@ export function renderSkillPrompt(
   rendered = rendered.replace(TEMPLATE_VAR_REGEX, (_match, key: string) => vars[key] ?? "");
 
   if (!hasQuestionPlaceholder && rawQuestion.length > 0) {
-    rendered = `${rendered}\n\n## Research Question\n${rawQuestion}`;
+    const tickerLine =
+      !hasTickerPlaceholder && rawTicker.length > 0 ? `\n- **Target Ticker**: ${rawTicker}` : "";
+    rendered = `${rendered}\n\n## Research Question\n${rawQuestion}${tickerLine}`;
+  } else if (!hasTickerPlaceholder && rawTicker.length > 0) {
+    rendered = `${rendered}\n\n- **Target Ticker**: ${rawTicker}`;
   }
 
   if (!hasManifestPlaceholder && rawManifest.length > 0) {

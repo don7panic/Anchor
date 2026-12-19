@@ -20,9 +20,19 @@ export const normalizedErrorCodeSchema = z.enum([
 ]);
 export type NormalizedErrorCode = z.infer<typeof normalizedErrorCodeSchema>;
 
+export const researchModeSchema = z.enum(["auto", "plan"]);
+export type ResearchMode = z.infer<typeof researchModeSchema>;
+
+export const specialistRoleSchema = z.enum(["equity", "macro", "quant", "risk"]);
+export type SpecialistRole = z.infer<typeof specialistRoleSchema>;
+
+export const specialistStatusSchema = z.enum(["queued", "running", "completed", "failed"]);
+export type SpecialistStatus = z.infer<typeof specialistStatusSchema>;
+
 export const workbenchEventEnvelopeSchema = z.object({
   seq: z.number().int().nonnegative(),
   sessionId: z.string().min(1),
+  turnId: z.string().min(1).optional(),
   timestamp: z.string().min(1),
   schemaVersion: z.literal(WORKBENCH_SCHEMA_VERSION),
 });
@@ -91,12 +101,26 @@ export const runFailedEventSchema = workbenchEventEnvelopeSchema.extend({
 });
 export type RunFailedEvent = z.infer<typeof runFailedEventSchema>;
 
+export const specialistStatusEventSchema = workbenchEventEnvelopeSchema.extend({
+  type: z.literal("specialist.status"),
+  subRunId: z.string().min(1),
+  agent: specialistRoleSchema,
+  label: z.string().min(1),
+  brief: z.string(),
+  status: specialistStatusSchema,
+  evidenceId: evidenceIdSchema.optional(),
+  durationMs: z.number().nonnegative().optional(),
+  error: z.string().optional(),
+});
+export type SpecialistStatusEvent = z.infer<typeof specialistStatusEventSchema>;
+
 export const workbenchEventSchema = z.discriminatedUnion("type", [
   sessionStateEventSchema,
   toolCalledEventSchema,
   toolDeniedEventSchema,
   evidenceRecordedEventSchema,
   agentDeltaEventSchema,
+  specialistStatusEventSchema,
   runCompletedEventSchema,
   runFailedEventSchema,
 ]);

@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { EvidenceRecord, WorkbenchEvent } from "@anchor/shared";
+import type { EvidenceRecord, SessionTurn, WorkbenchEvent } from "@anchor/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { LocalAgentProfile } from "../src/acp/agent-profiles.js";
 import type { AcpRunResult, AcpSessionRunnerOptions } from "../src/acp/session-runner.js";
@@ -13,8 +13,12 @@ import {
   DEFAULT_MAX_TOOL_CALLS,
   DEFAULT_RUN_TIMEOUT_MS,
   MAX_PRIOR_EVIDENCE_MANIFEST_BYTES,
+  MAX_PRIOR_TURNS_CONTEXT_BYTES,
+  MAX_SPECIALIST_BRIEF_CHARS,
   RunManager,
   buildPriorEvidenceManifest,
+  buildPriorTurnsContext,
+  truncateSpecialistBrief,
 } from "../src/orchestrator/run-manager.js";
 import type { MockAcpCapture } from "./mock-acp-agent.js";
 
@@ -128,6 +132,91 @@ describe("buildPriorEvidenceManifest", () => {
   });
 });
 
+function makeTurnRecord(
+  turnIndex: number,
+  status: SessionTurn["status"],
+  prompt: string,
+  markdown?: string,
+): SessionTurn {
+  return {
+    id: `turn-${turnIndex}`,
+    sessionId: "sess-turns",
+    turnIndex,
+    prompt,
+    mode: turnIndex === 1 ? "plan" : "auto",
+    agentId: "agy",
+    skillId: null,
+    status,
+    report:
+      markdown !== undefined
+        ? {
+            schemaVersion: 1,
+            sessionId: "sess-turns",
+            title: `Turn ${turnIndex}`,
+            markdown,
+            frozenEvidence: [],
+            audit: {
+              validCitations: [],
+              missingCitations: [],
+              unusedEvidenceIds: [],
+            },
+            generatedAt: "2026-12-19T12:00:00.000Z",
+          }
+        : null,
+    createdAt: "2026-12-19T12:00:00.000Z",
+    completedAt: status === "RUNNING" ? null : "2026-12-19T12:01:00.000Z",
+  };
+}
+
+describe("buildPriorTurnsContext & truncateSpecialistBrief", () => {
+  it("returns empty string for empty, non-positive budget, or non-completed turns", () => {
+    expect(buildPriorTurnsContext([])).toBe("");
+    expect(buildPriorTurnsContext([makeTurnRecord(1, "COMPLETED", "Hi", "Done")], 0)).toBe("");
+    expect(buildPriorTurnsContext([makeTurnRecord(1, "RUNNING", "In progress")])).toBe("");
+    expect(buildPriorTurnsContext([makeTurnRecord(1, "FAILED", "Failed turn")])).toBe("");
+  });
+
+  it("formats completed turns and keeps most recent turns within byte budget", () => {
+    const turns = [
+      makeTurnRecord(1, "COMPLETED", "Plan AAPL valuation", "# Plan\n1. DCF\n2. Risk"),
+      makeTurnRecord(2, "COMPLETED", "Run full analysis"),
+    ];
+    const full = buildPriorTurnsContext(turns, MAX_PRIOR_TURNS_CONTEXT_BYTES);
+    expect(full).toContain("### Turn 1 (plan)");
+    expect(full).toContain("Plan AAPL valuation");
+    expect(full).toContain("### Turn 2 (auto)");
+    expect(full).toContain("(no report snapshot)");
+    expect(Buffer.byteLength(full, "utf8")).toBeLessThanOrEqual(MAX_PRIOR_TURNS_CONTEXT_BYTES);
+
+    // Many turns exceeding 2 KB budget should omit earlier turns and keep the latest
+    const manyTurns = Array.from({ length: 20 }, (_, i) =>
+      makeTurnRecord(
+        i + 1,
+        "COMPLETED",
+        `Question number ${i + 1} about AAPL financials and peers`,
+        `Detailed answer for turn ${i + 1}: `.repeat(10),
+      ),
+    );
+    const bounded = buildPriorTurnsContext(manyTurns, MAX_PRIOR_TURNS_CONTEXT_BYTES);
+    expect(Buffer.byteLength(bounded, "utf8")).toBeLessThanOrEqual(MAX_PRIOR_TURNS_CONTEXT_BYTES);
+    expect(bounded).toContain("omitted");
+    expect(bounded).toContain("### Turn 20 (auto)");
+
+    // Tiny budget truncates latest turn safely
+    const tiny = buildPriorTurnsContext(manyTurns, 24);
+    expect(Buffer.byteLength(tiny, "utf8")).toBeLessThanOrEqual(24);
+    expect(tiny.length).toBeGreaterThan(0);
+  });
+
+  it("truncates specialist brief strictly <= 240 chars", () => {
+    const longBrief = "Analyze AAPL margin expansion and competitive moat. ".repeat(10);
+    const truncated = truncateSpecialistBrief(longBrief);
+    expect(truncated.length).toBeLessThanOrEqual(MAX_SPECIALIST_BRIEF_CHARS);
+    expect(truncated.endsWith("...")).toBe(true);
+    expect(truncateSpecialistBrief("  short   brief  ")).toBe("short brief");
+  });
+});
+
 describe("RunManager & AcpSessionRunner integration", () => {
   let tempDir: string;
   let repository: AnchorRepository;
@@ -176,6 +265,7 @@ describe("RunManager & AcpSessionRunner integration", () => {
       },
       now: () => "2026-12-19T12:30:00.000Z",
     });
+    mcpServer.setOnRunAgent((request) => runManager.runSpecialist(request));
   });
 
   afterEach(async () => {
@@ -628,4 +718,519 @@ describe("RunManager & AcpSessionRunner integration", () => {
     const shutdownResult = await shutdownHandle.done;
     expect(shutdownResult.status).toBe("INTERRUPTED");
   });
+
+  it("TC-P2-MCP-AGENT-03: enforces specialist concurrency cap (2), queues excess requests, and persists agent_report in shared EvidenceStore", async () => {
+    const session = repository.createSession({
+      title: "AAPL Multi-Specialist Deep Dive",
+      ticker: "AAPL",
+      preferredAgent: "agy",
+    });
+
+    const handle = runManager.startTurn(session.id, {
+      prompt: "Run a comprehensive multi-specialist analysis of AAPL.",
+      mode: "auto",
+      extraEnv: {
+        MOCK_ACP_SCENARIO: "delegate_concurrent",
+        MOCK_ACP_DELEGATE_COUNT: "4",
+        MOCK_ACP_SPECIALIST_DELAY_MS: "180",
+      },
+    });
+
+    const result = await handle.done;
+    expect(result.status).toBe("COMPLETED");
+    expect(result.turnId).toBe(handle.turnId);
+    expect(result.mode).toBe("auto");
+    expect(result.bundle).toBeDefined();
+    expect(result.bundle?.audit.missingCitations).toEqual([]);
+    expect(result.bundle?.audit.validCitations).toHaveLength(4);
+
+    // Inspect specialist.status events for concurrency cap <= 2 and queued -> running -> completed lifecycle
+    const specialistEvents = events.filter((e) => e.type === "specialist.status");
+    const queuedEvents = specialistEvents.filter((e) => e.status === "queued");
+    const runningEvents = specialistEvents.filter((e) => e.status === "running");
+    const completedEvents = specialistEvents.filter((e) => e.status === "completed");
+
+    expect(queuedEvents.length).toBeGreaterThanOrEqual(2);
+    expect(runningEvents).toHaveLength(4);
+    expect(completedEvents).toHaveLength(4);
+
+    let concurrent = 0;
+    let maxConcurrent = 0;
+    for (const ev of specialistEvents) {
+      expect(ev.turnId).toBe(handle.turnId);
+      expect(ev.brief.length).toBeLessThanOrEqual(MAX_SPECIALIST_BRIEF_CHARS);
+      if (ev.status === "running") {
+        concurrent += 1;
+        maxConcurrent = Math.max(maxConcurrent, concurrent);
+      } else if (ev.status === "completed" || ev.status === "failed") {
+        concurrent = Math.max(0, concurrent - 1);
+      }
+    }
+    expect(maxConcurrent).toBeLessThanOrEqual(2);
+    expect(maxConcurrent).toBe(2);
+
+    // All 4 specialist reports persisted as kind === "agent_report" in the same session EvidenceStore
+    const allEvidence = repository.listEvidence(session.id);
+    const agentReports = allEvidence.filter((e) => e.kind === "agent_report");
+    const marketData = allEvidence.filter((e) => e.kind === "data");
+    expect(agentReports).toHaveLength(4);
+    expect(marketData).toHaveLength(4);
+    expect(agentReports.map((r) => r.source).sort()).toEqual([
+      "specialist:equity",
+      "specialist:macro",
+      "specialist:quant",
+      "specialist:risk",
+    ]);
+
+    for (const completed of completedEvents) {
+      expect(completed.evidenceId).toMatch(/^ev_[0-9a-f]{8}$/);
+      expect(completed.durationMs).toBeGreaterThanOrEqual(0);
+    }
+
+    // Turn status updated to COMPLETED with report linked
+    const persistedTurn = repository.getTurn(handle.turnId);
+    expect(persistedTurn?.status).toBe("COMPLETED");
+    expect(persistedTurn?.report).not.toBeNull();
+  }, 15_000);
+
+  it("TC-P2-MCP-AGENT-04: cancelRun cascades kill(-pid) to all running specialists, grandchildren, queued tasks, and cleans 0700 dirs", async () => {
+    const session = repository.createSession({
+      title: "Specialist Cascade Cancel Test",
+      ticker: "AAPL",
+      preferredAgent: "agy",
+    });
+    const specialistPidsPath = path.join(tempDir, "specialist-pids.jsonl");
+
+    let runningCount = 0;
+    let queuedCount = 0;
+    let resolveReady!: () => void;
+    const readyPromise = new Promise<void>((resolve) => {
+      resolveReady = resolve;
+    });
+
+    const cancelEvents: WorkbenchEvent[] = [];
+    const manager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      shutdownGraceMs: 200,
+      onEvent: (event) => {
+        cancelEvents.push(event);
+        if (event.type === "specialist.status") {
+          if (event.status === "running") runningCount += 1;
+          if (event.status === "queued") queuedCount += 1;
+          if (runningCount >= 2 && queuedCount >= 1) {
+            resolveReady();
+          }
+        }
+      },
+    });
+    mcpServer.setOnRunAgent((request) => manager.runSpecialist(request));
+
+    const handle = manager.startTurn(session.id, {
+      prompt: "Delegate 3 hanging specialists",
+      mode: "auto",
+      extraEnv: {
+        MOCK_ACP_SCENARIO: "delegate_and_wait",
+        MOCK_ACP_SPECIALIST_SCENARIO: "specialist_hang",
+        MOCK_ACP_SPECIALIST_SPAWN_GRANDCHILD: "1",
+        MOCK_ACP_SPECIALIST_PIDS_PATH: specialistPidsPath,
+      },
+    });
+
+    await readyPromise;
+
+    // Wait briefly until both running specialist processes have written their PID & cwd records
+    const deadline = Date.now() + 5_000;
+    let childRecords: Array<{
+      role: string;
+      pid: number;
+      cwd: string;
+      cwdMode: number;
+      grandchildPid?: number;
+    }> = [];
+    while (Date.now() < deadline) {
+      if (existsSync(specialistPidsPath)) {
+        const lines = readFileSync(specialistPidsPath, "utf8")
+          .split("\n")
+          .filter((l) => l.trim().length > 0);
+        if (lines.length >= 2) {
+          childRecords = lines.map(
+            (l) =>
+              JSON.parse(l) as {
+                role: string;
+                pid: number;
+                cwd: string;
+                cwdMode: number;
+                grandchildPid?: number;
+              },
+          );
+          break;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    expect(childRecords).toHaveLength(2);
+    for (const child of childRecords) {
+      expect(isPidAlive(child.pid)).toBe(true);
+      expect(child.grandchildPid).toBeDefined();
+      expect(isPidAlive(child.grandchildPid as number)).toBe(true);
+      expect(existsSync(child.cwd)).toBe(true);
+      expect(child.cwdMode).toBe(0o700);
+    }
+
+    const cancelled = await manager.cancelRun(session.id);
+    expect(cancelled).toBe(true);
+
+    const result = await handle.done;
+    expect(result.status).toBe("INTERRUPTED");
+    expect(repository.getSession(session.id)?.status).toBe("INTERRUPTED");
+    expect(repository.getTurn(handle.turnId)?.status).toBe("INTERRUPTED");
+
+    // Zero orphan specialist or grandchild processes, all 0700 dirs removed
+    for (const child of childRecords) {
+      expect(isPidAlive(child.pid)).toBe(false);
+      expect(isPidAlive(child.grandchildPid as number)).toBe(false);
+      expect(existsSync(child.cwd)).toBe(false);
+    }
+
+    const failedSpecialists = cancelEvents.filter(
+      (e) => e.type === "specialist.status" && e.status === "failed",
+    );
+    expect(failedSpecialists.length).toBeGreaterThanOrEqual(3);
+  }, 15_000);
+
+  it("TC-P2-TURN-01: Plan mode hides and rejects run_agent, then Turn 2 Auto mode injects Turn 1 plan and delegates", async () => {
+    const session = repository.createSession({
+      title: "AAPL Plan to Auto Workflow",
+      ticker: "AAPL",
+      preferredAgent: "agy",
+    });
+    const planCapturePath = path.join(tempDir, "capture-plan.json");
+    const autoCapturePath = path.join(tempDir, "capture-auto.json");
+
+    // Turn 1: Plan mode with explicit skillId
+    const planHandle = runManager.startTurn(session.id, {
+      prompt: "Create a structured DCF research plan for AAPL.",
+      mode: "plan",
+      skillId: "dcf-valuation",
+      extraEnv: {
+        MOCK_ACP_SCENARIO: "plan_mode",
+        MOCK_ACP_TRY_FORBIDDEN_DELEGATION: "1",
+        MOCK_ACP_CAPTURE_PATH: planCapturePath,
+      },
+    });
+
+    const planResult = await planHandle.done;
+    expect(planResult.status).toBe("COMPLETED");
+    expect(planResult.mode).toBe("plan");
+    expect(planResult.bundle?.markdown).toContain("AAPL Research Plan");
+
+    const planCapture = JSON.parse(readFileSync(planCapturePath, "utf8")) as MockAcpCapture;
+    expect(planCapture.listedToolNames).toBeDefined();
+    expect(planCapture.listedToolNames).not.toContain("run_agent");
+    // Forced run_agent call in Plan mode was rejected by MCP Server
+    const forcedCall = planCapture.mcpToolResults.find((r) => r.toolName === "run_agent");
+    expect(forcedCall?.isError).toBe(true);
+    // Prompt included Plan mode guidance and dcf-valuation skill SOP
+    expect(planCapture.promptText).toContain("Plan Mode");
+    expect(planCapture.promptText).toContain("dcf-valuation");
+
+    // Turn 2: Auto mode executing the confirmed plan
+    const autoHandle = runManager.startTurn(session.id, {
+      prompt: "Please execute the approved research plan.",
+      mode: "auto",
+      extraEnv: {
+        MOCK_ACP_SCENARIO: "delegate_concurrent",
+        MOCK_ACP_DELEGATE_COUNT: "2",
+        MOCK_ACP_CAPTURE_PATH: autoCapturePath,
+      },
+    });
+
+    const autoResult = await autoHandle.done;
+    expect(autoResult.status).toBe("COMPLETED");
+    expect(autoResult.mode).toBe("auto");
+
+    const autoCapture = JSON.parse(readFileSync(autoCapturePath, "utf8")) as MockAcpCapture;
+    expect(autoCapture.promptText).toContain("## Prior Conversation Context");
+    expect(autoCapture.promptText).toContain("Create a structured DCF research plan for AAPL.");
+    expect(autoCapture.promptText).toContain("AAPL Research Plan");
+
+    const turns = repository.listTurns(session.id);
+    expect(turns).toHaveLength(2);
+    expect(turns[0]?.turnIndex).toBe(1);
+    expect(turns[0]?.mode).toBe("plan");
+    expect(turns[0]?.skillId).toBe("dcf-valuation");
+    expect(turns[0]?.status).toBe("COMPLETED");
+    expect(turns[1]?.turnIndex).toBe(2);
+    expect(turns[1]?.mode).toBe("auto");
+    expect(turns[1]?.status).toBe("COMPLETED");
+  }, 15_000);
+
+  it("TC-P2-TURN-02: rejects concurrent second turn and carries prior turns + evidence manifest into follow-up turn", async () => {
+    const session = repository.createSession({
+      title: "AAPL Multi-Turn Follow-up",
+      ticker: "AAPL",
+      preferredAgent: "agy",
+    });
+    const turn2CapturePath = path.join(tempDir, "capture-turn2.json");
+
+    // Turn 1 collects AAPL quote evidence
+    const turn1Handle = runManager.startTurn(session.id, {
+      prompt: "Fetch AAPL latest quote and summarize.",
+      mode: "auto",
+      agentProfileId: "agy",
+      extraEnv: {
+        MOCK_ACP_SCENARIO: "complete",
+      },
+    });
+
+    // Attempting a concurrent second turn while Turn 1 is active must fail cleanly without creating a turn
+    expect(() =>
+      runManager.startTurn(session.id, {
+        prompt: "Concurrent follow-up should be rejected",
+        mode: "auto",
+      }),
+    ).toThrow("already has an active run");
+    expect(repository.listTurns(session.id)).toHaveLength(1);
+
+    const turn1Result = await turn1Handle.done;
+    expect(turn1Result.status).toBe("COMPLETED");
+    const turn1Evidence = repository.listEvidence(session.id);
+    expect(turn1Evidence).toHaveLength(1);
+
+    // Turn 2 follow-up receives Turn 1 summary + Turn 1 evidence manifest
+    const turn2Handle = runManager.startTurn(session.id, {
+      prompt: "Now compare with prior valuation assumptions.",
+      mode: "auto",
+      extraEnv: {
+        MOCK_ACP_SCENARIO: "multi_turn_echo",
+        MOCK_ACP_CAPTURE_PATH: turn2CapturePath,
+      },
+    });
+
+    const turn2Result = await turn2Handle.done;
+    expect(turn2Result.status).toBe("COMPLETED");
+    expect(turn2Result.bundle?.markdown).toContain("Prior context loaded: true");
+    expect(turn2Result.bundle?.audit.validCitations).toContain(turn1Evidence[0]?.evidenceId);
+
+    const turn2Capture = JSON.parse(readFileSync(turn2CapturePath, "utf8")) as MockAcpCapture;
+    expect(turn2Capture.promptText).toContain("Fetch AAPL latest quote and summarize.");
+    expect(turn2Capture.promptText).toContain(turn1Evidence[0]?.evidenceId as string);
+    expect(repository.listTurns(session.id)).toHaveLength(2);
+  }, 15_000);
+
+  it("covers specialist error, tool-limit, timeout, guard clauses, and explicit turnId binding", async () => {
+    expect(() => runManager.startTurn("missing-session", { prompt: "hi" })).toThrow("not found");
+
+    // 1. runSpecialist guard clauses: unknown runId, mismatched sessionId, and Plan mode parent
+    await expect(
+      runManager.runSpecialist({
+        runId: "unknown-run-id",
+        sessionId: "any",
+        agent: "equity",
+        brief: "Check",
+        task: "Check",
+        evidenceIds: [],
+      }),
+    ).rejects.toThrow("no longer active");
+
+    const session = repository.createSession({
+      title: "Specialist Edge Cases",
+      ticker: "AAPL",
+      preferredAgent: "agy",
+    });
+
+    // Seed an existing evidence record to test attachedEvidence forwarding
+    const seededEv = repository.recordEvidence({
+      sessionId: session.id,
+      kind: "data",
+      source: "yahoo_quote",
+      title: "AAPL Quote",
+      asOf: "2026-12-19T12:00:00.000Z",
+      summary: "AAPL trading at $225.75",
+      rawPayload: { ticker: "AAPL", price: 225.75 },
+    });
+
+    let resolveParent!: (res: AcpRunResult) => void;
+    let specialistRunBehavior: "fail" | "timeout" = "fail";
+
+    const edgeManager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      specialistTimeoutMs: 120,
+      specialistMaxToolCalls: 2,
+      shutdownGraceMs: 150,
+      onEvent: (event) => {
+        events.push(event);
+      },
+      createRunner: (opts: AcpSessionRunnerOptions): AcpSessionRunnerLike => {
+        const isSpecialist = opts.extraEnv?.ANCHOR_SPECIALIST_ROLE !== undefined;
+        if (!isSpecialist) {
+          return {
+            run: async () =>
+              new Promise<AcpRunResult>((resolve) => {
+                resolveParent = resolve;
+              }),
+            terminate: async () => {},
+          };
+        }
+        return {
+          run: async () => {
+            if (specialistRunBehavior === "fail") {
+              throw new Error("Simulated specialist crash");
+            }
+            return new Promise<AcpRunResult>(() => {
+              // Hang until specialistTimeoutMs fires
+            });
+          },
+          terminate: async () => {
+            if (specialistRunBehavior === "timeout") {
+              // Let runSpecialist's catch handle the timeout
+            }
+          },
+        };
+      },
+    });
+
+    // Plan mode parent rejects direct runSpecialist call
+    const planHandle = edgeManager.startRun(session.id, {
+      prompt: "Plan mode guard test",
+      mode: "plan",
+      turnId: "custom-plan-turn-id",
+    });
+    expect(planHandle.turnId).toBe("custom-plan-turn-id");
+
+    await expect(
+      edgeManager.runSpecialist({
+        runId: planHandle.runId,
+        sessionId: session.id,
+        agent: "equity",
+        brief: "Should fail in plan mode",
+        task: "Should fail in plan mode",
+        evidenceIds: [],
+      }),
+    ).rejects.toThrow("Plan mode");
+
+    resolveParent({
+      acpSessionId: "s-plan",
+      stopReason: "end_turn",
+      finalMessage: "# Plan Complete",
+      stderr: "",
+      initializeResponse: { protocolVersion: 1 },
+      newSessionResponse: { sessionId: "s-plan" },
+    });
+    await planHandle.done;
+
+    // Auto mode parent: test specialist failure + specialist tool-call limit via real mock agent
+    const autoHandle = edgeManager.startRun(session.id, {
+      prompt: "Auto specialist failure test",
+      mode: "auto",
+      turnId: "custom-plan-turn-id", // Reuse existing turnId
+    });
+
+    specialistRunBehavior = "fail";
+    await expect(
+      edgeManager.runSpecialist({
+        runId: autoHandle.runId,
+        sessionId: session.id,
+        agent: "quant",
+        brief: "Failing quant brief",
+        task: "Failing quant brief",
+        evidenceIds: [seededEv.evidenceId],
+      }),
+    ).rejects.toThrow("Simulated specialist crash");
+
+    resolveParent({
+      acpSessionId: "s-auto",
+      stopReason: "end_turn",
+      finalMessage: "# Auto Complete",
+      stderr: "",
+      initializeResponse: { protocolVersion: 1 },
+      newSessionResponse: { sessionId: "s-auto" },
+    });
+    await autoHandle.done;
+
+    // Specialist tool-call limit & timeout with dedicated MCP server wired to limitManager
+    const limitEvents: WorkbenchEvent[] = [];
+    let limitManager!: RunManager;
+    const limitMcpServer = new AnchorMcpHttpServer({
+      repository,
+      providers: {
+        yahooQuote: async (ticker) => ({
+          ticker,
+          price: 225.75,
+          currency: "USD",
+          asOf: "2026-12-19T12:00:00.000Z",
+          url: `https://finance.yahoo.com/quote/${ticker}`,
+        }),
+      },
+      onEvidenceRecorded: (record) => limitManager.handleEvidenceRecorded(record),
+      onToolCalled: (event) => limitManager.handleToolCalled(event),
+      onDataSourceError: (event) => limitManager.handleDataSourceError(event),
+    });
+    await limitMcpServer.listen(0);
+
+    try {
+      limitManager = new RunManager({
+        repository,
+        mcpServer: limitMcpServer,
+        agentProfiles: createMockProfiles(),
+        specialistMaxToolCalls: 2,
+        specialistTimeoutMs: 400,
+        shutdownGraceMs: 200,
+        onEvent: (event) => {
+          limitEvents.push(event);
+        },
+      });
+      limitMcpServer.setOnRunAgent((request) => limitManager.runSpecialist(request));
+
+      const limitHandle = limitManager.startTurn(session.id, {
+        prompt: "Delegate specialist that exceeds tool limit",
+        mode: "auto",
+        extraEnv: {
+          MOCK_ACP_SCENARIO: "delegate_concurrent",
+          MOCK_ACP_DELEGATE_COUNT: "1",
+          MOCK_ACP_SPECIALIST_SCENARIO: "specialist_exceed_tool_calls",
+          MOCK_ACP_SPECIALIST_TOOL_CALL_COUNT: "3",
+        },
+      });
+      const limitResult = await limitHandle.done;
+      expect(limitResult.status).toBe("COMPLETED");
+      expect(
+        limitEvents.some(
+          (e) =>
+            e.type === "specialist.status" &&
+            e.status === "failed" &&
+            (e.error?.includes("上限") ?? false),
+        ),
+      ).toBe(true);
+
+      // Specialist timeout path
+      const timeoutHandle = limitManager.startTurn(session.id, {
+        prompt: "Delegate specialist that times out",
+        mode: "auto",
+        extraEnv: {
+          MOCK_ACP_SCENARIO: "delegate_concurrent",
+          MOCK_ACP_DELEGATE_COUNT: "1",
+          MOCK_ACP_SPECIALIST_SCENARIO: "specialist_hang",
+        },
+      });
+      const timeoutResult = await timeoutHandle.done;
+      expect(timeoutResult.status).toBe("COMPLETED");
+      expect(
+        limitEvents.some(
+          (e) =>
+            e.type === "specialist.status" &&
+            e.status === "failed" &&
+            (e.error?.includes("超时") ?? false),
+        ),
+      ).toBe(true);
+    } finally {
+      await limitManager.shutdown();
+      await limitMcpServer.close();
+    }
+  }, 15_000);
 });

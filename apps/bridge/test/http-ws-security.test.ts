@@ -7,8 +7,10 @@ import {
   type WorkbenchEvent,
   cancelSessionResponseSchema,
   createSessionResponseSchema,
+  createTurnResponseSchema,
   datasourceConfigSchema,
   listSessionsResponseSchema,
+  listSkillsResponseSchema,
   preflightResponseSchema,
   resumeSessionResponseSchema,
   sessionDetailResponseSchema,
@@ -776,5 +778,239 @@ describe("AnchorHttpWsServer security & integration (TC-SEC-02, TC-SEC-04)", () 
 
     expect(() => parseCliArgs(["--port", "99999"])).toThrow(/Invalid --port/);
     expect(() => parseCliArgs(["--unknown"])).toThrow(/Unknown CLI argument/);
+  });
+
+  it("TC-P2-HTTP-01: enforces auth/origin on GET /api/skills & POST /api/sessions/:id/turns and supports multi-turn Plan -> Auto flow", async () => {
+    let invocationCount = 0;
+    let releaseTurn2: (() => void) | undefined;
+    const capturedPrompts: string[] = [];
+
+    const createRunner = (): AcpSessionRunnerLike => {
+      invocationCount += 1;
+      const current = invocationCount;
+      let cancelled = false;
+      return {
+        async run(prompt: string): Promise<AcpRunResult> {
+          capturedPrompts.push(prompt);
+          if (current === 1) {
+            return { finalMessage: "# Research Plan\n\n1. Pull AAPL filings.\n2. Run DCF." };
+          }
+          await new Promise<void>((resolve) => {
+            releaseTurn2 = resolve;
+          });
+          if (cancelled) {
+            return { finalMessage: "" };
+          }
+          return { finalMessage: "# AAPL DCF Report\n\nValuation complete." };
+        },
+        async terminate(): Promise<void> {
+          cancelled = true;
+          releaseTurn2?.();
+        },
+      };
+    };
+
+    bridge = await startAnchorBridge({
+      port: 0,
+      dbPath,
+      credentialsPath,
+      webDistDir,
+      agentProfiles: TEST_PROFILES,
+      createRunner,
+    });
+
+    const validHost = `127.0.0.1:${bridge.port}`;
+    const validOrigin = `http://${validHost}`;
+
+    // 1. Unauthenticated GET /api/skills and POST /api/sessions/:id/turns -> 401
+    const unauthSkills = await rawHttpRequest({
+      port: bridge.port,
+      method: "GET",
+      path: "/api/skills",
+      headers: { Host: validHost },
+    });
+    expect(unauthSkills.statusCode).toBe(401);
+
+    const unauthTurn = await rawHttpRequest({
+      port: bridge.port,
+      method: "POST",
+      path: "/api/sessions/some-session/turns",
+      headers: {
+        Host: validHost,
+        Origin: validOrigin,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ prompt: "Follow up" }),
+    });
+    expect(unauthTurn.statusCode).toBe(401);
+
+    // 2. Bootstrap cookie exchange
+    const bootstrapRes = await rawHttpRequest({
+      port: bridge.port,
+      path: `/auth/bootstrap?token=${bridge.bootstrapToken}`,
+      headers: { Host: validHost },
+    });
+    expect(bootstrapRes.statusCode).toBe(302);
+    const cookieHeader = extractCookiePair(bootstrapRes.headers["set-cookie"]);
+
+    // 3. Cross-origin / missing-origin / spoofed-host protections -> 403
+    const evilOriginSkills = await rawHttpRequest({
+      port: bridge.port,
+      method: "GET",
+      path: "/api/skills",
+      headers: {
+        Host: validHost,
+        Origin: "https://evil.example",
+        Cookie: cookieHeader,
+      },
+    });
+    expect(evilOriginSkills.statusCode).toBe(403);
+
+    const missingOriginTurn = await rawHttpRequest({
+      port: bridge.port,
+      method: "POST",
+      path: "/api/sessions/some-session/turns",
+      headers: {
+        Host: validHost,
+        Cookie: cookieHeader,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ prompt: "Follow up" }),
+    });
+    expect(missingOriginTurn.statusCode).toBe(403);
+
+    // 4. Authenticated GET /api/skills -> 16 skills passing listSkillsResponseSchema
+    const skillsRes = await rawHttpRequest({
+      port: bridge.port,
+      method: "GET",
+      path: "/api/skills",
+      headers: { Host: validHost, Cookie: cookieHeader },
+    });
+    expect(skillsRes.statusCode).toBe(200);
+    const parsedSkills = listSkillsResponseSchema.parse(JSON.parse(skillsRes.body));
+    expect(parsedSkills.skills).toHaveLength(16);
+    expect(new Set(parsedSkills.skills.map((s) => s.group))).toEqual(
+      new Set(["Companies", "Valuation", "Markets", "Risk"]),
+    );
+
+    // 5. POST /api/sessions with mode: "plan" -> 201 and completes Turn 1
+    const createRes = await rawHttpRequest({
+      port: bridge.port,
+      method: "POST",
+      path: "/api/sessions",
+      headers: {
+        Host: validHost,
+        Origin: validOrigin,
+        Cookie: cookieHeader,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        ticker: "AAPL",
+        prompt: "Draft a research plan for AAPL",
+        agentId: "agy",
+        mode: "plan",
+      }),
+    });
+    expect(createRes.statusCode).toBe(201);
+    const created = createSessionResponseSchema.parse(JSON.parse(createRes.body));
+    const sessionId = created.session.id;
+
+    // Wait for Turn 1 to finish
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    // 6. GET /api/sessions/:id returns turns[] with Turn 1 in plan mode
+    const detail1Res = await rawHttpRequest({
+      port: bridge.port,
+      method: "GET",
+      path: `/api/sessions/${sessionId}`,
+      headers: { Host: validHost, Cookie: cookieHeader },
+    });
+    expect(detail1Res.statusCode).toBe(200);
+    const detail1 = sessionDetailResponseSchema.parse(JSON.parse(detail1Res.body));
+    expect(detail1.turns).toHaveLength(1);
+    expect(detail1.turns?.[0]?.turnIndex).toBe(1);
+    expect(detail1.turns?.[0]?.mode).toBe("plan");
+    expect(detail1.turns?.[0]?.status).toBe("COMPLETED");
+    expect(detail1.turns?.[0]?.report?.markdown).toContain("Research Plan");
+
+    // 7. POST /api/sessions/:id/turns on unknown session -> 404
+    const unknownTurnRes = await rawHttpRequest({
+      port: bridge.port,
+      method: "POST",
+      path: "/api/sessions/non-existent-session/turns",
+      headers: {
+        Host: validHost,
+        Origin: validOrigin,
+        Cookie: cookieHeader,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        prompt: "Run DCF",
+        mode: "auto",
+      }),
+    });
+    expect(unknownTurnRes.statusCode).toBe(404);
+
+    // 8. POST /api/sessions/:id/turns (mode: "auto" + skillId) -> 202
+    const turn2Res = await rawHttpRequest({
+      port: bridge.port,
+      method: "POST",
+      path: `/api/sessions/${sessionId}/turns`,
+      headers: {
+        Host: validHost,
+        Origin: validOrigin,
+        Cookie: cookieHeader,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        prompt: "Execute the research plan with DCF valuation",
+        mode: "auto",
+        skillId: "dcf-valuation",
+      }),
+    });
+    expect(turn2Res.statusCode).toBe(202);
+    const turn2 = createTurnResponseSchema.parse(JSON.parse(turn2Res.body));
+    expect(turn2.session.id).toBe(sessionId);
+    expect(turn2.turn.turnIndex).toBe(2);
+    expect(turn2.turn.mode).toBe("auto");
+    expect(turn2.turn.skillId).toBe("dcf-valuation");
+
+    // 9. Concurrent POST /api/sessions/:id/turns while Turn 2 is active -> 409 Conflict
+    const conflictRes = await rawHttpRequest({
+      port: bridge.port,
+      method: "POST",
+      path: `/api/sessions/${sessionId}/turns`,
+      headers: {
+        Host: validHost,
+        Origin: validOrigin,
+        Cookie: cookieHeader,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        prompt: "Conflicting concurrent turn",
+        mode: "auto",
+      }),
+    });
+    expect(conflictRes.statusCode).toBe(409);
+
+    // 10. Release Turn 2 and verify GET /api/sessions/:id returns turns.length === 2
+    releaseTurn2?.();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    const detail2Res = await rawHttpRequest({
+      port: bridge.port,
+      method: "GET",
+      path: `/api/sessions/${sessionId}`,
+      headers: { Host: validHost, Cookie: cookieHeader },
+    });
+    expect(detail2Res.statusCode).toBe(200);
+    const detail2 = sessionDetailResponseSchema.parse(JSON.parse(detail2Res.body));
+    expect(detail2.turns).toHaveLength(2);
+    expect(detail2.turns?.[1]?.turnIndex).toBe(2);
+    expect(detail2.turns?.[1]?.mode).toBe("auto");
+    expect(detail2.turns?.[1]?.skillId).toBe("dcf-valuation");
+    expect(detail2.turns?.[1]?.status).toBe("COMPLETED");
+    expect(detail2.turns?.[1]?.report?.markdown).toContain("AAPL DCF Report");
+    expect(capturedPrompts).toHaveLength(2);
   });
 });

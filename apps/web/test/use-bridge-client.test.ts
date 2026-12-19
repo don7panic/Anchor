@@ -6,6 +6,9 @@ import {
   type PreflightResponse,
   type ReportBundle,
   type ResearchSession,
+  type SessionTurn,
+  type SkillGroup,
+  type SkillSummary,
   WORKBENCH_SCHEMA_VERSION,
   type WorkbenchEvent,
 } from "@anchor/shared";
@@ -13,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   BridgeApiError,
   type BridgeWebSocket,
+  LEGACY_TURN_KEY,
   type WebSocketConstructor,
   createBridgeClient,
   resetBridgeClient,
@@ -224,6 +228,10 @@ describe("useBridgeClient", () => {
   });
 
   it("handles tool.called updates, tool.denied alerts, run.failed, run.completed, and out-of-order seq sorting", () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => makeResponse({ message: "Not mocked" }, 404)),
+    );
     const sessionId = "sess_events";
     const client = createBridgeClient({
       WebSocketImpl: MockWebSocket as unknown as WebSocketConstructor,
@@ -493,5 +501,654 @@ describe("useBridgeClient", () => {
     authed = true;
     await client.fetchPreflight();
     expect(client.authRequired.value).toBe(false);
+  });
+
+  it("TC-P2-WEB-01: loads 16 skills, manages multi-turn createTurn (auto/plan + skillId), specialist.status FSM, turnId grouping, and terminal refresh", async () => {
+    const groups: readonly SkillGroup[] = ["Companies", "Valuation", "Markets", "Risk"];
+    const mockSkills: SkillSummary[] = Array.from({ length: 16 }, (_, idx) => ({
+      id: `skill-${idx + 1}`,
+      name: `Skill ${idx + 1}`,
+      group: groups[idx % 4] ?? "Companies",
+      description: `Financial research skill #${idx + 1}`,
+      recommendedTools: ["yahoo_quote", "quant_dcf"],
+    }));
+
+    const baseSession: ResearchSession = {
+      id: "sess_p2_1",
+      title: "NVDA Multi-Turn Research",
+      ticker: "NVDA",
+      status: "RUNNING",
+      preferredAgent: "agy",
+      createdAt: "2026-12-19T11:00:00Z",
+      updatedAt: "2026-12-19T11:00:00Z",
+    };
+
+    const turn1: SessionTurn = {
+      id: "turn_1",
+      sessionId: "sess_p2_1",
+      turnIndex: 1,
+      prompt: "Draft a research plan for NVDA",
+      mode: "plan",
+      agentId: "agy",
+      skillId: "company-snapshot",
+      status: "COMPLETED",
+      report: null,
+      createdAt: "2026-12-19T11:00:00Z",
+      completedAt: "2026-12-19T11:01:00Z",
+    };
+
+    const turn2Running: SessionTurn = {
+      id: "turn_2",
+      sessionId: "sess_p2_1",
+      turnIndex: 2,
+      prompt: "Execute plan with DCF valuation",
+      mode: "auto",
+      agentId: "agy",
+      skillId: "dcf-valuation",
+      status: "RUNNING",
+      report: null,
+      createdAt: "2026-12-19T11:02:00Z",
+      completedAt: null,
+    };
+
+    const turn2Bundle: ReportBundle = {
+      schemaVersion: 1,
+      sessionId: "sess_p2_1",
+      title: "NVDA DCF Valuation",
+      markdown: "Valuation supported by [ev_22223333].",
+      frozenEvidence: [
+        {
+          evidenceId: "ev_22223333",
+          sessionId: "sess_p2_1",
+          kind: "agent_report",
+          source: "specialist:quant",
+          title: "Quant Specialist Report",
+          asOf: "2026-12-19T11:03:00Z",
+          summary: "Monte Carlo & DCF sensitivity complete",
+          rawPayload: { fairValue: 145 },
+          contentHash: "hash_quant",
+          createdAt: "2026-12-19T11:03:00Z",
+        },
+      ],
+      audit: {
+        validCitations: ["ev_22223333"],
+        missingCitations: [],
+        unusedEvidenceIds: [],
+      },
+      generatedAt: "2026-12-19T11:04:00Z",
+    };
+
+    const turn2Completed: SessionTurn = {
+      ...turn2Running,
+      status: "COMPLETED",
+      report: turn2Bundle,
+      completedAt: "2026-12-19T11:04:00Z",
+    };
+
+    let detailRefreshCount = 0;
+    const turnPayloads: unknown[] = [];
+    const sessionPayloads: unknown[] = [];
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      expect(init?.credentials).toBe("same-origin");
+
+      if (url === "/api/skills" && init?.method === "GET") {
+        return makeResponse({ skills: mockSkills });
+      }
+      if (url === "/api/sessions" && init?.method === "POST") {
+        sessionPayloads.push(JSON.parse(String(init.body)));
+        return makeResponse({ session: baseSession }, 201);
+      }
+      if (url === "/api/sessions/sess_p2_1/turns" && init?.method === "POST") {
+        turnPayloads.push(JSON.parse(String(init.body)));
+        return makeResponse(
+          {
+            session: { ...baseSession, status: "RUNNING" },
+            turn: turn2Running,
+          },
+          201,
+        );
+      }
+      if (url === "/api/sessions/sess_p2_1" && init?.method === "GET") {
+        detailRefreshCount += 1;
+        if (detailRefreshCount === 1) {
+          return makeResponse({
+            session: { ...baseSession, status: "IDLE" },
+            turns: [turn1],
+            report: null,
+            evidence: [],
+            events: [
+              {
+                seq: 1,
+                sessionId: "sess_p2_1",
+                turnId: "turn_1",
+                timestamp: "2026-12-19T11:00:10Z",
+                schemaVersion: WORKBENCH_SCHEMA_VERSION,
+                type: "agent.delta",
+                stream: "message",
+                text: "Plan outline ready.",
+              },
+            ],
+          });
+        }
+        return makeResponse({
+          session: { ...baseSession, status: "COMPLETED" },
+          turns: [turn1, turn2Completed],
+          report: turn2Bundle,
+          evidence: turn2Bundle.frozenEvidence,
+        });
+      }
+      return makeResponse({ message: "Not found" }, 404);
+    });
+
+    const client = createBridgeClient({
+      fetchImpl,
+      WebSocketImpl: MockWebSocket as unknown as WebSocketConstructor,
+    });
+
+    // 1. Load 16 skills
+    const loadedSkills = await client.fetchSkills();
+    expect(loadedSkills).toHaveLength(16);
+    expect(client.skills.value).toHaveLength(16);
+    expect(client.skills.value[15]?.id).toBe("skill-16");
+
+    // 2. Create session with plan mode
+    const created = await client.createSession({
+      ticker: "NVDA",
+      prompt: "Draft a research plan for NVDA",
+      agentId: "agy",
+      skillId: "company-snapshot",
+      mode: "plan",
+    });
+    expect(created.id).toBe("sess_p2_1");
+    expect(sessionPayloads[0]).toMatchObject({ mode: "plan", skillId: "company-snapshot" });
+
+    // Load initial session detail (Turn 1 completed)
+    await client.getSession("sess_p2_1");
+    expect(client.turns.value).toHaveLength(1);
+    expect(client.eventsByTurn.value.turn_1).toHaveLength(1);
+    expect(client.turnStreams.value.turn_1?.rawTrace).toBe("Plan outline ready.");
+
+    // 3. Create Turn 2 in auto mode with skillId -> auto-connects WebSocket
+    const turnResp = await client.createTurn("sess_p2_1", {
+      prompt: "Execute plan with DCF valuation",
+      mode: "auto",
+      skillId: "dcf-valuation",
+    });
+    expect(turnResp.turn.id).toBe("turn_2");
+    expect(turnPayloads[0]).toEqual({
+      prompt: "Execute plan with DCF valuation",
+      mode: "auto",
+      skillId: "dcf-valuation",
+    });
+    expect(client.turns.value.map((t) => t.id)).toEqual(["turn_1", "turn_2"]);
+    expect(MockWebSocket.instances).toHaveLength(1);
+
+    const socket = MockWebSocket.instances[0];
+    socket?.triggerOpen();
+    expect(JSON.parse(socket?.sentFrames[0] ?? "{}")).toEqual({
+      type: "subscribe",
+      sessionId: "sess_p2_1",
+      lastSeq: 1,
+    });
+
+    // 4. Specialist FSM: queued -> running -> completed (with evidenceId) + failed specialist
+    socket?.triggerEvent({
+      seq: 2,
+      sessionId: "sess_p2_1",
+      turnId: "turn_2",
+      timestamp: "2026-12-19T11:02:10Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "specialist.status",
+      subRunId: "sub_quant_1",
+      agent: "quant",
+      label: "量化与技术研究",
+      brief: "Compute DCF sensitivity and volatility",
+      status: "queued",
+    });
+    expect(client.specialistRuns.value).toHaveLength(1);
+    expect(client.specialistRuns.value[0]?.status).toBe("queued");
+
+    socket?.triggerEvent({
+      seq: 3,
+      sessionId: "sess_p2_1",
+      turnId: "turn_2",
+      timestamp: "2026-12-19T11:02:15Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "specialist.status",
+      subRunId: "sub_quant_1",
+      agent: "quant",
+      label: "量化与技术研究",
+      brief: "Running DCF & Monte Carlo",
+      status: "running",
+    });
+    expect(client.specialistRuns.value).toHaveLength(1);
+    expect(client.specialistRuns.value[0]?.status).toBe("running");
+
+    socket?.triggerEvent({
+      seq: 4,
+      sessionId: "sess_p2_1",
+      turnId: "turn_2",
+      timestamp: "2026-12-19T11:03:00Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "specialist.status",
+      subRunId: "sub_quant_1",
+      agent: "quant",
+      label: "量化与技术研究",
+      brief: "DCF sensitivity complete",
+      status: "completed",
+      evidenceId: "ev_22223333",
+      durationMs: 45_000,
+    });
+    socket?.triggerEvent({
+      seq: 5,
+      sessionId: "sess_p2_1",
+      turnId: "turn_2",
+      timestamp: "2026-12-19T11:03:05Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "specialist.status",
+      subRunId: "sub_risk_1",
+      agent: "risk",
+      label: "风险评估",
+      brief: "Assess tail risk",
+      status: "failed",
+      error: "Specialist timed out",
+    });
+
+    expect(client.specialistRuns.value).toHaveLength(2);
+    expect(client.specialistRuns.value[0]).toMatchObject({
+      subRunId: "sub_quant_1",
+      agent: "quant",
+      status: "completed",
+      evidenceId: "ev_22223333",
+      durationMs: 45_000,
+      turnId: "turn_2",
+      updatedAt: "2026-12-19T11:03:00Z",
+    });
+    expect(client.specialistRuns.value[1]).toMatchObject({
+      subRunId: "sub_risk_1",
+      status: "failed",
+      error: "Specialist timed out",
+    });
+
+    // 5. Turn-scoped tool calls & streams
+    socket?.triggerEvent({
+      seq: 6,
+      sessionId: "sess_p2_1",
+      turnId: "turn_2",
+      timestamp: "2026-12-19T11:03:10Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "tool.called",
+      toolName: "quant_dcf",
+      callId: "call_dcf",
+      status: "succeeded",
+      evidenceId: "ev_22223333",
+    });
+    socket?.triggerEvent({
+      seq: 7,
+      sessionId: "sess_p2_1",
+      turnId: "turn_2",
+      timestamp: "2026-12-19T11:03:20Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "agent.delta",
+      stream: "thought",
+      text: "Synthesizing DCF result.",
+    });
+    socket?.triggerEvent({
+      seq: 8,
+      sessionId: "sess_p2_1",
+      turnId: "turn_2",
+      timestamp: "2026-12-19T11:03:25Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "agent.delta",
+      stream: "message",
+      text: "Fair value is $145.",
+    });
+
+    expect(client.eventsByTurn.value.turn_1).toHaveLength(1);
+    expect(client.eventsByTurn.value.turn_2).toHaveLength(7);
+    expect(client.turnStreams.value.turn_2?.thoughtTrace).toBe("Synthesizing DCF result.");
+    expect(client.turnStreams.value.turn_2?.rawTrace).toBe("Fair value is $145.");
+    expect(client.turnStreams.value.turn_2?.toolCalls).toHaveLength(1);
+    expect(client.turnStreams.value.turn_2?.specialistRuns).toHaveLength(2);
+
+    // 6. Terminal run.completed event triggers background session refresh & updates turn_2
+    socket?.triggerEvent({
+      seq: 9,
+      sessionId: "sess_p2_1",
+      turnId: "turn_2",
+      timestamp: "2026-12-19T11:04:00Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "run.completed",
+      bundle: turn2Bundle,
+    });
+
+    // Flush microtasks for background refresh
+    await vi.waitFor(() => {
+      expect(detailRefreshCount).toBe(2);
+    });
+
+    expect(client.sessionStatus.value).toBe("COMPLETED");
+    expect(client.turns.value[1]?.status).toBe("COMPLETED");
+    expect(client.turns.value[1]?.report?.title).toBe("NVDA DCF Valuation");
+    expect(client.evidence.value.some((e) => e.evidenceId === "ev_22223333")).toBe(true);
+  });
+
+  it("TC-P2-WEB-01: safely groups legacy events without turnId and clears specialistRuns/turns on cross-session switch", async () => {
+    const sessionA: ResearchSession = {
+      id: "sess_a",
+      title: "Session A",
+      ticker: "AAPL",
+      status: "COMPLETED",
+      preferredAgent: "agy",
+      createdAt: "2026-12-19T10:00:00Z",
+      updatedAt: "2026-12-19T10:05:00Z",
+    };
+    const sessionB: ResearchSession = {
+      id: "sess_b",
+      title: "Session B",
+      ticker: "MSFT",
+      status: "IDLE",
+      preferredAgent: "codex",
+      createdAt: "2026-12-19T12:00:00Z",
+      updatedAt: "2026-12-19T12:00:00Z",
+    };
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/skills") {
+        return makeResponse({
+          skills: [
+            {
+              id: "full-analysis",
+              name: "Full Analysis",
+              group: "Companies",
+              description: "Complete analysis",
+              recommendedTools: ["yahoo_quote"],
+            },
+          ],
+        });
+      }
+      if (url === "/api/sessions/sess_b") {
+        return makeResponse({
+          session: sessionB,
+          turns: [],
+          report: null,
+          evidence: [],
+        });
+      }
+      if (url === "/api/sessions/sess_a") {
+        return makeResponse({
+          session: sessionA,
+          turns: [
+            {
+              id: "turn_a1",
+              sessionId: "sess_a",
+              turnIndex: 1,
+              prompt: "Analyze AAPL",
+              mode: "auto",
+              agentId: "agy",
+              skillId: null,
+              status: "COMPLETED",
+              report: null,
+              createdAt: "2026-12-19T10:00:00Z",
+              completedAt: "2026-12-19T10:05:00Z",
+            },
+          ],
+          report: null,
+          evidence: [],
+        });
+      }
+      return makeResponse({ message: "Not found" }, 404);
+    });
+
+    const client = createBridgeClient({
+      fetchImpl,
+      WebSocketImpl: MockWebSocket as unknown as WebSocketConstructor,
+    });
+
+    await client.fetchSkills();
+    expect(client.skills.value).toHaveLength(1);
+
+    // Phase 1 legacy events without turnId when turns[] is empty -> grouped under LEGACY_TURN_KEY
+    client.connect("sess_legacy");
+    const legacySocket = MockWebSocket.instances[0];
+    legacySocket?.triggerOpen();
+    legacySocket?.triggerEvent({
+      seq: 1,
+      sessionId: "sess_legacy",
+      timestamp: "2026-12-19T09:00:00Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "agent.delta",
+      stream: "message",
+      text: "Phase 1 legacy output.",
+    });
+
+    expect(client.eventsByTurn.value[LEGACY_TURN_KEY]).toHaveLength(1);
+    expect(client.turnStreams.value[LEGACY_TURN_KEY]?.rawTrace).toBe("Phase 1 legacy output.");
+
+    // Switch to sess_a with turns and specialistRuns
+    await client.getSession("sess_a");
+    expect(client.turns.value).toHaveLength(1);
+    expect(client.eventsByTurn.value[LEGACY_TURN_KEY]).toBeUndefined();
+
+    client.ingestEvents([
+      {
+        seq: 1,
+        sessionId: "sess_a",
+        timestamp: "2026-12-19T10:01:00Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "specialist.status",
+        subRunId: "sub_a1",
+        agent: "equity",
+        label: "权益基本面研究",
+        brief: "Review AAPL 10-K",
+        status: "running",
+      },
+    ]);
+    expect(client.specialistRuns.value).toHaveLength(1);
+    // Legacy event without turnId while turns=[turn_a1] falls back to latest turn (turn_a1)
+    expect(client.eventsByTurn.value.turn_a1).toHaveLength(1);
+    expect(client.turnStreams.value.turn_a1?.specialistRuns).toHaveLength(1);
+
+    // Switch to sess_b -> must wipe specialistRuns and turns from sess_a, but preserve global skills
+    await client.getSession("sess_b");
+    expect(client.activeSession.value?.id).toBe("sess_b");
+    expect(client.turns.value).toHaveLength(0);
+    expect(client.specialistRuns.value).toHaveLength(0);
+    expect(client.events.value).toHaveLength(0);
+    expect(client.skills.value).toHaveLength(1);
+  });
+
+  it("TC-P2-WEB-01: reconnects WebSocket when createTurn switches to a different session while an older socket is open", async () => {
+    const sessionA: ResearchSession = {
+      id: "sess_old",
+      title: "Old Session",
+      ticker: "AAPL",
+      status: "RUNNING",
+      preferredAgent: "agy",
+      createdAt: "2026-12-19T10:00:00Z",
+      updatedAt: "2026-12-19T10:00:00Z",
+    };
+    const sessionB: ResearchSession = {
+      id: "sess_new",
+      title: "New Session",
+      ticker: "NVDA",
+      status: "RUNNING",
+      preferredAgent: "agy",
+      createdAt: "2026-12-19T11:00:00Z",
+      updatedAt: "2026-12-19T11:00:00Z",
+    };
+    const turnB: SessionTurn = {
+      id: "turn_b1",
+      sessionId: "sess_new",
+      turnIndex: 1,
+      prompt: "Analyze NVDA",
+      mode: "auto",
+      agentId: "agy",
+      skillId: null,
+      status: "RUNNING",
+      report: null,
+      createdAt: "2026-12-19T11:00:00Z",
+      completedAt: null,
+    };
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/sessions/sess_new/turns" && init?.method === "POST") {
+        return makeResponse({ session: sessionB, turn: turnB }, 201);
+      }
+      return makeResponse({ message: "Not found" }, 404);
+    });
+
+    const client = createBridgeClient({
+      fetchImpl,
+      WebSocketImpl: MockWebSocket as unknown as WebSocketConstructor,
+    });
+
+    // Connect actively to sessionA first
+    client.connect(sessionA.id);
+    expect(MockWebSocket.instances).toHaveLength(1);
+    const oldSocket = MockWebSocket.instances[0];
+    oldSocket?.triggerOpen();
+    expect(client.wsStatus.value).toBe("connected");
+
+    // Ingest specialist event on sessionA
+    oldSocket?.triggerEvent({
+      seq: 1,
+      sessionId: sessionA.id,
+      timestamp: "2026-12-19T10:00:05Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "specialist.status",
+      subRunId: "sub_old",
+      agent: "macro",
+      label: "宏观策略研究",
+      brief: "Macro check",
+      status: "running",
+    });
+    expect(client.specialistRuns.value).toHaveLength(1);
+
+    // Call createTurn on sessionB while sessionA's socket is still active
+    await client.createTurn(sessionB.id, { prompt: "Analyze NVDA", mode: "auto" });
+
+    expect(oldSocket?.closed).toBe(true);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    const newSocket = MockWebSocket.instances[1];
+    expect(client.activeSession.value?.id).toBe("sess_new");
+    expect(client.specialistRuns.value).toHaveLength(0);
+    expect(client.turns.value.map((t) => t.id)).toEqual(["turn_b1"]);
+
+    newSocket?.triggerOpen();
+    expect(JSON.parse(newSocket?.sentFrames[0] ?? "{}")).toEqual({
+      type: "subscribe",
+      sessionId: "sess_new",
+      lastSeq: 0,
+    });
+  });
+
+  it("TC-P2-WEB-01: avoids redundant background refresh on replayed terminal events and aborts in-flight refresh on session switch", async () => {
+    const sessionA: ResearchSession = {
+      id: "sess_refresh_a",
+      title: "Refresh A",
+      ticker: "AAPL",
+      status: "RUNNING",
+      preferredAgent: "agy",
+      createdAt: "2026-12-19T10:00:00Z",
+      updatedAt: "2026-12-19T10:00:00Z",
+    };
+    const sessionB: ResearchSession = {
+      id: "sess_refresh_b",
+      title: "Refresh B",
+      ticker: "MSFT",
+      status: "IDLE",
+      preferredAgent: "codex",
+      createdAt: "2026-12-19T11:00:00Z",
+      updatedAt: "2026-12-19T11:00:00Z",
+    };
+
+    let getACount = 0;
+    let firstASignal: AbortSignal | undefined;
+    let resolveFirstA: ((res: Response) => void) | undefined;
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/sessions/sess_refresh_a") {
+        getACount += 1;
+        if (getACount === 1) {
+          return makeResponse({ session: sessionA, turns: [], report: null, evidence: [] });
+        }
+        // Hold second GET /api/sessions/sess_refresh_a (background refresh) pending so we can observe abort
+        firstASignal = init?.signal as AbortSignal | undefined;
+        return await new Promise<Response>((resolve) => {
+          resolveFirstA = resolve;
+        });
+      }
+      if (url === "/api/sessions/sess_refresh_b") {
+        return makeResponse({ session: sessionB, turns: [], report: null, evidence: [] });
+      }
+      return makeResponse({ message: "Not found" }, 404);
+    });
+
+    const client = createBridgeClient({
+      fetchImpl,
+      WebSocketImpl: MockWebSocket as unknown as WebSocketConstructor,
+    });
+
+    await client.getSession(sessionA.id);
+    client.connect(sessionA.id);
+    const socket = MockWebSocket.instances[0];
+    socket?.triggerOpen();
+
+    const completedEvent: WorkbenchEvent = {
+      seq: 1,
+      sessionId: sessionA.id,
+      timestamp: "2026-12-19T10:02:00Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "run.completed",
+    };
+
+    // Trigger terminal event once -> initiates background refresh #1 (getACount === 2)
+    socket?.triggerEvent(completedEvent);
+    expect(getACount).toBe(2);
+    expect(firstASignal?.aborted).toBe(false);
+
+    // Replaying duplicate seq=1 must NOT trigger another GET /api/sessions/sess_refresh_a
+    socket?.triggerEvent(completedEvent);
+    expect(getACount).toBe(2);
+
+    // Switching to sessionB must abort the in-flight background refresh for sessionA
+    await client.getSession(sessionB.id);
+    expect(firstASignal?.aborted).toBe(true);
+    expect(client.activeSession.value?.id).toBe(sessionB.id);
+
+    // Even if the stale promise resolves late with sessionA data, sessionB state remains untouched
+    resolveFirstA?.(
+      makeResponse({
+        session: { ...sessionA, status: "COMPLETED" },
+        turns: [
+          {
+            id: "stale_turn_a",
+            sessionId: sessionA.id,
+            turnIndex: 1,
+            prompt: "Stale",
+            mode: "auto",
+            agentId: "agy",
+            skillId: null,
+            status: "COMPLETED",
+            report: null,
+            createdAt: "2026-12-19T10:00:00Z",
+            completedAt: "2026-12-19T10:02:00Z",
+          },
+        ],
+        report: null,
+        evidence: [],
+      }),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(client.activeSession.value?.id).toBe(sessionB.id);
+    expect(client.turns.value).toHaveLength(0);
   });
 });

@@ -109,6 +109,7 @@ export async function startAnchorBridge(
     ...(requestedPort > 0 ? { expectedPort: requestedPort } : {}),
     getSecUserAgent: () => credentialsStore.getSecUserAgent(),
     ...(options.maxToolCalls !== undefined ? { maxToolCalls: options.maxToolCalls } : {}),
+    ...(options.skillsDir !== undefined ? { skillsDir: options.skillsDir } : {}),
     ...(options.providers !== undefined ? { providers: options.providers } : {}),
     ...(options.passthroughProxies !== undefined
       ? { passthroughProxies: options.passthroughProxies }
@@ -150,6 +151,7 @@ export async function startAnchorBridge(
   };
   const runManager = new RunManager(runManagerOptions);
   refs.runManager = runManager;
+  mcpServer.setOnRunAgent((request) => runManager.runSpecialist(request));
 
   const serverOptions: AnchorHttpWsServerOptions = {
     repository,
@@ -157,6 +159,7 @@ export async function startAnchorBridge(
     mcpServer,
     runManager,
     ...(options.webDistDir !== undefined ? { webDistDir: options.webDistDir } : {}),
+    ...(options.skillsDir !== undefined ? { skillsDir: options.skillsDir } : {}),
     ...(options.agentProfiles !== undefined ? { agentProfiles: options.agentProfiles } : {}),
     ...(options.agentsConfigPath !== undefined
       ? { agentsConfigPath: options.agentsConfigPath }

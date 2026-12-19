@@ -4,8 +4,11 @@ import {
   type EvidenceKind,
   type EvidenceRecord,
   type ReportBundle,
+  type ResearchMode,
   type ResearchSession,
   type SessionStatus,
+  type SessionTurn,
+  type SessionTurnStatus,
   WORKBENCH_SCHEMA_VERSION,
   type WorkbenchEvent,
   reportBundleSchema,
@@ -59,6 +62,22 @@ export interface ReportSnapshotRecord {
   createdAt: string;
 }
 
+export interface CreateTurnInput {
+  id?: string;
+  sessionId: string;
+  prompt: string;
+  mode?: ResearchMode;
+  agentId: string;
+  skillId?: string | null;
+  status?: SessionTurnStatus;
+  createdAt?: string;
+}
+
+export interface UpdateTurnStatusOptions {
+  reportSnapshotId?: string | null;
+  completedAt?: string | null;
+}
+
 interface SessionRow {
   id: string;
   title: string;
@@ -97,6 +116,21 @@ interface ReportSnapshotRow {
   schema_version: number;
   bundle_json: string;
   created_at: string;
+}
+
+interface SessionTurnRow {
+  id: string;
+  session_id: string;
+  turn_index: number;
+  prompt: string;
+  mode: ResearchMode;
+  agent_id: string;
+  skill_id: string | null;
+  status: SessionTurnStatus;
+  report_snapshot_id: string | null;
+  report_bundle_json: string | null;
+  created_at: string;
+  completed_at: string | null;
 }
 
 function hasToJson(value: object): value is { toJSON: () => unknown } {
@@ -189,6 +223,27 @@ function mapReportSnapshotRow(row: ReportSnapshotRow): ReportSnapshotRecord {
     schemaVersion: row.schema_version,
     bundle,
     createdAt: row.created_at,
+  };
+}
+
+function mapTurnRow(row: SessionTurnRow): SessionTurn {
+  const report =
+    row.report_bundle_json !== null
+      ? reportBundleSchema.parse(JSON.parse(row.report_bundle_json) as unknown)
+      : null;
+
+  return {
+    id: row.id,
+    sessionId: row.session_id,
+    turnIndex: row.turn_index,
+    prompt: row.prompt,
+    mode: row.mode,
+    agentId: row.agent_id,
+    skillId: row.skill_id,
+    status: row.status,
+    report,
+    createdAt: row.created_at,
+    completedAt: row.completed_at,
   };
 }
 
@@ -286,14 +341,167 @@ export class AnchorRepository {
 
   reconcileInterruptedSessions(now?: string): number {
     const updatedAt = now ?? new Date().toISOString();
-    const result = this.db
+    const reconcileTx = this.db.transaction((): number => {
+      const sessionResult = this.db
+        .prepare(
+          `UPDATE research_sessions
+           SET status = 'INTERRUPTED', updated_at = ?
+           WHERE status = 'RUNNING'`,
+        )
+        .run(updatedAt);
+
+      this.db
+        .prepare(
+          `UPDATE session_turns
+           SET status = 'INTERRUPTED', completed_at = COALESCE(completed_at, ?)
+           WHERE status = 'RUNNING'`,
+        )
+        .run(updatedAt);
+
+      return sessionResult.changes;
+    });
+
+    return reconcileTx();
+  }
+
+  createTurn(input: CreateTurnInput): SessionTurn {
+    const id = input.id ?? randomUUID();
+    const mode: ResearchMode = input.mode ?? "auto";
+    const skillId = input.skillId ?? null;
+    const status: SessionTurnStatus = input.status ?? "RUNNING";
+    const createdAt = input.createdAt ?? new Date().toISOString();
+
+    const insertTx = this.db.transaction((): number => {
+      const maxRow = this.db
+        .prepare(
+          `SELECT COALESCE(MAX(turn_index), 0) AS max_index
+           FROM session_turns
+           WHERE session_id = ?`,
+        )
+        .get(input.sessionId) as { max_index: number };
+
+      const nextIndex = maxRow.max_index + 1;
+
+      this.db
+        .prepare(
+          `INSERT INTO session_turns (
+            id, session_id, turn_index, prompt, mode, agent_id, skill_id,
+            status, report_snapshot_id, created_at, completed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
+        )
+        .run(
+          id,
+          input.sessionId,
+          nextIndex,
+          input.prompt,
+          mode,
+          input.agentId,
+          skillId,
+          status,
+          createdAt,
+        );
+
+      return nextIndex;
+    });
+
+    const turnIndex = insertTx();
+
+    return {
+      id,
+      sessionId: input.sessionId,
+      turnIndex,
+      prompt: input.prompt,
+      mode,
+      agentId: input.agentId,
+      skillId,
+      status,
+      report: null,
+      createdAt,
+      completedAt: null,
+    };
+  }
+
+  getTurn(id: string): SessionTurn | null {
+    const row = this.db
       .prepare(
-        `UPDATE research_sessions
-         SET status = 'INTERRUPTED', updated_at = ?
-         WHERE status = 'RUNNING'`,
+        `SELECT t.id, t.session_id, t.turn_index, t.prompt, t.mode, t.agent_id,
+                t.skill_id, t.status, t.report_snapshot_id, rs.bundle_json AS report_bundle_json,
+                t.created_at, t.completed_at
+         FROM session_turns t
+         LEFT JOIN report_snapshots rs ON rs.id = t.report_snapshot_id
+         WHERE t.id = ?`,
       )
-      .run(updatedAt);
-    return result.changes;
+      .get(id) as SessionTurnRow | undefined;
+
+    return row ? mapTurnRow(row) : null;
+  }
+
+  listTurns(sessionId: string): SessionTurn[] {
+    const rows = this.db
+      .prepare(
+        `SELECT t.id, t.session_id, t.turn_index, t.prompt, t.mode, t.agent_id,
+                t.skill_id, t.status, t.report_snapshot_id, rs.bundle_json AS report_bundle_json,
+                t.created_at, t.completed_at
+         FROM session_turns t
+         LEFT JOIN report_snapshots rs ON rs.id = t.report_snapshot_id
+         WHERE t.session_id = ?
+         ORDER BY t.turn_index ASC`,
+      )
+      .all(sessionId) as SessionTurnRow[];
+
+    return rows.map(mapTurnRow);
+  }
+
+  getLatestTurn(sessionId: string): SessionTurn | null {
+    const row = this.db
+      .prepare(
+        `SELECT t.id, t.session_id, t.turn_index, t.prompt, t.mode, t.agent_id,
+                t.skill_id, t.status, t.report_snapshot_id, rs.bundle_json AS report_bundle_json,
+                t.created_at, t.completed_at
+         FROM session_turns t
+         LEFT JOIN report_snapshots rs ON rs.id = t.report_snapshot_id
+         WHERE t.session_id = ?
+         ORDER BY t.turn_index DESC
+         LIMIT 1`,
+      )
+      .get(sessionId) as SessionTurnRow | undefined;
+
+    return row ? mapTurnRow(row) : null;
+  }
+
+  updateTurnStatus(
+    id: string,
+    status: SessionTurnStatus,
+    options?: UpdateTurnStatusOptions,
+  ): SessionTurn | null {
+    const completedAt =
+      options?.completedAt !== undefined
+        ? options.completedAt
+        : status === "RUNNING"
+          ? null
+          : new Date().toISOString();
+
+    const result =
+      options?.reportSnapshotId !== undefined
+        ? this.db
+            .prepare(
+              `UPDATE session_turns
+               SET status = ?, report_snapshot_id = ?, completed_at = ?
+               WHERE id = ?`,
+            )
+            .run(status, options.reportSnapshotId, completedAt, id)
+        : this.db
+            .prepare(
+              `UPDATE session_turns
+               SET status = ?, completed_at = ?
+               WHERE id = ?`,
+            )
+            .run(status, completedAt, id);
+
+    if (result.changes === 0) {
+      return null;
+    }
+    return this.getTurn(id);
   }
 
   appendEvent(event: AppendEventInput): WorkbenchEvent {

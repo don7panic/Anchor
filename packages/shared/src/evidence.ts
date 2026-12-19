@@ -7,7 +7,7 @@ export const evidenceIdSchema = z
   .regex(EVIDENCE_ID_REGEX, "Evidence ID must match ev_<8hex>");
 export type EvidenceId = z.infer<typeof evidenceIdSchema>;
 
-export const evidenceKindSchema = z.enum(["data", "compute", "data_gap"]);
+export const evidenceKindSchema = z.enum(["data", "compute", "data_gap", "agent_report"]);
 export type EvidenceKind = z.infer<typeof evidenceKindSchema>;
 
 export const evidenceRecordSchema = z.object({

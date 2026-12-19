@@ -1,6 +1,8 @@
 import {
   type CancelSessionResponse,
   type CreateSessionRequest,
+  type CreateTurnRequest,
+  type CreateTurnResponse,
   type DatasourceConfig,
   type EvidenceRecord,
   type NormalizedErrorCode,
@@ -9,22 +11,35 @@ import {
   type ResearchSession,
   type SessionDetailResponse,
   type SessionStatus,
+  type SessionTurn,
+  type SessionTurnStatus,
+  type SkillSummary,
+  type SpecialistRole,
+  type SpecialistStatus,
+  type SpecialistStatusEvent,
+  type ToolCalledEvent,
+  type ToolDeniedEvent,
   type UpdateDatasourcesRequest,
   type WorkbenchEvent,
   type WsClientFrame,
   cancelSessionResponseSchema,
   createSessionResponseSchema,
+  createTurnResponseSchema,
   datasourceConfigSchema,
   listSessionsResponseSchema,
+  listSkillsResponseSchema,
   preflightResponseSchema,
   resumeSessionResponseSchema,
   sessionDetailResponseSchema,
   wsServerFrameSchema,
 } from "@anchor/shared";
-import { type Ref, ref } from "vue";
+import { type ComputedRef, type Ref, computed, ref } from "vue";
+
+export const LEGACY_TURN_KEY = "__legacy__" as const;
 
 export interface ToolCallProgressItem {
   seq: number;
+  turnId?: string;
   toolName: string;
   callId?: string;
   source?: string;
@@ -36,10 +51,36 @@ export interface ToolCallProgressItem {
 
 export interface DeniedToolAlert {
   seq: number;
+  turnId?: string;
   toolName: string;
   reason: string;
   serverName?: string;
   timestamp: string;
+}
+
+export interface SpecialistActivityState {
+  subRunId: string;
+  agent: SpecialistRole;
+  label: string;
+  brief: string;
+  status: SpecialistStatus;
+  turnId?: string;
+  evidenceId?: string;
+  durationMs?: number;
+  error?: string;
+  seq: number;
+  updatedAt: string;
+}
+
+export type SpecialistRunItem = SpecialistActivityState;
+
+export interface TurnStreamState {
+  rawTrace: string;
+  thoughtTrace: string;
+  toolCalls: ToolCallProgressItem[];
+  deniedTools: DeniedToolAlert[];
+  specialistRuns: SpecialistActivityState[];
+  runError: RunErrorState | null;
 }
 
 export interface RunErrorState {
@@ -107,10 +148,15 @@ export interface BridgeClient {
   sessions: Ref<ResearchSession[]>;
   activeSession: Ref<ResearchSession | null>;
   sessionStatus: Ref<SessionStatus>;
+  turns: Ref<SessionTurn[]>;
+  skills: Ref<SkillSummary[]>;
   events: Ref<WorkbenchEvent[]>;
   lastSeq: Ref<number>;
   toolCalls: Ref<ToolCallProgressItem[]>;
   deniedTools: Ref<DeniedToolAlert[]>;
+  specialistRuns: Ref<SpecialistActivityState[]>;
+  eventsByTurn: ComputedRef<Record<string, WorkbenchEvent[]>>;
+  turnStreams: ComputedRef<Record<string, TurnStreamState>>;
   evidence: Ref<EvidenceRecord[]>;
   report: Ref<ReportBundle | null>;
   rawTrace: Ref<string>;
@@ -123,8 +169,10 @@ export interface BridgeClient {
   authRequired: Ref<boolean>;
 
   fetchPreflight(): Promise<PreflightResponse>;
+  fetchSkills(): Promise<SkillSummary[]>;
   listSessions(): Promise<ResearchSession[]>;
   createSession(req: CreateSessionRequest): Promise<ResearchSession>;
+  createTurn(sessionId: string, req: CreateTurnRequest): Promise<CreateTurnResponse>;
   getSession(id: string): Promise<SessionDetailResponse>;
   resumeSession(id: string, agentId?: string): Promise<ResearchSession>;
   cancelSession(id: string): Promise<CancelSessionResponse>;
@@ -175,6 +223,178 @@ function extractMessageData(rawEvent: unknown): unknown {
   return rawEvent;
 }
 
+function resolveTurnBucketKey(
+  turnId: string | undefined,
+  turnList: readonly SessionTurn[],
+): string {
+  if (turnId !== undefined) {
+    return turnId;
+  }
+  const latest = turnList[turnList.length - 1];
+  return latest ? latest.id : LEGACY_TURN_KEY;
+}
+
+function upsertToolCallInList(
+  list: readonly ToolCallProgressItem[],
+  event: ToolCalledEvent,
+): ToolCallProgressItem[] {
+  const nextStatus = event.status ?? "started";
+  const nextItem: ToolCallProgressItem = {
+    seq: event.seq,
+    toolName: event.toolName,
+    status: nextStatus,
+    timestamp: event.timestamp,
+    ...(event.turnId !== undefined ? { turnId: event.turnId } : {}),
+    ...(event.callId !== undefined ? { callId: event.callId } : {}),
+    ...(event.source !== undefined ? { source: event.source } : {}),
+    ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+    ...(event.evidenceId !== undefined ? { evidenceId: event.evidenceId } : {}),
+  };
+  if (event.callId !== undefined) {
+    const existingIdx = list.findIndex((item) => item.callId === event.callId);
+    if (existingIdx >= 0) {
+      const existing = list[existingIdx];
+      const next = [...list];
+      next[existingIdx] = {
+        ...(existing?.turnId !== undefined && nextItem.turnId === undefined
+          ? { turnId: existing.turnId }
+          : {}),
+        ...(existing?.source !== undefined && nextItem.source === undefined
+          ? { source: existing.source }
+          : {}),
+        ...(existing?.durationMs !== undefined && nextItem.durationMs === undefined
+          ? { durationMs: existing.durationMs }
+          : {}),
+        ...(existing?.evidenceId !== undefined && nextItem.evidenceId === undefined
+          ? { evidenceId: existing.evidenceId }
+          : {}),
+        ...nextItem,
+      };
+      return next;
+    }
+  }
+  return [...list, nextItem];
+}
+
+function buildDeniedToolAlert(event: ToolDeniedEvent): DeniedToolAlert {
+  return {
+    seq: event.seq,
+    toolName: event.toolName,
+    reason: event.reason,
+    timestamp: event.timestamp,
+    ...(event.turnId !== undefined ? { turnId: event.turnId } : {}),
+    ...(event.serverName !== undefined ? { serverName: event.serverName } : {}),
+  };
+}
+
+function upsertSpecialistRunInList(
+  list: readonly SpecialistActivityState[],
+  event: SpecialistStatusEvent,
+): SpecialistActivityState[] {
+  const existingIdx = list.findIndex((item) => item.subRunId === event.subRunId);
+  const existing = existingIdx >= 0 ? list[existingIdx] : undefined;
+
+  const turnId = event.turnId ?? existing?.turnId;
+  const evidenceId = event.evidenceId ?? existing?.evidenceId;
+  const durationMs = event.durationMs ?? existing?.durationMs;
+  const error =
+    event.error !== undefined
+      ? event.error
+      : event.status === "failed"
+        ? existing?.error
+        : undefined;
+  const brief = event.brief.length > 0 ? event.brief : (existing?.brief ?? "");
+
+  const nextItem: SpecialistActivityState = {
+    subRunId: event.subRunId,
+    agent: event.agent,
+    label: event.label,
+    brief,
+    status: event.status,
+    seq: event.seq,
+    updatedAt: event.timestamp,
+    ...(turnId !== undefined ? { turnId } : {}),
+    ...(evidenceId !== undefined ? { evidenceId } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(error !== undefined ? { error } : {}),
+  };
+
+  if (existingIdx >= 0) {
+    const next = [...list];
+    next[existingIdx] = nextItem;
+    return next;
+  }
+  return [...list, nextItem];
+}
+
+function createEmptyTurnStreamState(): TurnStreamState {
+  return {
+    rawTrace: "",
+    thoughtTrace: "",
+    toolCalls: [],
+    deniedTools: [],
+    specialistRuns: [],
+    runError: null,
+  };
+}
+
+function applyEventToTurnStream(state: TurnStreamState, event: WorkbenchEvent): void {
+  switch (event.type) {
+    case "tool.called": {
+      state.toolCalls = upsertToolCallInList(state.toolCalls, event);
+      break;
+    }
+    case "tool.denied": {
+      state.deniedTools.push(buildDeniedToolAlert(event));
+      break;
+    }
+    case "specialist.status": {
+      state.specialistRuns = upsertSpecialistRunInList(state.specialistRuns, event);
+      break;
+    }
+    case "agent.delta": {
+      if (event.stream === "thought") {
+        state.thoughtTrace += event.text;
+      } else {
+        state.rawTrace += event.text;
+      }
+      break;
+    }
+    case "run.completed": {
+      state.runError = null;
+      break;
+    }
+    case "run.failed": {
+      state.runError = {
+        errorCode: event.errorCode,
+        message: event.message,
+        timestamp: event.timestamp,
+        ...(event.guidance !== undefined ? { guidance: event.guidance } : {}),
+        ...(event.recoverable !== undefined ? { recoverable: event.recoverable } : {}),
+      };
+      break;
+    }
+  }
+}
+
+function isTerminalRefreshEvent(event: WorkbenchEvent): boolean {
+  if (event.type === "run.completed") {
+    return true;
+  }
+  if (event.type === "run.failed") {
+    return event.recoverable !== true;
+  }
+  if (event.type === "session.state") {
+    return (
+      event.status === "COMPLETED" ||
+      event.status === "FAILED" ||
+      event.status === "INTERRUPTED" ||
+      event.status === "PAUSED_QUOTA"
+    );
+  }
+  return false;
+}
+
 export function createBridgeClient(options: BridgeClientOptions = {}): BridgeClient {
   const fetchImpl = options.fetchImpl ?? defaultFetch;
   const WebSocketImpl =
@@ -189,10 +409,13 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
   const sessions = ref<ResearchSession[]>([]);
   const activeSession = ref<ResearchSession | null>(null);
   const sessionStatus = ref<SessionStatus>("IDLE");
+  const turns = ref<SessionTurn[]>([]);
+  const skills = ref<SkillSummary[]>([]);
   const events = ref<WorkbenchEvent[]>([]);
   const lastSeq = ref(0);
   const toolCalls = ref<ToolCallProgressItem[]>([]);
   const deniedTools = ref<DeniedToolAlert[]>([]);
+  const specialistRuns = ref<SpecialistActivityState[]>([]);
   const evidence = ref<EvidenceRecord[]>([]);
   const report = ref<ReportBundle | null>(null);
   const rawTrace = ref("");
@@ -204,12 +427,40 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
   const apiError = ref<string | null>(null);
   const authRequired = ref(false);
 
+  const eventsByTurn = computed<Record<string, WorkbenchEvent[]>>(() => {
+    const grouped: Record<string, WorkbenchEvent[]> = {};
+    for (const event of events.value) {
+      const key = resolveTurnBucketKey(event.turnId, turns.value);
+      const bucket = grouped[key];
+      if (bucket) {
+        bucket.push(event);
+      } else {
+        grouped[key] = [event];
+      }
+    }
+    return grouped;
+  });
+
+  const turnStreams = computed<Record<string, TurnStreamState>>(() => {
+    const grouped = eventsByTurn.value;
+    const result: Record<string, TurnStreamState> = {};
+    for (const [key, turnEvents] of Object.entries(grouped)) {
+      const streamState = createEmptyTurnStreamState();
+      for (const event of turnEvents) {
+        applyEventToTurnStream(streamState, event);
+      }
+      result[key] = streamState;
+    }
+    return result;
+  });
+
   const seenSeqs = new Set<number>();
   let subscribedSessionId: string | null = null;
   let activeSocket: BridgeWebSocket | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectAttempts = 0;
   let manualDisconnect = false;
+  let refreshAbortController: AbortController | null = null;
 
   function upsertSessionInList(session: ResearchSession): void {
     const idx = sessions.value.findIndex((item) => item.id === session.id);
@@ -242,18 +493,64 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     }
   }
 
+  function upsertTurn(turn: SessionTurn): void {
+    const idx = turns.value.findIndex((item) => item.id === turn.id);
+    if (idx >= 0) {
+      const next = [...turns.value];
+      next[idx] = turn;
+      turns.value = next.sort((a, b) => a.turnIndex - b.turnIndex);
+    } else {
+      turns.value = [...turns.value, turn].sort((a, b) => a.turnIndex - b.turnIndex);
+    }
+  }
+
+  function updateTurnFromEvent(
+    turnId: string,
+    status: SessionTurnStatus,
+    timestamp: string,
+    turnReport?: ReportBundle,
+  ): void {
+    const idx = turns.value.findIndex((item) => item.id === turnId);
+    if (idx < 0) {
+      return;
+    }
+    const existing = turns.value[idx];
+    if (!existing) {
+      return;
+    }
+    const isTerminal = status === "COMPLETED" || status === "FAILED" || status === "INTERRUPTED";
+    const next = [...turns.value];
+    next[idx] = {
+      ...existing,
+      status,
+      ...(turnReport !== undefined ? { report: turnReport } : {}),
+      ...(isTerminal ? { completedAt: existing.completedAt ?? timestamp } : {}),
+    };
+    turns.value = next;
+  }
+
   function clearDerivedEventState(): void {
     toolCalls.value = [];
     deniedTools.value = [];
+    specialistRuns.value = [];
     rawTrace.value = "";
     thoughtTrace.value = "";
     runError.value = null;
   }
 
+  function abortBackgroundRefresh(): void {
+    if (refreshAbortController) {
+      refreshAbortController.abort();
+      refreshAbortController = null;
+    }
+  }
+
   function resetSessionState(): void {
+    abortBackgroundRefresh();
     subscribedSessionId = null;
     seenSeqs.clear();
     events.value = [];
+    turns.value = [];
     lastSeq.value = 0;
     evidence.value = [];
     report.value = null;
@@ -275,53 +572,21 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
           activeSession.value = updated;
           upsertSessionInList(updated);
         }
+        if (event.turnId !== undefined && event.status !== "IDLE") {
+          updateTurnFromEvent(event.turnId, event.status, event.timestamp);
+        }
         break;
       }
       case "tool.called": {
-        const nextStatus = event.status ?? "started";
-        const nextItem: ToolCallProgressItem = {
-          seq: event.seq,
-          toolName: event.toolName,
-          status: nextStatus,
-          timestamp: event.timestamp,
-          ...(event.callId !== undefined ? { callId: event.callId } : {}),
-          ...(event.source !== undefined ? { source: event.source } : {}),
-          ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
-          ...(event.evidenceId !== undefined ? { evidenceId: event.evidenceId } : {}),
-        };
-        if (event.callId !== undefined) {
-          const existingIdx = toolCalls.value.findIndex((item) => item.callId === event.callId);
-          if (existingIdx >= 0) {
-            const existing = toolCalls.value[existingIdx];
-            const next = [...toolCalls.value];
-            next[existingIdx] = {
-              ...(existing?.source !== undefined && nextItem.source === undefined
-                ? { source: existing.source }
-                : {}),
-              ...(existing?.durationMs !== undefined && nextItem.durationMs === undefined
-                ? { durationMs: existing.durationMs }
-                : {}),
-              ...(existing?.evidenceId !== undefined && nextItem.evidenceId === undefined
-                ? { evidenceId: existing.evidenceId }
-                : {}),
-              ...nextItem,
-            };
-            toolCalls.value = next;
-            break;
-          }
-        }
-        toolCalls.value = [...toolCalls.value, nextItem];
+        toolCalls.value = upsertToolCallInList(toolCalls.value, event);
         break;
       }
       case "tool.denied": {
-        const alert: DeniedToolAlert = {
-          seq: event.seq,
-          toolName: event.toolName,
-          reason: event.reason,
-          timestamp: event.timestamp,
-          ...(event.serverName !== undefined ? { serverName: event.serverName } : {}),
-        };
-        deniedTools.value = [...deniedTools.value, alert];
+        deniedTools.value = [...deniedTools.value, buildDeniedToolAlert(event)];
+        break;
+      }
+      case "specialist.status": {
+        specialistRuns.value = upsertSpecialistRunInList(specialistRuns.value, event);
         break;
       }
       case "evidence.recorded": {
@@ -367,6 +632,9 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
           activeSession.value = updated;
           upsertSessionInList(updated);
         }
+        if (event.turnId !== undefined) {
+          updateTurnFromEvent(event.turnId, "COMPLETED", event.timestamp, event.bundle);
+        }
         break;
       }
       case "run.failed": {
@@ -379,6 +647,9 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
         };
         if (sessionStatus.value === "RUNNING" && event.recoverable !== true) {
           sessionStatus.value = "FAILED";
+        }
+        if (event.turnId !== undefined && event.recoverable !== true) {
+          updateTurnFromEvent(event.turnId, "FAILED", event.timestamp);
         }
         break;
       }
@@ -507,6 +778,12 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     return data;
   }
 
+  async function fetchSkills(): Promise<SkillSummary[]> {
+    const data = await requestJson("/api/skills", { method: "GET" }, listSkillsResponseSchema);
+    skills.value = data.skills;
+    return data.skills;
+  }
+
   async function listSessions(): Promise<ResearchSession[]> {
     const data = await requestJson("/api/sessions", { method: "GET" }, listSessionsResponseSchema);
     sessions.value = data.sessions;
@@ -531,18 +808,14 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     return data.session;
   }
 
-  async function getSession(id: string): Promise<SessionDetailResponse> {
-    const data = await requestJson(
-      `/api/sessions/${encodeURIComponent(id)}`,
-      { method: "GET" },
-      sessionDetailResponseSchema,
-    );
+  function applySessionDetail(id: string, data: SessionDetailResponse): void {
     if (subscribedSessionId !== id) {
       resetSessionState();
       subscribedSessionId = id;
     }
     activeSession.value = data.session;
     sessionStatus.value = data.session.status;
+    turns.value = [...(data.turns ?? [])].sort((a, b) => a.turnIndex - b.turnIndex);
     report.value = data.report;
     for (const item of data.evidence) {
       upsertEvidenceRecord(item);
@@ -551,7 +824,79 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     if (data.events && data.events.length > 0) {
       ingestEvents(data.events);
     }
+  }
+
+  async function createTurn(
+    sessionId: string,
+    req: CreateTurnRequest,
+  ): Promise<CreateTurnResponse> {
+    const data = await requestJson(
+      `/api/sessions/${encodeURIComponent(sessionId)}/turns`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(req),
+      },
+      createTurnResponseSchema,
+    );
+    const switchedSession = subscribedSessionId !== sessionId;
+    if (switchedSession) {
+      resetSessionState();
+      subscribedSessionId = sessionId;
+    }
+    activeSession.value = data.session;
+    sessionStatus.value = data.session.status;
+    runError.value = null;
+    upsertSessionInList(data.session);
+    upsertTurn(data.turn);
+    if (switchedSession || !activeSocket || wsStatus.value === "disconnected") {
+      connect(sessionId);
+    }
     return data;
+  }
+
+  async function getSession(id: string): Promise<SessionDetailResponse> {
+    const data = await requestJson(
+      `/api/sessions/${encodeURIComponent(id)}`,
+      { method: "GET" },
+      sessionDetailResponseSchema,
+    );
+    applySessionDetail(id, data);
+    return data;
+  }
+
+  async function refreshSessionDetailQuietly(sessionId: string): Promise<void> {
+    if (subscribedSessionId !== sessionId) {
+      return;
+    }
+    abortBackgroundRefresh();
+    const controller = new AbortController();
+    refreshAbortController = controller;
+    try {
+      const response = await fetchImpl(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}`, {
+        method: "GET",
+        credentials: "same-origin",
+        signal: controller.signal,
+      });
+      if (!response.ok || subscribedSessionId !== sessionId || controller.signal.aborted) {
+        return;
+      }
+      const rawText = await response.text();
+      if (rawText.length === 0 || controller.signal.aborted) {
+        return;
+      }
+      const parsed = sessionDetailResponseSchema.safeParse(JSON.parse(rawText));
+      if (!parsed.success || subscribedSessionId !== sessionId) {
+        return;
+      }
+      applySessionDetail(sessionId, parsed.data);
+    } catch {
+      // Ignore background refresh errors so live WS state remains undisturbed
+    } finally {
+      if (refreshAbortController === controller) {
+        refreshAbortController = null;
+      }
+    }
   }
 
   async function resumeSession(id: string, agentId?: string): Promise<ResearchSession> {
@@ -687,7 +1032,11 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
         if (parsed.data.event.sessionId !== subscribedSessionId) {
           return;
         }
+        const isNewEvent = !seenSeqs.has(parsed.data.event.seq);
         ingestEvents([parsed.data.event]);
+        if (isNewEvent && isTerminalRefreshEvent(parsed.data.event)) {
+          void refreshSessionDetailQuietly(parsed.data.event.sessionId);
+        }
       }
     };
 
@@ -741,6 +1090,7 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
 
   function disconnect(): void {
     manualDisconnect = true;
+    abortBackgroundRefresh();
     clearReconnectTimer();
     const previous = activeSocket;
     activeSocket = null;
@@ -757,10 +1107,15 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     sessions,
     activeSession,
     sessionStatus,
+    turns,
+    skills,
     events,
     lastSeq,
     toolCalls,
     deniedTools,
+    specialistRuns,
+    eventsByTurn,
+    turnStreams,
     evidence,
     report,
     rawTrace,
@@ -772,8 +1127,10 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     apiError,
     authRequired,
     fetchPreflight,
+    fetchSkills,
     listSessions,
     createSession,
+    createTurn,
     getSession,
     resumeSession,
     cancelSession,

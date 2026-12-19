@@ -1,7 +1,8 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { EVIDENCE_ID_REGEX, type ReportBundle } from "@anchor/shared";
+import { dirname, join } from "node:path";
+import { EVIDENCE_ID_REGEX, type ReportBundle, sessionTurnSchema } from "@anchor/shared";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { AnchorRepository, canonicalJson, computeEvidenceHash } from "../src/db/repository.js";
 import { SCHEMA_USER_VERSION, initDatabase } from "../src/db/schema.js";
@@ -45,15 +46,25 @@ describe("SQLite schema & AnchorRepository (TC-DB-01..04)", () => {
         .sort();
 
       expect(tables).toEqual(
-        ["evidence_records", "event_log", "report_snapshots", "research_sessions"].sort(),
+        [
+          "evidence_records",
+          "event_log",
+          "report_snapshots",
+          "research_sessions",
+          "session_turns",
+        ].sort(),
       );
 
       const indexes = (
         db1
-          .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?")
-          .all("idx_event_log_session_seq") as Array<{ name: string }>
-      ).map((row) => row.name);
-      expect(indexes).toEqual(["idx_event_log_session_seq"]);
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_event_log_session_seq', 'idx_session_turns_session_idx')",
+          )
+          .all() as Array<{ name: string }>
+      )
+        .map((row) => row.name)
+        .sort();
+      expect(indexes).toEqual(["idx_event_log_session_seq", "idx_session_turns_session_idx"]);
     } finally {
       db1.close();
     }
@@ -64,7 +75,7 @@ describe("SQLite schema & AnchorRepository (TC-DB-01..04)", () => {
       expect(db2.pragma("journal_mode", { simple: true })).toBe("wal");
       expect(db2.pragma("busy_timeout", { simple: true })).toBe(5000);
       expect(db2.pragma("foreign_keys", { simple: true })).toBe(1);
-      expect(db2.pragma("user_version", { simple: true })).toBe(1);
+      expect(db2.pragma("user_version", { simple: true })).toBe(SCHEMA_USER_VERSION);
     } finally {
       db2.close();
     }
@@ -272,10 +283,17 @@ describe("SQLite schema & AnchorRepository (TC-DB-01..04)", () => {
         },
         generatedAt: "2026-12-19T10:02:00Z",
       };
-      repo.saveReportSnapshot(s1.id, bundle);
+      const snap = repo.saveReportSnapshot(s1.id, bundle);
+      const turn = repo.createTurn({
+        sessionId: s1.id,
+        prompt: "Analyze AAPL",
+        agentId: "agy",
+      });
+      repo.updateTurnStatus(turn.id, "COMPLETED", { reportSnapshotId: snap.id });
 
       expect(repo.listEvidence(s1.id)).toHaveLength(2);
       expect(repo.getLatestReportSnapshot(s1.id)).not.toBeNull();
+      expect(repo.listTurns(s1.id)).toHaveLength(1);
 
       expect(repo.deleteSession(s1.id)).toBe(true);
       expect(repo.deleteSession(s1.id)).toBe(false);
@@ -290,10 +308,14 @@ describe("SQLite schema & AnchorRepository (TC-DB-01..04)", () => {
       const snapshotCount = repo.db
         .prepare("SELECT COUNT(*) AS cnt FROM report_snapshots WHERE session_id = ?")
         .get(s1.id) as { cnt: number };
+      const turnCount = repo.db
+        .prepare("SELECT COUNT(*) AS cnt FROM session_turns WHERE session_id = ?")
+        .get(s1.id) as { cnt: number };
 
       expect(eventCount.cnt).toBe(0);
       expect(evidenceCount.cnt).toBe(0);
       expect(snapshotCount.cnt).toBe(0);
+      expect(turnCount.cnt).toBe(0);
     } finally {
       repo.close();
     }
@@ -384,5 +406,341 @@ describe("SQLite schema & AnchorRepository (TC-DB-01..04)", () => {
     const h1 = computeEvidenceHash("S1", { b: 2, a: 1, skip: undefined });
     const h2 = computeEvidenceHash("S1", { a: 1, b: 2 });
     expect(h1).toEqual(h2);
+  });
+
+  it("TC-P2-DB-01: migrates v1 SQLite database to v2 losslessly and enables agent_report & session_turns", () => {
+    const dbPath = createTempDbPath("v1-upgrade.db");
+    mkdirSync(dirname(dbPath), { recursive: true });
+
+    // Construct an authentic Phase 1 (user_version = 1) database
+    const legacyDb = new Database(dbPath);
+    try {
+      legacyDb.pragma("journal_mode = WAL");
+      legacyDb.pragma("busy_timeout = 5000");
+      legacyDb.pragma("foreign_keys = ON");
+      legacyDb.exec(`
+        CREATE TABLE research_sessions (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          ticker TEXT,
+          status TEXT NOT NULL CHECK(status IN ('IDLE','RUNNING','PAUSED_QUOTA','INTERRUPTED','COMPLETED','FAILED')),
+          preferred_agent TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE event_log (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE,
+          event_type TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX idx_event_log_session_seq ON event_log (session_id, seq);
+
+        CREATE TABLE evidence_records (
+          evidence_id TEXT NOT NULL,
+          session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL CHECK(kind IN ('data','compute','data_gap')),
+          source TEXT NOT NULL,
+          title TEXT NOT NULL,
+          url TEXT,
+          as_of TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          content_hash TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (session_id, evidence_id)
+        );
+
+        CREATE TABLE report_snapshots (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE,
+          schema_version INTEGER NOT NULL,
+          bundle_json TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+      `);
+      legacyDb.pragma("user_version = 1");
+
+      legacyDb
+        .prepare(
+          `INSERT INTO research_sessions (id, title, ticker, status, preferred_agent, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          "legacy-s1",
+          "Legacy AAPL Session",
+          "AAPL",
+          "COMPLETED",
+          "agy",
+          "2026-12-18T10:00:00Z",
+          "2026-12-18T10:15:00Z",
+        );
+
+      legacyDb
+        .prepare(
+          `INSERT INTO evidence_records (
+            evidence_id, session_id, kind, source, title, url, as_of,
+            summary, payload_json, content_hash, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          "ev_11223344",
+          "legacy-s1",
+          "data",
+          "yahoo_quote",
+          "AAPL Legacy Quote",
+          "https://finance.yahoo.com/quote/AAPL",
+          "2026-12-18T10:01:00Z",
+          "Legacy quote record",
+          JSON.stringify({ price: 205.5 }),
+          "1122334455667788",
+          "2026-12-18T10:01:00Z",
+        );
+
+      legacyDb
+        .prepare(
+          `INSERT INTO event_log (session_id, event_type, payload_json, created_at)
+           VALUES (?, ?, ?, ?)`,
+        )
+        .run(
+          "legacy-s1",
+          "session.state",
+          JSON.stringify({
+            sessionId: "legacy-s1",
+            type: "session.state",
+            status: "COMPLETED",
+            timestamp: "2026-12-18T10:15:00Z",
+            schemaVersion: 1,
+          }),
+          "2026-12-18T10:15:00Z",
+        );
+
+      // Confirm v1 schema rejects 'agent_report' before migration
+      expect(() =>
+        legacyDb
+          .prepare(
+            `INSERT INTO evidence_records (
+              evidence_id, session_id, kind, source, title, url, as_of,
+              summary, payload_json, content_hash, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            "ev_99887766",
+            "legacy-s1",
+            "agent_report",
+            "specialist:equity",
+            "Blocked in v1",
+            null,
+            "2026-12-18T10:02:00Z",
+            "Should fail",
+            "{}",
+            "9988776655443322",
+            "2026-12-18T10:02:00Z",
+          ),
+      ).toThrow();
+    } finally {
+      legacyDb.close();
+    }
+
+    // Open with v2 initDatabase -> triggers lossless v1 -> v2 migration
+    const repo = new AnchorRepository(dbPath);
+    try {
+      expect(repo.db.pragma("user_version", { simple: true })).toBe(2);
+      expect(repo.db.pragma("foreign_keys", { simple: true })).toBe(1);
+      expect(repo.db.pragma("journal_mode", { simple: true })).toBe("wal");
+      expect(repo.db.pragma("busy_timeout", { simple: true })).toBe(5000);
+
+      // All pre-existing data must be preserved intact
+      const legacySession = repo.getSession("legacy-s1");
+      expect(legacySession?.title).toBe("Legacy AAPL Session");
+      expect(legacySession?.ticker).toBe("AAPL");
+
+      const legacyEvidence = repo.getEvidence("legacy-s1", "ev_11223344");
+      expect(legacyEvidence).not.toBeNull();
+      expect(legacyEvidence?.kind).toBe("data");
+      expect(legacyEvidence?.rawPayload).toEqual({ price: 205.5 });
+
+      const legacyEvents = repo.listEventsAfter("legacy-s1");
+      expect(legacyEvents).toHaveLength(1);
+      expect(legacyEvents[0]?.type).toBe("session.state");
+
+      // Can now write kind='agent_report' evidence and session_turns
+      const agentReport = repo.recordEvidence({
+        sessionId: "legacy-s1",
+        kind: "agent_report",
+        source: "specialist:equity",
+        title: "权益基本面研究 专项报告",
+        asOf: "2026-12-19T12:00:00Z",
+        summary: "AAPL fundamentals strong",
+        rawPayload: { agent: "equity", markdown: "## Summary\nStrong moat." },
+      });
+      expect(agentReport.kind).toBe("agent_report");
+      expect(EVIDENCE_ID_REGEX.test(agentReport.evidenceId)).toBe(true);
+      expect(repo.listEvidence("legacy-s1")).toHaveLength(2);
+
+      const turn = repo.createTurn({
+        sessionId: "legacy-s1",
+        prompt: "Follow up on valuation",
+        mode: "auto",
+        agentId: "agy",
+        skillId: "dcf-valuation",
+      });
+      expect(turn.turnIndex).toBe(1);
+      expect(turn.mode).toBe("auto");
+      expect(turn.skillId).toBe("dcf-valuation");
+    } finally {
+      repo.close();
+    }
+
+    // Re-opening already-migrated v2 DB must be idempotent with no data loss
+    const repo2 = new AnchorRepository(dbPath);
+    try {
+      expect(repo2.db.pragma("user_version", { simple: true })).toBe(2);
+      expect(repo2.listEvidence("legacy-s1")).toHaveLength(2);
+      expect(repo2.listTurns("legacy-s1")).toHaveLength(1);
+    } finally {
+      repo2.close();
+    }
+
+    // Unsupported future user_version must throw and close handle cleanly
+    const futurePath = createTempDbPath("future.db");
+    mkdirSync(dirname(futurePath), { recursive: true });
+    const futureRaw = new Database(futurePath);
+    futureRaw.pragma("user_version = 99");
+    futureRaw.close();
+    expect(() => initDatabase(futurePath)).toThrow(/Unsupported database schema user_version 99/);
+  });
+
+  it("TC-P2-DB-02: supports session_turns CRUD, turnIndex ordering, report hydration, and crash reconciliation", () => {
+    const repo = new AnchorRepository(":memory:");
+    try {
+      const s1 = repo.createSession({
+        id: "S-turns-1",
+        title: "Multi-turn Research",
+        status: "RUNNING",
+        preferredAgent: "agy",
+      });
+      const s2 = repo.createSession({
+        id: "S-turns-2",
+        title: "Other Session",
+        status: "COMPLETED",
+        preferredAgent: "codex",
+      });
+
+      // Empty session turn queries
+      expect(repo.listTurns(s1.id)).toEqual([]);
+      expect(repo.getLatestTurn(s1.id)).toBeNull();
+      expect(repo.getTurn("non-existent-turn")).toBeNull();
+
+      // Turn 1: Plan mode with skill
+      const t1 = repo.createTurn({
+        id: "turn-1",
+        sessionId: s1.id,
+        prompt: "Draft a research plan for NVDA",
+        mode: "plan",
+        agentId: "agy",
+        skillId: "full-analysis",
+        createdAt: "2026-12-19T10:00:00Z",
+      });
+      expect(t1.turnIndex).toBe(1);
+      expect(t1.mode).toBe("plan");
+      expect(t1.skillId).toBe("full-analysis");
+      expect(t1.status).toBe("RUNNING");
+      expect(t1.report).toBeNull();
+      expect(t1.completedAt).toBeNull();
+      expect(sessionTurnSchema.parse(t1)).toEqual(t1);
+
+      const planBundle: ReportBundle = {
+        schemaVersion: 1,
+        sessionId: s1.id,
+        title: "NVDA Plan",
+        markdown: "## Research Plan\n1. Pull SEC filings.",
+        frozenEvidence: [],
+        audit: { validCitations: [], missingCitations: [], unusedEvidenceIds: [] },
+        generatedAt: "2026-12-19T10:01:00Z",
+      };
+      const planSnap = repo.saveReportSnapshot(s1.id, planBundle, {
+        id: "snap-plan-1",
+        createdAt: "2026-12-19T10:01:00Z",
+      });
+
+      const t1Completed = repo.updateTurnStatus(t1.id, "COMPLETED", {
+        reportSnapshotId: planSnap.id,
+        completedAt: "2026-12-19T10:01:05Z",
+      });
+      expect(t1Completed?.status).toBe("COMPLETED");
+      expect(t1Completed?.completedAt).toBe("2026-12-19T10:01:05Z");
+      expect(t1Completed?.report?.markdown).toBe("## Research Plan\n1. Pull SEC filings.");
+      expect(sessionTurnSchema.parse(t1Completed)).toEqual(t1Completed);
+
+      // Turn 2: Auto mode (default mode, default id, default status)
+      const t2 = repo.createTurn({
+        sessionId: s1.id,
+        prompt: "Execute the plan",
+        agentId: "agy",
+      });
+      expect(t2.turnIndex).toBe(2);
+      expect(t2.mode).toBe("auto");
+      expect(t2.skillId).toBeNull();
+      expect(t2.status).toBe("RUNNING");
+
+      // Update status without reportSnapshotId and without explicit completedAt
+      const t2Paused = repo.updateTurnStatus(t2.id, "PAUSED_QUOTA");
+      expect(t2Paused?.status).toBe("PAUSED_QUOTA");
+      expect(t2Paused?.completedAt).not.toBeNull();
+
+      // Resume back to RUNNING clears completedAt
+      const t2Resumed = repo.updateTurnStatus(t2.id, "RUNNING");
+      expect(t2Resumed?.status).toBe("RUNNING");
+      expect(t2Resumed?.completedAt).toBeNull();
+
+      // Turn 3: Another RUNNING turn in s1
+      const t3 = repo.createTurn({
+        sessionId: s1.id,
+        prompt: "Follow up on risk",
+        mode: "auto",
+        agentId: "codex",
+      });
+      expect(t3.turnIndex).toBe(3);
+
+      // Independent session s2 starts at turnIndex 1 with FAILED status
+      const s2t1 = repo.createTurn({
+        sessionId: s2.id,
+        prompt: "Check MSFT",
+        agentId: "codex",
+        status: "FAILED",
+      });
+      expect(s2t1.turnIndex).toBe(1);
+
+      // listTurns ordered ascending by turnIndex; getLatestTurn returns turn 3
+      const s1Turns = repo.listTurns(s1.id);
+      expect(s1Turns.map((t) => t.turnIndex)).toEqual([1, 2, 3]);
+      expect(s1Turns[0]?.report?.title).toBe("NVDA Plan");
+      expect(repo.getLatestTurn(s1.id)?.id).toBe(t3.id);
+
+      // Updating a non-existent turn returns null
+      expect(repo.updateTurnStatus("missing-turn", "FAILED")).toBeNull();
+
+      // Crash reconciliation marks RUNNING sessions and RUNNING turns as INTERRUPTED
+      const reconcileAt = "2026-12-19T11:00:00Z";
+      const affectedSessions = repo.reconcileInterruptedSessions(reconcileAt);
+      expect(affectedSessions).toBe(1);
+
+      expect(repo.getSession(s1.id)?.status).toBe("INTERRUPTED");
+      expect(repo.getSession(s2.id)?.status).toBe("COMPLETED");
+
+      expect(repo.getTurn(t1.id)?.status).toBe("COMPLETED");
+      expect(repo.getTurn(t1.id)?.completedAt).toBe("2026-12-19T10:01:05Z");
+      expect(repo.getTurn(t2.id)?.status).toBe("INTERRUPTED");
+      expect(repo.getTurn(t2.id)?.completedAt).toBe(reconcileAt);
+      expect(repo.getTurn(t3.id)?.status).toBe("INTERRUPTED");
+      expect(repo.getTurn(t3.id)?.completedAt).toBe(reconcileAt);
+      expect(repo.getTurn(s2t1.id)?.status).toBe("FAILED");
+    } finally {
+      repo.close();
+    }
   });
 });

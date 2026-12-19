@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { sessionStatusSchema, workbenchEventSchema } from "./events.js";
+import { researchModeSchema, sessionStatusSchema, workbenchEventSchema } from "./events.js";
 import { evidenceRecordSchema, reportBundleSchema } from "./evidence.js";
 
 export { sessionStatusSchema, type SessionStatus } from "./events.js";
@@ -103,6 +103,7 @@ export const createSessionRequestSchema = z.object({
   prompt: z.string().min(1),
   agentId: z.string().min(1),
   skillId: z.string().min(1).optional(),
+  mode: researchModeSchema.optional(),
 });
 export type CreateSessionRequest = z.infer<typeof createSessionRequestSchema>;
 
@@ -111,13 +112,69 @@ export const createSessionResponseSchema = z.object({
 });
 export type CreateSessionResponse = z.infer<typeof createSessionResponseSchema>;
 
+export const sessionTurnStatusSchema = z.enum([
+  "RUNNING",
+  "COMPLETED",
+  "PAUSED_QUOTA",
+  "INTERRUPTED",
+  "FAILED",
+]);
+export type SessionTurnStatus = z.infer<typeof sessionTurnStatusSchema>;
+
+export const sessionTurnSchema = z.object({
+  id: z.string().min(1),
+  sessionId: z.string().min(1),
+  turnIndex: z.number().int().positive(),
+  prompt: z.string().min(1),
+  mode: researchModeSchema,
+  agentId: z.string().min(1),
+  skillId: z.string().min(1).nullable(),
+  status: sessionTurnStatusSchema,
+  report: reportBundleSchema.nullable(),
+  createdAt: z.string().min(1),
+  completedAt: z.string().min(1).nullable(),
+});
+export type SessionTurn = z.infer<typeof sessionTurnSchema>;
+
+export const createTurnRequestSchema = z.object({
+  prompt: z.string().min(1),
+  mode: researchModeSchema.optional(),
+  agentId: z.string().min(1).optional(),
+  skillId: z.string().min(1).optional(),
+});
+export type CreateTurnRequest = z.infer<typeof createTurnRequestSchema>;
+
+export const createTurnResponseSchema = z.object({
+  session: researchSessionSchema,
+  turn: sessionTurnSchema,
+});
+export type CreateTurnResponse = z.infer<typeof createTurnResponseSchema>;
+
 export const sessionDetailResponseSchema = z.object({
   session: researchSessionSchema,
+  turns: z.array(sessionTurnSchema).optional(),
   report: reportBundleSchema.nullable(),
   evidence: z.array(evidenceRecordSchema),
   events: z.array(workbenchEventSchema).optional(),
 });
 export type SessionDetailResponse = z.infer<typeof sessionDetailResponseSchema>;
+
+export const skillGroupSchema = z.enum(["Companies", "Valuation", "Markets", "Risk"]);
+export type SkillGroup = z.infer<typeof skillGroupSchema>;
+
+export const skillSummarySchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  group: skillGroupSchema,
+  description: z.string().min(1),
+  recommendedTools: z.array(z.string().min(1)),
+});
+export type SkillSummary = z.infer<typeof skillSummarySchema>;
+
+export const listSkillsResponseSchema = z.object({
+  skills: z.array(skillSummarySchema),
+});
+export type ListSkillsResponse = z.infer<typeof listSkillsResponseSchema>;
 
 export const resumeSessionRequestSchema = z.object({
   agentId: z.string().min(1).optional(),

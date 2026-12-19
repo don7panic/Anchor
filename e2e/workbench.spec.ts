@@ -15,6 +15,7 @@ import {
   PassthroughMcpProxy,
   type UpstreamMcpClient,
 } from "../apps/bridge/dist/mcp/passthrough-proxy.js";
+import type { AcpSessionRunnerLike } from "../apps/bridge/dist/orchestrator/run-manager.js";
 import type { MockAcpCapture } from "../apps/bridge/test/mock-acp-agent.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -627,6 +628,394 @@ test.describe("Anchor Workbench E2E", () => {
       await bridge.close();
       await longportProxy.close();
       proxyRepo.close();
+      ws.cleanup();
+    }
+  });
+
+  test("TC-P2-E2E-01: conversational Plan -> Execute Plan -> specialist activity cards -> CitationDrawer -> '/' 16 Skills Turn 3 -> reload persistence", async ({
+    page,
+  }) => {
+    const ws = createTempWorkspace("anchor-p2-e2e-01-");
+    const profiles = createMockAgentProfiles();
+    const planCapturePath = path.join(ws.tempDir, "plan-capture.json");
+    const turn2CapturePath = path.join(ws.tempDir, "turn2-capture.json");
+    const turn3CapturePath = path.join(ws.tempDir, "turn3-capture.json");
+
+    const qqqStarted = createDeferred<void>();
+    const qqqGate = createDeferred<void>();
+
+    const bridge = await startAnchorBridge({
+      port: 0,
+      dbPath: ws.dbPath,
+      credentialsPath: ws.credentialsPath,
+      webDistDir: WEB_DIST_DIR,
+      agentProfiles: profiles,
+      detectAgents: createDetectAgents(profiles),
+      stdioShimCommand: process.execPath,
+      stdioShimArgs: [SHIM_SCRIPT_PATH],
+      providers: {
+        yahooQuote: async (ticker) => {
+          const upper = ticker.toUpperCase();
+          if (upper === "QQQ") {
+            qqqStarted.resolve();
+            await qqqGate.promise;
+          }
+          const priceByTicker: Record<string, number> = {
+            AAPL: 228.5,
+            SPY: 590.2,
+            QQQ: 512.8,
+            TLT: 91.4,
+          };
+          return {
+            ticker: upper,
+            price: priceByTicker[upper] ?? 100.0,
+            currency: "USD",
+            asOf: "2026-12-19T12:20:00.000Z",
+            sourceUrl: `https://finance.yahoo.com/quote/${upper}`,
+          };
+        },
+      },
+      createRunner: (runnerOptions: AcpSessionRunnerOptions): AcpSessionRunnerLike => {
+        if (runnerOptions.extraEnv?.ANCHOR_SPECIALIST_ROLE) {
+          return new AcpSessionRunner({
+            ...runnerOptions,
+            extraEnv: {
+              ...runnerOptions.extraEnv,
+              MOCK_ACP_SPECIALIST_SCENARIO: "specialist_complete",
+            },
+          });
+        }
+
+        let inner: AcpSessionRunner | null = null;
+        return {
+          async run(prompt: string) {
+            let scenario = "delegate_concurrent";
+            let capturePath = turn2CapturePath;
+            if (prompt.includes("## Plan Mode (Research Planning Only)")) {
+              scenario = "plan_mode";
+              capturePath = planCapturePath;
+            } else if (prompt.includes("### Turn 2 (auto)")) {
+              scenario = "multi_turn_echo";
+              capturePath = turn3CapturePath;
+            }
+
+            inner = new AcpSessionRunner({
+              ...runnerOptions,
+              extraEnv: {
+                ...runnerOptions.extraEnv,
+                MOCK_ACP_SCENARIO: scenario,
+                MOCK_ACP_CAPTURE_PATH: capturePath,
+                ...(scenario === "delegate_concurrent" ? { MOCK_ACP_DELEGATE_COUNT: "4" } : {}),
+              },
+            });
+            return await inner.run(prompt);
+          },
+          async terminate() {
+            if (inner !== null) {
+              await inner.terminate();
+            }
+          },
+        };
+      },
+      now: () => "2026-12-19T12:20:00.000Z",
+    });
+
+    try {
+      // 1. Open workbench home and verify empty welcome state & zero protocol jargon
+      await page.goto(bridge.bootstrapUrl);
+      await expect(page).toHaveURL(`${bridge.baseUrl}/`);
+      await expect(page.getByTestId("research-home")).toBeVisible();
+      await expect(page.getByTestId("new-research-form")).toBeVisible();
+      await expect(page.getByTestId("research-prompt-input")).toBeVisible();
+      await expect(page.getByTestId("quick-examples")).toBeVisible();
+
+      const homeText = await page.locator("body").innerText();
+      expect(homeText).not.toMatch(/\b(ACP|MCP|stdio|JSON-RPC|Streamable HTTP)\b/i);
+
+      // 2. Switch to Plan mode, submit research question -> Turn 1 completes with plan + Execute Plan button
+      await page.getByTestId("mode-toggle-plan").click();
+      await expect(page.getByTestId("mode-toggle-plan")).toHaveAttribute("aria-pressed", "true");
+      await page
+        .getByTestId("research-prompt-input")
+        .fill("请制定 AAPL 深度基本面、量化指标与风险研究计划");
+      await page.getByTestId("research-ticker-input").fill("AAPL");
+      await page.getByTestId("research-agent-select").selectOption("agy");
+      await page.getByTestId("start-research-btn").click();
+
+      const turn1 = page.getByTestId("conversation-turn-1");
+      await expect(turn1).toBeVisible();
+      await expect(turn1).toHaveAttribute("data-turn-status", "COMPLETED");
+      await expect(turn1.getByTestId("turn-mode-badge")).toContainText("计划模式");
+      await expect(turn1.getByTestId("report-body")).toContainText("AAPL Research Plan");
+      await expect(turn1.getByTestId("execute-plan-bar")).toBeVisible();
+      await expect(turn1.getByTestId("execute-plan-btn")).toContainText("按此计划执行");
+
+      const planCapture = JSON.parse(readFileSync(planCapturePath, "utf8")) as MockAcpCapture;
+      expect(planCapture.listedToolNames).toBeDefined();
+      expect(planCapture.listedToolNames).not.toContain("run_agent");
+
+      // 3. Click "按此计划执行" to trigger Turn 2 (Auto mode) and verify live & completed SpecialistActivityCards
+      await turn1.getByTestId("execute-plan-btn").click();
+
+      const turn2 = page.getByTestId("conversation-turn-2");
+      await expect(turn2).toBeVisible();
+      await expect(turn2.getByTestId("turn-mode-badge")).toContainText("自动分析");
+
+      await qqqStarted.promise;
+      await expect(turn2.getByTestId("turn-specialists-grid")).toBeVisible();
+      const liveQuantCard = turn2.locator('[data-specialist-agent="quant"]');
+      await expect(liveQuantCard).toBeVisible();
+      await expect(liveQuantCard).toContainText("量化技术");
+      await expect(liveQuantCard.getByTestId("specialist-status-badge")).toHaveText("分析中");
+
+      qqqGate.resolve();
+
+      await expect(turn2).toHaveAttribute("data-turn-status", "COMPLETED");
+      await expect(turn1.getByTestId("execute-plan-bar")).toHaveCount(0);
+      await expect(turn2.getByTestId("report-body")).toContainText("Multi-Specialist AAPL Report");
+      await expect(turn2.getByTestId("report-body")).toContainText(
+        "Synthesized findings from 4 specialists",
+      );
+      await expect(turn2.getByTestId("citation-audit-badge")).toContainText("已核验");
+      await expect(turn2.getByTestId("missing-citations-alert")).toHaveCount(0);
+
+      // 4. Click [1] citation badge to open CitationDrawer, verify provenance, and also check specialist report trigger
+      const badge1 = turn2.getByTestId("citation-badge-1");
+      await expect(badge1).toBeVisible();
+      await expect(badge1).toHaveText("[1]");
+      await badge1.click();
+
+      await expect(page.getByTestId("citation-drawer")).toBeVisible();
+      await expect(page.getByTestId("citation-number-badge")).toHaveText("[1]");
+      await expect(page.getByTestId("citation-evidence-id")).toHaveText(/^ev_[0-9a-f]{8}$/);
+      await expect(page.getByTestId("citation-source")).toContainText("specialist:");
+      await expect(page.getByTestId("citation-as-of")).toContainText("2026-12-19T12:20:00.000Z");
+
+      await page.keyboard.press("Escape");
+      await expect(page.getByTestId("citation-drawer")).toBeHidden();
+
+      // Expand Turn 2 process panel to verify all 4 completed specialist cards and "查看专家报告"
+      await turn2.getByTestId("turn-process-toggle").click();
+      await expect(turn2.getByTestId("turn-process-body")).toBeVisible();
+      for (const [role, tag] of [
+        ["equity", "权益基本面"],
+        ["macro", "宏观策略"],
+        ["quant", "量化技术"],
+        ["risk", "风险评估"],
+      ] as const) {
+        const card = turn2.locator(`[data-specialist-agent="${role}"]`);
+        await expect(card).toBeVisible();
+        await expect(card).toContainText(tag);
+        await expect(card.getByTestId("specialist-status-badge")).toHaveText("已完成");
+      }
+
+      const equityCard = turn2.locator('[data-specialist-agent="equity"]');
+      await equityCard.getByTestId("view-specialist-report-btn").click();
+      await expect(page.getByTestId("citation-drawer")).toBeVisible();
+      await expect(page.getByTestId("citation-source")).toContainText("specialist:equity");
+      await page.keyboard.press("Escape");
+      await expect(page.getByTestId("citation-drawer")).toBeHidden();
+
+      // 5. Type "/" in bottom ChatComposer to open 16 Skills popover, select dcf-valuation, and submit Turn 3
+      const followupDock = page.getByTestId("followup-composer-dock");
+      const followupInput = followupDock.getByTestId("research-prompt-input");
+      await followupInput.fill("/");
+
+      const popover = followupDock.getByTestId("skill-slash-popover");
+      await expect(popover).toBeVisible();
+      await expect(popover.getByTestId("skill-group-Companies")).toBeVisible();
+      await expect(popover.getByTestId("skill-group-Valuation")).toBeVisible();
+      await expect(popover.getByTestId("skill-group-Markets")).toBeVisible();
+      await expect(popover.getByTestId("skill-group-Risk")).toBeVisible();
+      await expect(popover.locator('[role="option"]')).toHaveCount(16);
+
+      await followupInput.fill("/dcf");
+      await expect(popover.locator('[role="option"]')).toHaveCount(1);
+      await popover.getByTestId("skill-option-dcf-valuation").click();
+      await expect(popover).toBeHidden();
+      await expect(followupDock.getByTestId("selected-skill-chip")).toContainText("/dcf-valuation");
+
+      await followupInput.fill("请基于以上专家报告进一步做 AAPL DCF 估值敏感性分析");
+      await followupDock.getByTestId("start-research-btn").click();
+
+      const turn3 = page.getByTestId("conversation-turn-3");
+      await expect(turn3).toBeVisible();
+      await expect(turn3).toHaveAttribute("data-turn-status", "COMPLETED");
+      await expect(turn3.getByTestId("turn-skill-chip")).toContainText("/dcf-valuation");
+      await expect(turn3.getByTestId("report-body")).toContainText("Follow-Up Synthesis");
+      await expect(turn3.getByTestId("report-body")).toContainText("Prior context loaded: true");
+      await expect(page.locator('[data-testid^="conversation-turn-"]')).toHaveCount(3);
+
+      const turn3Capture = JSON.parse(readFileSync(turn3CapturePath, "utf8")) as MockAcpCapture;
+      expect(turn3Capture.promptText).toContain("dcf-valuation");
+      expect(turn3Capture.promptText).toContain("ev_");
+
+      // 6. Reload page and verify session history & 3-turn conversation persistence
+      await page.reload();
+      await expect(page.getByTestId("report-view")).toBeVisible();
+      await expect(page.locator('[data-testid^="conversation-turn-"]')).toHaveCount(3);
+      await expect(
+        page.getByTestId("conversation-turn-1").getByTestId("report-body"),
+      ).toContainText("AAPL Research Plan");
+      await expect(
+        page.getByTestId("conversation-turn-2").getByTestId("report-body"),
+      ).toContainText("Multi-Specialist AAPL Report");
+      await expect(
+        page.getByTestId("conversation-turn-3").getByTestId("report-body"),
+      ).toContainText("Follow-Up Synthesis");
+      await expect(
+        page.getByTestId("conversation-turn-3").getByTestId("turn-skill-chip"),
+      ).toContainText("/dcf-valuation");
+      await expect(page.getByTestId("session-list").locator("button")).toHaveCount(1);
+
+      const finalPageText = await page.locator("body").innerText();
+      expect(finalPageText).not.toMatch(/\b(ACP|MCP|stdio|JSON-RPC|Streamable HTTP)\b/i);
+    } finally {
+      qqqGate.resolve();
+      await bridge.close();
+      ws.cleanup();
+    }
+  });
+
+  test("TC-P2-E2E-02: conversational quota pause, cross-engine codex resume, export menu, and XSS sanitization", async ({
+    page,
+  }) => {
+    const ws = createTempWorkspace("anchor-p2-e2e-02-");
+    const profiles = createMockAgentProfiles();
+    const codexCapturePath = path.join(ws.tempDir, "p2-codex-capture.json");
+    let dialogTriggered = false;
+    page.on("dialog", async (dialog) => {
+      dialogTriggered = true;
+      await dialog.dismiss();
+    });
+
+    const bridge = await startAnchorBridge({
+      port: 0,
+      dbPath: ws.dbPath,
+      credentialsPath: ws.credentialsPath,
+      webDistDir: WEB_DIST_DIR,
+      agentProfiles: profiles,
+      detectAgents: createDetectAgents(profiles),
+      stdioShimCommand: process.execPath,
+      stdioShimArgs: [SHIM_SCRIPT_PATH],
+      providers: {
+        yahooQuote: async (ticker) => {
+          const upper = ticker.toUpperCase();
+          return {
+            ticker: upper,
+            price: upper === "MSFT" ? 420.5 : 228.5,
+            currency: "USD",
+            asOf: "2026-12-19T12:30:00.000Z",
+            // MSFT returns a dangerous javascript: URL to verify CitationDrawer & HTML export neutralization
+            sourceUrl:
+              upper === "MSFT"
+                ? "javascript:window.__anchorXss=99;alert('xss')"
+                : `https://finance.yahoo.com/quote/${upper}`,
+          };
+        },
+      },
+      createRunner: (runnerOptions: AcpSessionRunnerOptions) => {
+        const isResumeAgent = runnerOptions.mcpTransport === "stdio";
+        return new AcpSessionRunner({
+          ...runnerOptions,
+          extraEnv: {
+            ...runnerOptions.extraEnv,
+            MOCK_ACP_SCENARIO: isResumeAgent ? "resume_complete" : "quota_after_two_evidence",
+            ...(isResumeAgent ? { MOCK_ACP_CAPTURE_PATH: codexCapturePath } : {}),
+          },
+        });
+      },
+      now: () => "2026-12-19T12:30:00.000Z",
+    });
+
+    try {
+      await page.goto(bridge.bootstrapUrl);
+      await expect(page.getByTestId("research-home")).toBeVisible();
+
+      // Inject XSS payload into user prompt to verify DOMPurify/text sanitization in header, sidebar & turn bubble
+      await page
+        .getByTestId("research-prompt-input")
+        .fill(
+          '对比分析 AAPL 与 MSFT <img src=x onerror="window.__anchorXss=1"><script>window.__anchorXss=2</script>',
+        );
+      await page.getByTestId("research-ticker-input").fill("AAPL");
+      await page.getByTestId("research-agent-select").selectOption("agy");
+      await page.getByTestId("start-research-btn").click();
+
+      // 1. Triggers PAUSED_QUOTA under conversational UI, shows quota banner & switch-engine resume button
+      const turn1 = page.getByTestId("conversation-turn-1");
+      await expect(turn1).toBeVisible();
+      await expect(page.getByTestId("session-status-badge")).toContainText("限流暂停");
+      await expect(turn1.getByTestId("timeline-quota-alert")).toBeVisible();
+      await expect(turn1.getByTestId("timeline-evidence-count")).toHaveText("2 条证据");
+      await expect(page.getByTestId("quota-resume-banner")).toBeVisible();
+      await expect(page.getByTestId("resume-switch-agent-btn")).toContainText("切换至 codex");
+
+      // 2. Switch to codex and resume to completion
+      await page.getByTestId("resume-agent-select").selectOption("codex");
+      await page.getByTestId("resume-switch-agent-btn").click();
+
+      await expect(page.getByTestId("report-view")).toBeVisible();
+      await expect(page.getByTestId("session-status-badge")).toContainText("已完成");
+      await expect(page.getByTestId("session-status-badge")).toContainText("codex");
+      await expect(page.getByTestId("quota-resume-banner")).toHaveCount(0);
+      await expect(turn1).toHaveAttribute("data-turn-status", "COMPLETED");
+      await expect(turn1.getByTestId("report-body")).toContainText("Resumed Research Report");
+      await expect(turn1.getByTestId("citation-badge-1")).toHaveText("[1]");
+      await expect(turn1.getByTestId("citation-badge-2")).toHaveText("[2]");
+
+      // Verify unsafe javascript: URL from MSFT evidence [2] is blocked in CitationDrawer
+      await turn1.getByTestId("citation-badge-2").click();
+      await expect(page.getByTestId("citation-drawer")).toBeVisible();
+      await expect(page.getByTestId("citation-unsafe-url")).toBeVisible();
+      await expect(page.getByTestId("citation-safe-link")).toHaveCount(0);
+      await page.keyboard.press("Escape");
+      await expect(page.getByTestId("citation-drawer")).toBeHidden();
+
+      // Verify export menu buttons are available and HTML/Markdown exports work cleanly
+      const exportActions = turn1.getByTestId("report-export-actions");
+      await expect(exportActions).toBeVisible();
+      await expect(turn1.getByTestId("export-html-btn")).toBeEnabled();
+      await expect(turn1.getByTestId("export-markdown-btn")).toBeEnabled();
+      await expect(turn1.getByTestId("export-pdf-btn")).toBeEnabled();
+
+      const [htmlDownload] = await Promise.all([
+        page.waitForEvent("download"),
+        turn1.getByTestId("export-html-btn").click(),
+      ]);
+      expect(htmlDownload.suggestedFilename()).toBe("anchor-aapl.html");
+      const htmlPath = await htmlDownload.path();
+      expect(htmlPath).not.toBeNull();
+      const exportedHtml = readFileSync(htmlPath as string, "utf8");
+      expect(exportedHtml).toContain("Resumed Research Report");
+      expect(exportedHtml).toContain("Frozen Evidence Sources");
+      expect(exportedHtml).not.toContain("127.0.0.1");
+      expect(exportedHtml).not.toContain("javascript:");
+      expect(exportedHtml).not.toContain("<script");
+
+      const [mdDownload] = await Promise.all([
+        page.waitForEvent("download"),
+        turn1.getByTestId("export-markdown-btn").click(),
+      ]);
+      expect(mdDownload.suggestedFilename()).toBe("anchor-aapl.md");
+      const mdPath = await mdDownload.path();
+      expect(mdPath).not.toBeNull();
+      const exportedMd = readFileSync(mdPath as string, "utf8");
+      expect(exportedMd).toContain("Resumed Research Report");
+
+      // Verify zero XSS script execution occurred
+      const xssFlag = await page.evaluate(
+        () => (window as unknown as { __anchorXss?: unknown }).__anchorXss,
+      );
+      expect(xssFlag).toBeUndefined();
+      expect(dialogTriggered).toBe(false);
+
+      expect(existsSync(codexCapturePath)).toBe(true);
+      const codexCapture = JSON.parse(readFileSync(codexCapturePath, "utf8")) as MockAcpCapture;
+      expect(codexCapture.mcpToolResults).toHaveLength(0);
+      expect(codexCapture.promptText).toContain("ev_");
+    } finally {
+      await bridge.close();
       ws.cleanup();
     }
   });

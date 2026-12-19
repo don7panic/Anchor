@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { readdirSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { Readable, Writable } from "node:stream";
 import {
   type InitializeRequest,
@@ -31,12 +31,16 @@ export interface MockAcpCapture {
     isError?: boolean;
     text: string;
   }>;
+  listedToolNames?: string[];
   grandchildPid?: number;
 }
 
 const EVIDENCE_ID_RE = /\bev_[0-9a-f]{8}\b/g;
 
 function getCapturePath(): string | undefined {
+  if (process.env.ANCHOR_SPECIALIST_ROLE) {
+    return undefined;
+  }
   const path = process.env.MOCK_ACP_CAPTURE_PATH;
   return path && path.length > 0 ? path : undefined;
 }
@@ -290,6 +294,219 @@ function main(): void {
       const mcpClient = await connectMcpClient(mcpServerConfig);
 
       try {
+        const specialistRole = process.env.ANCHOR_SPECIALIST_ROLE;
+        if (specialistRole && specialistRole.length > 0) {
+          const specialistScenario =
+            process.env.MOCK_ACP_SPECIALIST_SCENARIO ?? "specialist_complete";
+
+          if (specialistScenario === "specialist_hang") {
+            let grandchildPid: number | undefined;
+            if (process.env.MOCK_ACP_SPECIALIST_SPAWN_GRANDCHILD === "1") {
+              const grandchild = spawn(
+                process.execPath,
+                ["-e", 'process.on("SIGTERM", () => {}); setInterval(() => {}, 10000);'],
+                {
+                  detached: false,
+                  stdio: "ignore",
+                },
+              );
+              grandchildPid = grandchild.pid;
+            }
+            const pidsPath = process.env.MOCK_ACP_SPECIALIST_PIDS_PATH;
+            if (pidsPath && pidsPath.length > 0) {
+              appendFileSync(
+                pidsPath,
+                `${JSON.stringify({
+                  role: specialistRole,
+                  subRunId: process.env.ANCHOR_SUB_RUN_ID ?? "",
+                  pid: process.pid,
+                  cwd,
+                  cwdMode,
+                  ...(grandchildPid !== undefined ? { grandchildPid } : {}),
+                })}\n`,
+                "utf8",
+              );
+            }
+            await new Promise<void>(() => {
+              // Intentionally never resolves; terminated by cascading cancelRun.
+            });
+            return { stopReason: "end_turn" as const };
+          }
+
+          if (specialistScenario === "specialist_fail") {
+            throw RequestError.internalError(`Specialist ${specialistRole} simulated failure`);
+          }
+
+          if (specialistScenario === "specialist_exceed_tool_calls") {
+            const totalCalls = Number(process.env.MOCK_ACP_SPECIALIST_TOOL_CALL_COUNT ?? "4");
+            for (let i = 1; i <= totalCalls; i++) {
+              const res = await callMcpTool(
+                mcpClient,
+                "yahoo_quote",
+                { ticker: `SP${i}` },
+                capture,
+              );
+              if (res.isError && res.text.includes("Tool call limit exceeded")) {
+                await new Promise<void>((resolve) => setTimeout(resolve, 2_000));
+                break;
+              }
+            }
+            return { stopReason: "end_turn" as const };
+          }
+
+          const delayMs = Number(process.env.MOCK_ACP_SPECIALIST_DELAY_MS ?? "0");
+          if (delayMs > 0) {
+            await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+          }
+
+          const listed = await mcpClient.listTools();
+          const hasRunAgent = listed.tools.some((t) => t.name === "run_agent");
+          if (hasRunAgent) {
+            throw RequestError.internalError(
+              "Security invariant violated: run_agent exposed to specialist",
+            );
+          }
+
+          const tickerByRole: Record<string, string> = {
+            equity: "AAPL",
+            macro: "SPY",
+            quant: "QQQ",
+            risk: "TLT",
+          };
+          const ticker = tickerByRole[specialistRole] ?? "AAPL";
+          const quote = await callMcpTool(mcpClient, "yahoo_quote", { ticker }, capture);
+          const attachedIds = Array.from(
+            new Set(
+              Array.from(promptText.matchAll(/^- \[(ev_[0-9a-f]{8})\]/gm), (m) => m[1] as string),
+            ),
+          );
+          const allCitations = [...(quote.evidenceId ? [quote.evidenceId] : []), ...attachedIds]
+            .map((id) => `[${id}]`)
+            .join(" ");
+
+          const specialistReport = `# ${specialistRole.toUpperCase()} Specialist Findings\n\nAnalyzed ${ticker} with verified evidence ${allCitations}.`;
+          await client.notify("session/update", {
+            sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: specialistReport },
+            },
+          });
+          return { stopReason: "end_turn" as const };
+        }
+
+        if (scenario === "delegate_concurrent") {
+          const roles = ["equity", "macro", "quant", "risk"] as const;
+          const count = Math.max(
+            1,
+            Math.min(roles.length, Number(process.env.MOCK_ACP_DELEGATE_COUNT ?? "4")),
+          );
+          const selectedRoles = roles.slice(0, count);
+          const longBriefSuffix =
+            " Detailed cross-check of financial metrics and disclosures.".repeat(6);
+
+          const results = await Promise.all(
+            selectedRoles.map((agent, idx) =>
+              callMcpTool(
+                mcpClient,
+                "run_agent",
+                {
+                  agent,
+                  brief:
+                    idx === 0
+                      ? `Analyze ${agent} fundamentals for AAPL.${longBriefSuffix}`
+                      : `Analyze ${agent} perspective for AAPL.`,
+                },
+                capture,
+              ),
+            ),
+          );
+
+          const citations = results
+            .map((r) => r.evidenceId)
+            .filter((id): id is string => id !== undefined)
+            .map((id) => `[${id}]`)
+            .join(" ");
+
+          const report = `# Multi-Specialist AAPL Report\n\nSynthesized findings from ${results.length} specialists ${citations}.`;
+          await client.notify("session/update", {
+            sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: report },
+            },
+          });
+          return { stopReason: "end_turn" as const };
+        }
+
+        if (scenario === "delegate_and_wait") {
+          const roles = ["equity", "macro", "quant"] as const;
+          await Promise.all(
+            roles.map((agent) =>
+              callMcpTool(
+                mcpClient,
+                "run_agent",
+                {
+                  agent,
+                  brief: `Run hanging ${agent} task for cancellation test.`,
+                },
+                capture,
+              ),
+            ),
+          );
+          return { stopReason: "end_turn" as const };
+        }
+
+        if (scenario === "plan_mode") {
+          const listed = await mcpClient.listTools();
+          capture.listedToolNames = listed.tools.map((t) => t.name);
+          flushCapture(capture);
+
+          if (process.env.MOCK_ACP_TRY_FORBIDDEN_DELEGATION === "1") {
+            await callMcpTool(
+              mcpClient,
+              "run_agent",
+              { agent: "equity", brief: "Should be rejected in Plan mode" },
+              capture,
+            );
+          }
+
+          const planReport = [
+            "# AAPL Research Plan",
+            "",
+            "1. Scope: AAPL valuation and 1Y risk profile.",
+            "2. Planned Specialists: `equity`, `quant`, `risk`.",
+            "3. Awaiting user confirmation to execute in Auto mode.",
+          ].join("\n");
+          await client.notify("session/update", {
+            sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: planReport },
+            },
+          });
+          return { stopReason: "end_turn" as const };
+        }
+
+        if (scenario === "multi_turn_echo") {
+          const priorIds = Array.from(
+            new Set(
+              Array.from(promptText.matchAll(/^- \[(ev_[0-9a-f]{8})\]/gm), (m) => m[1] as string),
+            ),
+          );
+          const hasPriorTurns = promptText.includes("## Prior Conversation Context");
+          const citations = priorIds.map((id) => `[${id}]`).join(" ");
+          const report = `# Follow-Up Synthesis\n\nPrior context loaded: ${String(hasPriorTurns)}. Reused evidence ${citations}.`;
+          await client.notify("session/update", {
+            sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: report },
+            },
+          });
+          return { stopReason: "end_turn" as const };
+        }
+
         if (scenario === "permission_check") {
           const allowResp = await client.request("session/request_permission", {
             sessionId,

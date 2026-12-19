@@ -14,8 +14,11 @@ import {
   cancelSessionResponseSchema,
   createSessionRequestSchema,
   createSessionResponseSchema,
+  createTurnRequestSchema,
+  createTurnResponseSchema,
   datasourceConfigSchema,
   listSessionsResponseSchema,
+  listSkillsResponseSchema,
   preflightResponseSchema,
   resumeSessionRequestSchema,
   resumeSessionResponseSchema,
@@ -35,6 +38,7 @@ import type { CredentialsStore } from "../config/credentials.js";
 import type { AnchorRepository } from "../db/repository.js";
 import type { AnchorMcpHttpServer } from "../mcp/server.js";
 import type { RunManager } from "../orchestrator/run-manager.js";
+import { listSkillSummaries } from "../skills/loader.js";
 
 export const DEFAULT_BRIDGE_PORT = 3847;
 export const SESSION_COOKIE_NAME = "anchor_sid";
@@ -65,6 +69,7 @@ export interface AnchorHttpWsServerOptions {
   mcpServer: AnchorMcpHttpServer;
   runManager: RunManager;
   webDistDir?: string | undefined;
+  skillsDir?: string | undefined;
   agentProfiles?: readonly LocalAgentProfile[] | undefined;
   agentsConfigPath?: string | undefined;
   detectAgents?: (() => readonly (DetectedAgent | PreflightAgent)[]) | undefined;
@@ -592,6 +597,18 @@ export class AnchorHttpWsServer {
       return;
     }
 
+    // GET /api/skills
+    if (pathname === "/api/skills") {
+      if (method !== "GET") {
+        sendJson(res, 405, { error: "Method Not Allowed" });
+        return;
+      }
+      const skills = listSkillSummaries(this.options.skillsDir);
+      const body = listSkillsResponseSchema.parse({ skills });
+      sendJson(res, 200, body);
+      return;
+    }
+
     // GET /api/datasources | PUT /api/datasources
     if (pathname === "/api/datasources") {
       if (method === "GET") {
@@ -622,6 +639,22 @@ export class AnchorHttpWsServer {
         return;
       }
       sendJson(res, 405, { error: "Method Not Allowed" });
+      return;
+    }
+
+    // POST /api/sessions/:id/turns
+    const turnsMatch = /^\/api\/sessions\/([^/]+)\/turns$/.exec(pathname);
+    if (turnsMatch) {
+      if (method !== "POST") {
+        sendJson(res, 405, { error: "Method Not Allowed" });
+        return;
+      }
+      const sessionId = decodePathParam(turnsMatch[1] as string);
+      if (sessionId === null) {
+        sendJson(res, 400, { error: "Malformed session ID" });
+        return;
+      }
+      await this.handleCreateTurn(req, res, sessionId);
       return;
     }
 
@@ -778,6 +811,7 @@ export class AnchorHttpWsServer {
       const handle = this.runManager.startRun(created.id, {
         prompt: input.prompt,
         agentId: input.agentId,
+        ...(input.mode !== undefined ? { mode: input.mode } : {}),
         ...(input.skillId !== undefined ? { skillId: input.skillId } : {}),
       });
       void handle.done.catch(() => {});
@@ -801,16 +835,69 @@ export class AnchorHttpWsServer {
     }
 
     const latestSnapshot = this.repository.getLatestReportSnapshot(sessionId);
+    const turns = this.repository.listTurns(sessionId);
     const evidence = this.repository.listEvidence(sessionId);
     const events = this.repository.listEventsAfter(sessionId, 0);
 
     const payload = sessionDetailResponseSchema.parse({
       session,
+      turns,
       report: latestSnapshot?.bundle ?? null,
       evidence,
       events,
     });
     sendJson(res, 200, payload);
+  }
+
+  private async handleCreateTurn(
+    req: IncomingMessage,
+    res: ServerResponse,
+    sessionId: string,
+  ): Promise<void> {
+    const existing = this.repository.getSession(sessionId);
+    if (existing === null) {
+      sendJson(res, 404, { error: "Session not found" });
+      return;
+    }
+
+    const bodyResult = await readJsonBody(req);
+    if (!bodyResult.ok) {
+      sendJson(res, bodyResult.statusCode, { error: bodyResult.message });
+      return;
+    }
+
+    const parsed = createTurnRequestSchema.safeParse(bodyResult.value);
+    if (!parsed.success) {
+      sendJson(res, 400, {
+        error: "Invalid create turn payload",
+        issues: parsed.error.issues,
+      });
+      return;
+    }
+
+    const input = parsed.data;
+    let handle: ReturnType<RunManager["startTurn"]>;
+    try {
+      handle = this.runManager.startTurn(sessionId, {
+        prompt: input.prompt,
+        ...(input.mode !== undefined ? { mode: input.mode } : {}),
+        ...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
+        ...(input.skillId !== undefined ? { skillId: input.skillId } : {}),
+      });
+      void handle.done.catch(() => {});
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Failed to start research turn";
+      const statusCode = message.includes("already has an active run") ? 409 : 400;
+      sendJson(res, statusCode, { error: message });
+      return;
+    }
+
+    const updated = this.repository.getSession(sessionId) ?? existing;
+    const payload = createTurnResponseSchema.parse({
+      session: updated,
+      turn: handle.turn,
+    });
+    sendJson(res, 202, payload);
   }
 
   private async handleResumeSession(

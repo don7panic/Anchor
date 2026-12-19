@@ -6,14 +6,20 @@ import {
   createServer,
 } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { EvidenceRecord, NormalizedErrorCode } from "@anchor/shared";
+import type { EvidenceRecord, NormalizedErrorCode, SpecialistRole } from "@anchor/shared";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { SPECIALIST_ROLES, isSpecialistRole } from "../agents/specialists.js";
 import type { AnchorRepository } from "../db/repository.js";
-import { type PriceSeries, relativeOf, riskOf } from "./compute/risk.js";
-import { type Series, align, simpleReturns } from "./compute/series.js";
-import { type DcfInputs, type WaccInputs, dcfOf, waccOf } from "./compute/valuation.js";
+import { SkillNotFoundError, listSkillCatalog, loadCatalogSkill } from "../skills/loader.js";
+import {
+  QUANT_TOOL_DEFINITIONS,
+  type QuantToolExecutionResult,
+  type QuantToolName,
+  executeQuantTool,
+  isQuantToolName,
+} from "./compute-tools.js";
 import { type PassthroughMcpProxy, ToolNotAllowedError } from "./passthrough-proxy.js";
 import {
   DataSourceError,
@@ -39,12 +45,13 @@ import {
   ReferenceResolutionError,
   createRepositoryReferenceSource,
   resolveEvidencePath,
-  resolveReferences,
 } from "./references.js";
 
 export const MAX_MCP_PREVIEW_BYTES = 12 * 1024;
 export const DEFAULT_MAX_TOOL_CALLS = 30;
 const MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_RUN_AGENT_BRIEF_CHARS = 4000;
+const MAX_RUN_AGENT_EVIDENCE_IDS = 8;
 
 const YAHOO_RANGES = new Set<YahooPriceRange>([
   "5d",
@@ -74,6 +81,7 @@ export interface McpToolDefinition {
 export interface McpToolCalledEvent {
   runId: string;
   sessionId: string;
+  turnId?: string | undefined;
   toolName: string;
   callCount: number;
   status: "started" | "succeeded" | "failed";
@@ -85,12 +93,34 @@ export interface McpToolCalledEvent {
 export interface McpDataSourceErrorEvent {
   runId: string;
   sessionId: string;
+  turnId?: string | undefined;
   toolName: string;
   evidenceId: string;
   errorCode: NormalizedErrorCode;
   message: string;
   guidance: string;
 }
+
+export interface RunAgentRequest {
+  runId: string;
+  sessionId: string;
+  turnId?: string | undefined;
+  agent: SpecialistRole;
+  brief: string;
+  task: string;
+  evidenceIds: string[];
+}
+
+export interface RunAgentResult {
+  evidenceId: string;
+  agent: SpecialistRole;
+  label: string;
+  report: string;
+  summary?: string | undefined;
+  durationMs?: number | undefined;
+}
+
+export type RunAgentHandler = (request: RunAgentRequest) => Promise<RunAgentResult>;
 
 export interface BuiltinDataProviders {
   yahooQuote?: (ticker: string, options?: YahooProviderOptions) => Promise<unknown>;
@@ -104,6 +134,7 @@ export interface AnchorMcpHttpServerOptions {
   expectedPort?: number | undefined;
   maxPreviewBytes?: number | undefined;
   maxToolCalls?: number | undefined;
+  skillsDir?: string | undefined;
   yahooProviderOptions?: YahooProviderOptions | undefined;
   secRequestOptions?: SecRequestOptions | undefined;
   getSecUserAgent?: (() => string | null | undefined) | undefined;
@@ -113,16 +144,21 @@ export interface AnchorMcpHttpServerOptions {
   onEvidenceRecorded?: ((record: EvidenceRecord) => void) | undefined;
   onToolCalled?: ((event: McpToolCalledEvent) => void) | undefined;
   onDataSourceError?: ((event: McpDataSourceErrorEvent) => void) | undefined;
+  onRunAgent?: RunAgentHandler | undefined;
   now?: (() => string) | undefined;
 }
 
 export interface RegisterRunOptions {
   maxToolCalls?: number | undefined;
+  allowDelegation?: boolean | undefined;
+  turnId?: string | undefined;
 }
 
 interface RunContext {
   runId: string;
   sessionId: string;
+  turnId?: string | undefined;
+  allowDelegation: boolean;
   toolCallCount: number;
   maxToolCalls: number;
 }
@@ -207,74 +243,23 @@ const BUILTIN_TOOLS: readonly McpToolDefinition[] = [
       },
     },
   },
+  ...QUANT_TOOL_DEFINITIONS,
   {
-    name: "quant_dcf",
+    name: "use_skill",
     description:
-      'Deterministic DCF valuation (mode="dcf", default) or CAPM WACC (mode="wacc"). Any numeric input may be passed by reference as {"ref":"ev_<8hex>","path":"..."}. Persisted as compute evidence.',
+      "Load the full SOP instructions for a built-in financial research skill on demand (does not write to the evidence ledger).",
     inputSchema: {
       type: "object",
       properties: {
-        mode: { type: "string", enum: ["dcf", "wacc"] },
-        flows: { description: "Projected annual cash flows array or evidence reference." },
-        base: { description: "Base cash flow number or evidence reference." },
-        stages: { description: "Growth stages array [{ years, growth_pct }]." },
-        terminal_growth_pct: { description: "Terminal growth rate in percent (e.g. 2.5)." },
-        discount_pct: { description: "Discount rate / WACC in percent (e.g. 9)." },
-        net_debt: { description: "Total debt minus cash." },
-        shares: { description: "Diluted share count." },
-        market_cap: { description: "Current market capitalization." },
-        mid_year: { type: "boolean" },
-        grid: { description: "Sensitivity grid { discount_pcts, growth_pcts }." },
-        risk_free_pct: { description: "WACC: risk-free rate in percent." },
-        beta: { description: "WACC: equity beta." },
-        equity_risk_premium_pct: { description: "WACC: equity risk premium in percent." },
-        cost_of_debt_pct: { description: "WACC: pre-tax cost of debt in percent." },
-        tax_rate_pct: { description: "WACC: effective tax rate in percent." },
-        equity_value: { description: "WACC: market value of equity." },
-        debt_value: { description: "WACC: market value of debt." },
-      },
-    },
-  },
-  {
-    name: "quant_risk",
-    description:
-      'Deterministic risk & return metrics (volatility, Sharpe, Sortino, Calmar, max drawdown, 1d VaR/ES) or benchmark-relative metrics (beta, alpha, tracking error). Supports {"ref":"ev_<8hex>","path":"..."} references. Persisted as compute evidence.',
-    inputSchema: {
-      type: "object",
-      properties: {
-        label: { type: "string" },
-        dates: { description: "ISO date array or evidence reference." },
-        prices: {
-          description: "Close prices array or evidence reference (aliases: values, closes).",
-        },
-        values: { description: "Alias for prices." },
-        closes: { description: "Alias for prices." },
-        perYear: { type: "number", description: "Trading sessions per year (default: 252)." },
-        riskFreePct: {
-          type: "number",
-          description: "Annual risk-free rate in percent (default: 0).",
-        },
-        series: {
+        name: {
+          type: "string",
           description:
-            "Optional PriceSeries object { label?, dates, values/closes/prices, perYear? }.",
+            "Skill ID (e.g. full-analysis, dcf-valuation, risk-assessment, technical-analysis).",
         },
-        asset: { description: "Relative mode: asset PriceSeries object." },
-        benchmark: { description: "Relative mode: benchmark PriceSeries object." },
-      },
-    },
-  },
-  {
-    name: "quant_series",
-    description:
-      'Deterministic series alignment (operation="align") and simple returns (operation="simple_returns"). Supports {"ref":"ev_<8hex>","path":"..."} references. Persisted as compute evidence.',
-    inputSchema: {
-      type: "object",
-      properties: {
-        operation: { type: "string", enum: ["align", "simple_returns", "both"] },
-        series: { description: "Array of { label, dates?, values/closes/prices }." },
-        values: { description: "Numeric array or evidence reference for simple_returns." },
-        prices: { description: "Alias for values." },
-        closes: { description: "Alias for values." },
+        skillId: {
+          type: "string",
+          description: "Alias for name.",
+        },
       },
     },
   },
@@ -302,7 +287,45 @@ const BUILTIN_TOOLS: readonly McpToolDefinition[] = [
   },
 ];
 
-const BUILTIN_TOOL_NAMES = new Set(BUILTIN_TOOLS.map((tool) => tool.name));
+const RUN_AGENT_TOOL_DEFINITION: McpToolDefinition = {
+  name: "run_agent",
+  description:
+    "Delegate a focused research sub-task to an isolated specialist agent (equity, macro, quant, risk) sharing the session evidence ledger. Returns the specialist's agent_report ev_<8hex> handle and report.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      agent: {
+        type: "string",
+        enum: [...SPECIALIST_ROLES],
+        description: "Specialist role to invoke: equity, macro, quant, or risk.",
+      },
+      brief: {
+        type: "string",
+        description: "Focused research brief/task for the specialist (<= 4000 chars).",
+      },
+      task: {
+        type: "string",
+        description: "Alias for brief.",
+      },
+      evidence: {
+        type: "array",
+        items: { type: "string" },
+        description: "Optional list of up to 8 existing ev_<8hex> handles to attach.",
+      },
+      evidenceIds: {
+        type: "array",
+        items: { type: "string" },
+        description: "Alias for evidence.",
+      },
+    },
+    required: ["agent"],
+  },
+};
+
+const BUILTIN_TOOL_NAMES = new Set([
+  ...BUILTIN_TOOLS.map((tool) => tool.name),
+  RUN_AGENT_TOOL_DEFINITION.name,
+]);
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -399,39 +422,6 @@ function textResult(payload: unknown, isError = false): ToolCallTextResult {
     : { content: [{ type: "text", text }] };
 }
 
-function parseNumberArray(value: unknown, fieldName: string): number[] | { error: string } {
-  if (!Array.isArray(value) || value.length === 0) {
-    return { error: `"${fieldName}" must be a non-empty array of finite numbers` };
-  }
-  const out: number[] = [];
-  for (let i = 0; i < value.length; i++) {
-    const item = value[i];
-    if (!isFiniteNumber(item)) {
-      return { error: `"${fieldName}[${i}]" must be a finite number` };
-    }
-    out.push(item);
-  }
-  return out;
-}
-
-function parseNullableNumberArray(
-  value: unknown,
-  fieldName: string,
-): (number | null)[] | { error: string } {
-  if (!Array.isArray(value) || value.length === 0) {
-    return { error: `"${fieldName}" must be a non-empty array of numbers or nulls` };
-  }
-  const out: (number | null)[] = [];
-  for (let i = 0; i < value.length; i++) {
-    const item = value[i];
-    if (item !== null && !isFiniteNumber(item)) {
-      return { error: `"${fieldName}[${i}]" must be a finite number or null` };
-    }
-    out.push(item);
-  }
-  return out;
-}
-
 function parseStringArray(value: unknown, fieldName: string): string[] | { error: string } {
   if (!Array.isArray(value) || value.length === 0) {
     return { error: `"${fieldName}" must be a non-empty array of strings` };
@@ -444,149 +434,6 @@ function parseStringArray(value: unknown, fieldName: string): string[] | { error
     }
     out.push(item);
   }
-  return out;
-}
-
-function parsePriceSeriesObject(
-  input: unknown,
-  defaultLabel: string,
-  fieldPrefix: string,
-): PriceSeries | { error: string } {
-  if (!isPlainRecord(input)) {
-    return { error: `"${fieldPrefix}" must be an object with dates and prices/values` };
-  }
-  const label =
-    typeof input.label === "string" && input.label.trim().length > 0
-      ? input.label.trim()
-      : defaultLabel;
-  const dates = parseStringArray(input.dates, `${fieldPrefix}.dates`);
-  if ("error" in dates) return dates;
-
-  const rawValues = input.values ?? input.prices ?? input.closes;
-  const values = parseNullableNumberArray(rawValues, `${fieldPrefix}.values`);
-  if ("error" in values) return values;
-
-  const rawPerYear = input.perYear ?? input.per_year ?? 252;
-  if (!isFiniteNumber(rawPerYear) || rawPerYear <= 0) {
-    return { error: `"${fieldPrefix}.perYear" must be a positive number` };
-  }
-
-  return { label, dates, values, perYear: rawPerYear };
-}
-
-function parseWaccInputs(args: Record<string, unknown>): WaccInputs | { error: string } {
-  const requiredFields = [
-    "risk_free_pct",
-    "beta",
-    "equity_risk_premium_pct",
-    "cost_of_debt_pct",
-    "tax_rate_pct",
-    "equity_value",
-    "debt_value",
-  ] as const;
-
-  for (const key of requiredFields) {
-    if (!isFiniteNumber(args[key])) {
-      return { error: `WACC input "${key}" must be a finite number` };
-    }
-  }
-
-  return {
-    risk_free_pct: args.risk_free_pct as number,
-    beta: args.beta as number,
-    equity_risk_premium_pct: args.equity_risk_premium_pct as number,
-    cost_of_debt_pct: args.cost_of_debt_pct as number,
-    tax_rate_pct: args.tax_rate_pct as number,
-    equity_value: args.equity_value as number,
-    debt_value: args.debt_value as number,
-  };
-}
-
-function parseDcfInputs(args: Record<string, unknown>): DcfInputs | { error: string } {
-  if (!isFiniteNumber(args.terminal_growth_pct)) {
-    return { error: 'DCF input "terminal_growth_pct" must be a finite number' };
-  }
-  if (!isFiniteNumber(args.discount_pct)) {
-    return { error: 'DCF input "discount_pct" must be a finite number' };
-  }
-  if (!isFiniteNumber(args.net_debt)) {
-    return { error: 'DCF input "net_debt" must be a finite number' };
-  }
-
-  const out: DcfInputs = {
-    terminal_growth_pct: args.terminal_growth_pct,
-    discount_pct: args.discount_pct,
-    net_debt: args.net_debt,
-  };
-
-  if (args.flows !== undefined) {
-    const flows = parseNumberArray(args.flows, "flows");
-    if ("error" in flows) return flows;
-    out.flows = flows;
-  }
-
-  if (args.base !== undefined) {
-    if (!isFiniteNumber(args.base)) {
-      return { error: 'DCF input "base" must be a finite number' };
-    }
-    out.base = args.base;
-  }
-
-  if (args.stages !== undefined) {
-    if (!Array.isArray(args.stages) || args.stages.length === 0) {
-      return { error: 'DCF input "stages" must be a non-empty array of { years, growth_pct }' };
-    }
-    const stages: { years: number; growth_pct: number }[] = [];
-    for (let i = 0; i < args.stages.length; i++) {
-      const stage = args.stages[i];
-      if (
-        !isPlainRecord(stage) ||
-        !isFiniteNumber(stage.years) ||
-        !Number.isInteger(stage.years) ||
-        stage.years <= 0 ||
-        !isFiniteNumber(stage.growth_pct)
-      ) {
-        return {
-          error: `DCF input "stages[${i}]" must have positive integer "years" and numeric "growth_pct"`,
-        };
-      }
-      stages.push({ years: stage.years, growth_pct: stage.growth_pct });
-    }
-    out.stages = stages;
-  }
-
-  if (args.shares !== undefined) {
-    if (!isFiniteNumber(args.shares)) {
-      return { error: 'DCF input "shares" must be a finite number' };
-    }
-    out.shares = args.shares;
-  }
-
-  if (args.market_cap !== undefined) {
-    if (!isFiniteNumber(args.market_cap)) {
-      return { error: 'DCF input "market_cap" must be a finite number' };
-    }
-    out.market_cap = args.market_cap;
-  }
-
-  if (args.mid_year !== undefined) {
-    if (typeof args.mid_year !== "boolean") {
-      return { error: 'DCF input "mid_year" must be a boolean' };
-    }
-    out.mid_year = args.mid_year;
-  }
-
-  if (args.grid !== undefined) {
-    if (!isPlainRecord(args.grid)) {
-      return { error: 'DCF input "grid" must be an object with discount_pcts and growth_pcts' };
-    }
-    const discountPcts = parseNumberArray(args.grid.discount_pcts, "grid.discount_pcts");
-    if ("error" in discountPcts) return discountPcts;
-    const growthPcts = parseNumberArray(args.grid.growth_pcts, "grid.growth_pcts");
-    if ("error" in growthPcts) return growthPcts;
-    out.grid = { discount_pcts: discountPcts, growth_pcts: growthPcts };
-  }
-
   return out;
 }
 
@@ -660,6 +507,7 @@ export class AnchorMcpHttpServer {
   private readonly now: () => string;
   private readonly runs = new Map<string, RunContext>();
   private readonly proxies: PassthroughMcpProxy[];
+  private onRunAgentHandler: RunAgentHandler | undefined;
   private httpServer: HttpServer | undefined;
   private boundPort: number | undefined;
 
@@ -668,10 +516,16 @@ export class AnchorMcpHttpServer {
     this.maxPreviewBytes = options.maxPreviewBytes ?? MAX_MCP_PREVIEW_BYTES;
     this.defaultMaxToolCalls = options.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS;
     this.now = options.now ?? (() => new Date().toISOString());
+    this.onRunAgentHandler = options.onRunAgent;
     this.proxies = [
       ...(options.passthroughProxy ? [options.passthroughProxy] : []),
       ...(options.passthroughProxies ?? []),
     ];
+  }
+
+  /** Binds or replaces the specialist delegation handler (`run_agent`) after construction. */
+  setOnRunAgent(handler: RunAgentHandler | undefined): void {
+    this.onRunAgentHandler = handler;
   }
 
   /** Registers a research session with a cryptographically random 128-bit hex `runId`. */
@@ -680,6 +534,8 @@ export class AnchorMcpHttpServer {
     this.runs.set(runId, {
       runId,
       sessionId,
+      ...(options?.turnId !== undefined ? { turnId: options.turnId } : {}),
+      allowDelegation: options?.allowDelegation ?? true,
       toolCallCount: 0,
       maxToolCalls: options?.maxToolCalls ?? this.defaultMaxToolCalls,
     });
@@ -918,6 +774,9 @@ export class AnchorMcpHttpServer {
 
     server.setRequestHandler(ListToolsRequestSchema, async () => {
       const tools: Array<Record<string, unknown>> = BUILTIN_TOOLS.map((tool) => ({ ...tool }));
+      if (run.allowDelegation) {
+        tools.push({ ...RUN_AGENT_TOOL_DEFINITION });
+      }
       for (const proxy of this.proxies) {
         const upstreamTools = await proxy.listAllowedTools();
         for (const upstreamTool of upstreamTools) {
@@ -936,6 +795,7 @@ export class AnchorMcpHttpServer {
         this.options.onToolCalled?.({
           runId: run.runId,
           sessionId: run.sessionId,
+          ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
           toolName,
           callCount: run.toolCallCount,
           status: "failed",
@@ -956,6 +816,7 @@ export class AnchorMcpHttpServer {
       this.options.onToolCalled?.({
         runId: run.runId,
         sessionId: run.sessionId,
+        ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
         toolName,
         callCount,
         status: "started",
@@ -966,6 +827,7 @@ export class AnchorMcpHttpServer {
       this.options.onToolCalled?.({
         runId: run.runId,
         sessionId: run.sessionId,
+        ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
         toolName,
         callCount,
         status: execution.failed ? "failed" : "succeeded",
@@ -985,6 +847,10 @@ export class AnchorMcpHttpServer {
     toolName: string,
     rawArgs: Record<string, unknown>,
   ): Promise<InternalToolExecution> {
+    if (isQuantToolName(toolName)) {
+      return await this.handleQuantTool(run, toolName, rawArgs);
+    }
+
     switch (toolName) {
       case "yahoo_quote":
         return await this.handleYahooQuote(run, rawArgs);
@@ -994,12 +860,10 @@ export class AnchorMcpHttpServer {
         return await this.handleSecCompanyFacts(run, rawArgs);
       case "sec_filings":
         return await this.handleSecFilings(run, rawArgs);
-      case "quant_dcf":
-        return this.handleQuantDcf(run, rawArgs);
-      case "quant_risk":
-        return this.handleQuantRisk(run, rawArgs);
-      case "quant_series":
-        return this.handleQuantSeries(run, rawArgs);
+      case "use_skill":
+        return this.handleUseSkill(rawArgs);
+      case "run_agent":
+        return await this.handleRunAgent(run, rawArgs);
       case "get_evidence":
         return this.handleGetEvidence(run, rawArgs);
       case "list_evidence":
@@ -1092,6 +956,7 @@ export class AnchorMcpHttpServer {
     this.options.onDataSourceError?.({
       runId: run.runId,
       sessionId: run.sessionId,
+      ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
       toolName,
       evidenceId: record.evidenceId,
       errorCode: "DATA_SOURCE_ERROR",
@@ -1331,57 +1196,6 @@ export class AnchorMcpHttpServer {
     }
   }
 
-  private resolveQuantArgs(
-    run: RunContext,
-    rawArgs: Record<string, unknown>,
-  ):
-    | { ok: true; value: Record<string, unknown>; inputs: string[] }
-    | { ok: false; exec: InternalToolExecution } {
-    const source = createRepositoryReferenceSource(this.options.repository, run.sessionId);
-    try {
-      const resolved = resolveReferences(rawArgs, source);
-      if (!isPlainRecord(resolved.value)) {
-        return {
-          ok: false,
-          exec: {
-            result: textResult({ error: "Tool arguments must resolve to an object." }, true),
-            failed: true,
-            errorMessage: "Resolved arguments are not an object",
-          },
-        };
-      }
-      return { ok: true, value: resolved.value, inputs: resolved.inputs };
-    } catch (error) {
-      if (error instanceof ReferenceResolutionError) {
-        return {
-          ok: false,
-          exec: {
-            result: textResult(
-              {
-                error: error.message,
-                code: error.code,
-                ...(error.evidenceId !== undefined ? { evidenceId: error.evidenceId } : {}),
-                ...(error.path !== undefined ? { path: error.path } : {}),
-              },
-              true,
-            ),
-            failed: true,
-            errorMessage: error.message,
-          },
-        };
-      }
-      const msg = error instanceof Error ? error.message : String(error);
-      return {
-        ok: false,
-        exec: {
-          result: textResult({ error: msg }, true),
-          failed: true,
-          errorMessage: msg,
-        },
-      };
-    }
-  }
-
   private recordComputeResult(
     run: RunContext,
     source: string,
@@ -1428,300 +1242,247 @@ export class AnchorMcpHttpServer {
     };
   }
 
-  private handleQuantDcf(run: RunContext, rawArgs: Record<string, unknown>): InternalToolExecution {
-    const resolved = this.resolveQuantArgs(run, rawArgs);
-    if (!resolved.ok) return resolved.exec;
-    const args = resolved.value;
-
-    const explicitMode = args.mode;
-    if (explicitMode !== undefined && explicitMode !== "dcf" && explicitMode !== "wacc") {
-      return {
-        result: textResult({ error: 'quant_dcf "mode" must be "dcf" or "wacc".' }, true),
-        failed: true,
-        errorMessage: "Invalid quant_dcf mode",
-      };
-    }
-
-    const mode: "dcf" | "wacc" =
-      explicitMode ??
-      (args.risk_free_pct !== undefined && args.discount_pct === undefined ? "wacc" : "dcf");
-
-    if (mode === "wacc") {
-      const inputs = parseWaccInputs(args);
-      if ("error" in inputs) {
-        return {
-          result: textResult({ error: inputs.error }, true),
-          failed: true,
-          errorMessage: inputs.error,
-        };
-      }
-      const wacc = waccOf(inputs);
-      if ("error" in wacc) {
-        return {
-          result: textResult({ error: wacc.error }, true),
-          failed: true,
-          errorMessage: wacc.error,
-        };
-      }
-      return this.recordComputeResult(run, "quant:wacc", "WACC Calculation", wacc, resolved.inputs);
-    }
-
-    const inputs = parseDcfInputs(args);
-    if ("error" in inputs) {
-      return {
-        result: textResult({ error: inputs.error }, true),
-        failed: true,
-        errorMessage: inputs.error,
-      };
-    }
-    const dcf = dcfOf(inputs);
-    if ("error" in dcf) {
-      return {
-        result: textResult({ error: dcf.error }, true),
-        failed: true,
-        errorMessage: dcf.error,
-      };
-    }
-    return this.recordComputeResult(run, "quant:dcf", "DCF Valuation", dcf, resolved.inputs);
-  }
-
-  private handleQuantRisk(
+  private async handleQuantTool(
     run: RunContext,
+    toolName: QuantToolName,
     rawArgs: Record<string, unknown>,
-  ): InternalToolExecution {
-    const resolved = this.resolveQuantArgs(run, rawArgs);
-    if (!resolved.ok) return resolved.exec;
-    const args = resolved.value;
-
-    const rawRiskFree = args.riskFreePct ?? args.risk_free_pct ?? 0;
-    if (!isFiniteNumber(rawRiskFree)) {
+  ): Promise<InternalToolExecution> {
+    const source = createRepositoryReferenceSource(this.options.repository, run.sessionId);
+    let execution: QuantToolExecutionResult;
+    try {
+      execution = await executeQuantTool(toolName, rawArgs, source);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
       return {
-        result: textResult({ error: '"riskFreePct" must be a finite number.' }, true),
+        result: textResult({ error: message, code: "COMPUTE_ERROR" }, true),
         failed: true,
-        errorMessage: "Invalid riskFreePct",
+        errorMessage: message,
       };
     }
 
-    // Benchmark-relative mode (relativeOf)
-    if (args.benchmark !== undefined) {
-      const assetInput = args.asset ??
-        args.series ?? {
-          label: args.label,
-          dates: args.dates,
-          values: args.values ?? args.prices ?? args.closes,
-          perYear: args.perYear ?? args.per_year,
-        };
-      const asset = parsePriceSeriesObject(assetInput, "asset", "asset");
-      if ("error" in asset) {
-        return {
-          result: textResult({ error: asset.error }, true),
-          failed: true,
-          errorMessage: asset.error,
-        };
-      }
-      const benchmark = parsePriceSeriesObject(args.benchmark, "benchmark", "benchmark");
-      if ("error" in benchmark) {
-        return {
-          result: textResult({ error: benchmark.error }, true),
-          failed: true,
-          errorMessage: benchmark.error,
-        };
-      }
-      const rel = relativeOf(asset, benchmark, rawRiskFree);
-      if ("error" in rel) {
-        return {
-          result: textResult({ error: rel.error }, true),
-          failed: true,
-          errorMessage: rel.error,
-        };
-      }
-      return this.recordComputeResult(
-        run,
-        "quant:relative",
-        `Relative Risk (${asset.label} vs ${benchmark.label})`,
-        rel,
-        resolved.inputs,
-      );
-    }
-
-    // Single-series mode (riskOf)
-    const seriesInput = args.series ?? {
-      label: args.label,
-      dates: args.dates,
-      values: args.values ?? args.prices ?? args.closes,
-      perYear: args.perYear ?? args.per_year,
-    };
-    const series = parsePriceSeriesObject(seriesInput, "asset", "series");
-    if ("error" in series) {
-      return {
-        result: textResult({ error: series.error }, true),
-        failed: true,
-        errorMessage: series.error,
-      };
-    }
-
-    const risk = riskOf(series, rawRiskFree);
-    if ("error" in risk) {
-      return {
-        result: textResult({ error: risk.error }, true),
-        failed: true,
-        errorMessage: risk.error,
-      };
-    }
-    return this.recordComputeResult(
-      run,
-      "quant:risk",
-      `Risk Metrics (${series.label})`,
-      risk,
-      resolved.inputs,
-    );
-  }
-
-  private handleQuantSeries(
-    run: RunContext,
-    rawArgs: Record<string, unknown>,
-  ): InternalToolExecution {
-    const resolved = this.resolveQuantArgs(run, rawArgs);
-    if (!resolved.ok) return resolved.exec;
-    const args = resolved.value;
-
-    const explicitOp = args.operation;
-    if (
-      explicitOp !== undefined &&
-      explicitOp !== "align" &&
-      explicitOp !== "simple_returns" &&
-      explicitOp !== "both"
-    ) {
+    if (!execution.ok) {
       return {
         result: textResult(
-          { error: 'quant_series "operation" must be "align", "simple_returns", or "both".' },
+          {
+            error: execution.error,
+            code: execution.code,
+            ...(execution.evidenceId !== undefined ? { evidenceId: execution.evidenceId } : {}),
+            ...(execution.path !== undefined ? { path: execution.path } : {}),
+          },
           true,
         ),
         failed: true,
-        errorMessage: "Invalid quant_series operation",
+        errorMessage: execution.error,
       };
-    }
-
-    const op: "align" | "simple_returns" | "both" =
-      explicitOp ?? (args.series !== undefined ? "align" : "simple_returns");
-
-    if (op === "simple_returns") {
-      const rawValues = args.values ?? args.prices ?? args.closes;
-      const values = parseNumberArray(rawValues, "values");
-      if ("error" in values) {
-        return {
-          result: textResult({ error: values.error }, true),
-          failed: true,
-          errorMessage: values.error,
-        };
-      }
-      if (values.length < 2) {
-        return {
-          result: textResult({ error: "simple_returns requires at least 2 values." }, true),
-          failed: true,
-          errorMessage: "Not enough values for simple_returns",
-        };
-      }
-      if (values.some((v) => v <= 0)) {
-        return {
-          result: textResult(
-            { error: "simple_returns requires all values to be strictly positive." },
-            true,
-          ),
-          failed: true,
-          errorMessage: "Non-positive value in simple_returns",
-        };
-      }
-      const returns = simpleReturns(values);
-      return this.recordComputeResult(
-        run,
-        "quant:series",
-        "Simple Returns",
-        { returns, count: returns.length },
-        resolved.inputs,
-      );
-    }
-
-    if (!Array.isArray(args.series) || args.series.length === 0) {
-      return {
-        result: textResult({ error: 'quant_series requires a non-empty "series" array.' }, true),
-        failed: true,
-        errorMessage: "Missing series array",
-      };
-    }
-
-    const seriesList: Series[] = [];
-    for (let i = 0; i < args.series.length; i++) {
-      const entry = args.series[i];
-      if (!isPlainRecord(entry)) {
-        return {
-          result: textResult({ error: `"series[${i}]" must be an object.` }, true),
-          failed: true,
-          errorMessage: "Invalid series entry",
-        };
-      }
-      const label =
-        typeof entry.label === "string" && entry.label.trim().length > 0
-          ? entry.label.trim()
-          : `series_${i + 1}`;
-      const values = parseNullableNumberArray(
-        entry.values ?? entry.prices ?? entry.closes,
-        `series[${i}].values`,
-      );
-      if ("error" in values) {
-        return {
-          result: textResult({ error: values.error }, true),
-          failed: true,
-          errorMessage: values.error,
-        };
-      }
-      let dates: string[] | undefined;
-      if (entry.dates !== undefined) {
-        const parsedDates = parseStringArray(entry.dates, `series[${i}].dates`);
-        if ("error" in parsedDates) {
-          return {
-            result: textResult({ error: parsedDates.error }, true),
-            failed: true,
-            errorMessage: parsedDates.error,
-          };
-        }
-        dates = parsedDates;
-      }
-      seriesList.push({
-        label,
-        values,
-        ...(dates !== undefined ? { dates } : {}),
-      });
-    }
-
-    const aligned = align(seriesList);
-    if ("error" in aligned) {
-      return {
-        result: textResult({ error: aligned.error }, true),
-        failed: true,
-        errorMessage: aligned.error,
-      };
-    }
-
-    const payload: Record<string, unknown> = {
-      labels: seriesList.map((s) => s.label),
-      ...(aligned.dates !== undefined ? { dates: aligned.dates } : {}),
-      columns: aligned.columns,
-    };
-
-    if (op === "both") {
-      payload.returns = aligned.columns.map((col) =>
-        col.length >= 2 && col.every((v) => v > 0) ? simpleReturns(col) : [],
-      );
     }
 
     return this.recordComputeResult(
       run,
-      "quant:series",
-      op === "both" ? "Aligned Series & Returns" : "Aligned Series",
-      payload,
-      resolved.inputs,
+      execution.source,
+      execution.title,
+      execution.computed,
+      execution.inputEvidenceIds,
     );
+  }
+
+  private handleUseSkill(rawArgs: Record<string, unknown>): InternalToolExecution {
+    const rawId = rawArgs.name ?? rawArgs.skillId;
+    const skillId = typeof rawId === "string" ? rawId.trim() : "";
+    if (!skillId) {
+      const availableSkills = listSkillCatalog(this.options.skillsDir).map((s) => s.id);
+      return {
+        result: textResult(
+          {
+            error: 'use_skill requires a non-empty "name" (or "skillId") string.',
+            code: "INVALID_ARGUMENTS",
+            availableSkills,
+          },
+          true,
+        ),
+        failed: true,
+        errorMessage: "Missing skill name",
+      };
+    }
+
+    try {
+      const skill = loadCatalogSkill(skillId, this.options.skillsDir);
+      return {
+        result: textResult(
+          {
+            id: skill.id,
+            name: skill.name,
+            group: skill.group,
+            description: skill.description,
+            recommendedTools: skill.recommendedTools,
+            body: skill.body,
+          },
+          false,
+        ),
+        failed: false,
+      };
+    } catch (error) {
+      if (error instanceof SkillNotFoundError) {
+        const availableSkills = listSkillCatalog(this.options.skillsDir).map((s) => s.id);
+        return {
+          result: textResult(
+            {
+              error: error.message,
+              code: "SKILL_NOT_FOUND",
+              skillId,
+              availableSkills,
+            },
+            true,
+          ),
+          failed: true,
+          errorMessage: error.message,
+        };
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        result: textResult({ error: message, code: "SKILL_LOAD_ERROR" }, true),
+        failed: true,
+        errorMessage: message,
+      };
+    }
+  }
+
+  private async handleRunAgent(
+    run: RunContext,
+    rawArgs: Record<string, unknown>,
+  ): Promise<InternalToolExecution> {
+    if (!run.allowDelegation) {
+      const message =
+        "Specialist delegation (run_agent) is disabled for this run (Plan mode or specialist sub-session).";
+      return {
+        result: textResult({ error: message, code: "DELEGATION_DISABLED" }, true),
+        failed: true,
+        errorMessage: message,
+      };
+    }
+
+    const rawAgent = typeof rawArgs.agent === "string" ? rawArgs.agent.trim() : "";
+    if (!isSpecialistRole(rawAgent)) {
+      const message = `Invalid specialist agent "${rawAgent}". Expected one of: ${SPECIALIST_ROLES.join(", ")}.`;
+      return {
+        result: textResult(
+          {
+            error: message,
+            code: "INVALID_ARGUMENTS",
+            allowedAgents: SPECIALIST_ROLES,
+          },
+          true,
+        ),
+        failed: true,
+        errorMessage: message,
+      };
+    }
+
+    const rawBrief = rawArgs.brief ?? rawArgs.task;
+    const brief = typeof rawBrief === "string" ? rawBrief.trim() : "";
+    if (brief.length === 0) {
+      const message = 'run_agent requires a non-empty "brief" (or "task") string.';
+      return {
+        result: textResult({ error: message, code: "INVALID_ARGUMENTS" }, true),
+        failed: true,
+        errorMessage: message,
+      };
+    }
+    if (brief.length > MAX_RUN_AGENT_BRIEF_CHARS) {
+      const message = `run_agent "brief" exceeds maximum length of ${MAX_RUN_AGENT_BRIEF_CHARS} characters.`;
+      return {
+        result: textResult({ error: message, code: "INVALID_ARGUMENTS" }, true),
+        failed: true,
+        errorMessage: message,
+      };
+    }
+
+    const rawEvidence = rawArgs.evidence ?? rawArgs.evidenceIds;
+    const evidenceIds: string[] = [];
+    if (rawEvidence !== undefined) {
+      if (!Array.isArray(rawEvidence)) {
+        const message =
+          'run_agent "evidence" (or "evidenceIds") must be an array of ev_<8hex> IDs.';
+        return {
+          result: textResult({ error: message, code: "INVALID_ARGUMENTS" }, true),
+          failed: true,
+          errorMessage: message,
+        };
+      }
+      if (rawEvidence.length > MAX_RUN_AGENT_EVIDENCE_IDS) {
+        const message = `run_agent accepts at most ${MAX_RUN_AGENT_EVIDENCE_IDS} evidence IDs.`;
+        return {
+          result: textResult({ error: message, code: "INVALID_ARGUMENTS" }, true),
+          failed: true,
+          errorMessage: message,
+        };
+      }
+      const seen = new Set<string>();
+      for (let i = 0; i < rawEvidence.length; i++) {
+        const item = rawEvidence[i];
+        const trimmed = typeof item === "string" ? item.trim() : "";
+        if (!EVIDENCE_ID_RE.test(trimmed)) {
+          const message = `Invalid evidenceId at index ${i} ("${String(item)}"); expected ev_<8hex>.`;
+          return {
+            result: textResult({ error: message, code: "INVALID_EVIDENCE_ID" }, true),
+            failed: true,
+            errorMessage: message,
+          };
+        }
+        if (!seen.has(trimmed)) {
+          seen.add(trimmed);
+          evidenceIds.push(trimmed);
+        }
+      }
+    }
+
+    const handler = this.onRunAgentHandler;
+    if (!handler) {
+      const message = "Specialist delegation handler (onRunAgent) is not configured.";
+      return {
+        result: textResult({ error: message, code: "DELEGATION_UNAVAILABLE" }, true),
+        failed: true,
+        errorMessage: message,
+      };
+    }
+
+    try {
+      const agentResult = await handler({
+        runId: run.runId,
+        sessionId: run.sessionId,
+        ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
+        agent: rawAgent,
+        brief,
+        task: brief,
+        evidenceIds,
+      });
+
+      const { text } = formatBoundedEnvelope(
+        {
+          evidenceId: agentResult.evidenceId,
+          kind: "agent_report",
+          agent: agentResult.agent,
+          label: agentResult.label,
+          ...(agentResult.summary !== undefined ? { summary: agentResult.summary } : {}),
+          ...(agentResult.durationMs !== undefined ? { durationMs: agentResult.durationMs } : {}),
+        },
+        agentResult.report,
+        agentResult.evidenceId,
+        this.maxPreviewBytes,
+      );
+
+      return {
+        result: textResult(text, false),
+        evidenceId: agentResult.evidenceId,
+        failed: false,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        result: textResult({ error: message, code: "AGENT_EXECUTION_ERROR" }, true),
+        failed: true,
+        errorMessage: message,
+      };
+    }
   }
 
   private handleGetEvidence(

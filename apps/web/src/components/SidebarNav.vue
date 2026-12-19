@@ -3,7 +3,7 @@ import Badge from "@/components/ui/Badge.vue";
 import Button from "@/components/ui/Button.vue";
 import { sanitizeDisplayText } from "@/utils/export-report";
 import type { ResearchSession, SessionStatus } from "@anchor/shared";
-import { Anchor, Plus, RefreshCw, Settings2 } from "lucide-vue-next";
+import { Anchor, Cpu, Plus, RefreshCw, Settings2 } from "lucide-vue-next";
 
 interface EnvStatusSummary {
   tone: "ok" | "warn" | "error";
@@ -13,11 +13,13 @@ interface EnvStatusSummary {
 interface Props {
   sessions: readonly ResearchSession[];
   activeSessionId: string | null;
+  activeTurnCount?: number | null;
   envStatus: EnvStatusSummary;
   testIdPrefix?: string;
 }
 
 const props = withDefaults(defineProps<Props>(), {
+  activeTurnCount: null,
   testIdPrefix: "",
 });
 
@@ -66,6 +68,18 @@ function statusShortLabel(status: SessionStatus): string {
   }
 }
 
+function formatSessionTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return "";
+  }
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  const hours = String(date.getHours()).padStart(2, "0");
+  const mins = String(date.getMinutes()).padStart(2, "0");
+  return `${month}/${day} ${hours}:${mins}`;
+}
+
 function envDotClass(tone: EnvStatusSummary["tone"]): string {
   switch (tone) {
     case "ok":
@@ -89,7 +103,7 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
         </div>
         <div class="min-w-0">
           <p class="text-sm font-semibold tracking-tight text-foreground">Anchor</p>
-          <p class="truncate text-[11px] text-muted-foreground">AI 投研工作台</p>
+          <p class="truncate text-[11px] text-muted-foreground">对话式 AI 投研工作台</p>
         </div>
       </div>
 
@@ -127,7 +141,7 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
           :data-testid="testId('session-list-empty')"
           class="px-2 py-4 text-xs text-muted-foreground/80"
         >
-          暂无历史研报
+          暂无历史研究会话
         </p>
 
         <button
@@ -160,22 +174,31 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
                 {{ sanitizeDisplayText(item.ticker) }}
               </Badge>
             </div>
-            <p class="truncate text-[11px] text-muted-foreground">
-              {{ statusShortLabel(item.status) }} · {{ sanitizeDisplayText(item.preferredAgent) }}
-            </p>
+            <div class="flex items-center justify-between gap-1 text-[11px] text-muted-foreground">
+              <span class="truncate">
+                {{ statusShortLabel(item.status) }} · {{ sanitizeDisplayText(item.preferredAgent) }}
+              </span>
+              <span class="shrink-0 font-mono text-[10px]">
+                <template v-if="activeSessionId === item.id && activeTurnCount !== null && activeTurnCount > 0">
+                  {{ activeTurnCount }} 轮 ·
+                </template>
+                {{ formatSessionTime(item.updatedAt) }}
+              </span>
+            </div>
           </div>
         </button>
       </div>
     </div>
 
-    <div class="border-t p-3">
+    <div class="space-y-1.5 border-t p-3">
       <div
-        data-testid="env-status-pill"
+        :data-testid="testId('env-status-pill')"
         class="flex items-center justify-between gap-1.5 rounded-xl border bg-background px-2.5 py-1.5 shadow-sm"
       >
         <button
           type="button"
           :data-testid="testId('open-onboarding-btn')"
+          title="本地引擎检测"
           class="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-0.5 text-left transition-colors hover:bg-muted/60"
           @click="emit('openOnboarding')"
         >
@@ -183,6 +206,7 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
             class="h-2 w-2 shrink-0 rounded-full"
             :class="envDotClass(envStatus.tone)"
           />
+          <Cpu class="h-3 w-3 shrink-0 text-muted-foreground" />
           <span class="truncate text-xs font-medium text-foreground">
             {{ envStatus.label }}
           </span>
@@ -191,12 +215,12 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
         <button
           type="button"
           :data-testid="testId('open-datasource-settings-btn')"
-          title="数据源与凭证设置"
+          title="数据源设置"
           class="inline-flex shrink-0 items-center gap-1 rounded-md border border-transparent px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border hover:bg-muted hover:text-foreground"
           @click="emit('openDatasourceSettings')"
         >
           <Settings2 class="h-3.5 w-3.5" />
-          <span>数据源</span>
+          <span>数据源设置</span>
         </button>
       </div>
     </div>

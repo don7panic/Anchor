@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import type { EvidenceRecord } from "@anchor/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AnchorRepository } from "../src/db/repository.js";
+import { QUANT_TOOL_NAMES } from "../src/mcp/compute-tools.js";
 import { PassthroughMcpProxy, type UpstreamMcpClient } from "../src/mcp/passthrough-proxy.js";
 import { DataSourceError } from "../src/mcp/providers/sec-edgar.js";
 import {
@@ -15,6 +16,7 @@ import {
   MAX_MCP_PREVIEW_BYTES,
   type McpDataSourceErrorEvent,
   type McpToolCalledEvent,
+  type RunAgentRequest,
 } from "../src/mcp/server.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -764,6 +766,477 @@ describe("AnchorMcpHttpServer & stdio-shim", () => {
       expect(err500.error?.data?.status).toBe(500);
     } finally {
       await new Promise<void>((resolve) => errorHttpServer.close(() => resolve()));
+      await server.close();
+    }
+  });
+
+  it("TC-P2-COMP-07: exposes all 9 quant_* tools and executes quant_calc & quant_indicators with Pre-Zod ref resolution", async () => {
+    const server = new AnchorMcpHttpServer({ repository });
+    const { port } = await server.listen(0);
+    const runId = server.registerRun(sessionId);
+
+    try {
+      const listRes = await callMcpJsonRpc(port, runId, {
+        jsonrpc: "2.0",
+        id: 100,
+        method: "tools/list",
+        params: {},
+      });
+      expect(listRes.statusCode).toBe(200);
+      const toolNames = (
+        (listRes.json?.result as { tools?: Array<{ name: string }> })?.tools ?? []
+      ).map((t) => t.name);
+
+      for (const quantTool of QUANT_TOOL_NAMES) {
+        expect(toolNames).toContain(quantTool);
+      }
+
+      const { dates, closes } = generateTradingSeries(60);
+      const highs = closes.map((c) => Number((c * 1.01).toFixed(4)));
+      const lows = closes.map((c) => Number((c * 0.99).toFixed(4)));
+      const priceRecord = repository.recordEvidence({
+        sessionId,
+        kind: "data",
+        source: "yahoo:price_history",
+        title: "Yahoo Price History: AAPL",
+        asOf: "2026-01-15T00:00:00.000Z",
+        summary: "60 daily OHLC bars",
+        rawPayload: {
+          ticker: "AAPL",
+          dates,
+          highs,
+          lows,
+          closes,
+          perYear: 252,
+        },
+      });
+
+      // 1. quant_calc with Pre-Zod reference slice
+      const calcRes = await callMcpJsonRpc(port, runId, {
+        jsonrpc: "2.0",
+        id: 101,
+        method: "tools/call",
+        params: {
+          name: "quant_calc",
+          arguments: {
+            expression: "round(mean(recent), 2)",
+            vars: {
+              recent: { ref: priceRecord.evidenceId, path: "closes[-5:]" },
+            },
+          },
+        },
+      });
+      expect(calcRes.statusCode).toBe(200);
+      const calcParsed = parseToolResultText(calcRes.json);
+      expect(calcParsed.isError).toBe(false);
+      expect(Buffer.byteLength(calcParsed.text, "utf8")).toBeLessThanOrEqual(MAX_MCP_PREVIEW_BYTES);
+      expect(calcParsed.parsed.kind).toBe("compute");
+      expect(calcParsed.parsed.source).toBe("quant:calc");
+      expect(calcParsed.parsed.evidenceId).toMatch(/^ev_[0-9a-f]{8}$/);
+      expect(calcParsed.parsed.inputEvidenceIds).toEqual([priceRecord.evidenceId]);
+      expect(typeof (calcParsed.parsed.data as Record<string, unknown>).value).toBe("number");
+
+      const storedCalc = repository.getEvidence(sessionId, calcParsed.parsed.evidenceId as string);
+      expect(storedCalc?.kind).toBe("compute");
+      expect(storedCalc?.source).toBe("quant:calc");
+
+      // 2. quant_indicators with full bars evidence reference
+      const indRes = await callMcpJsonRpc(port, runId, {
+        jsonrpc: "2.0",
+        id: 102,
+        method: "tools/call",
+        params: {
+          name: "quant_indicators",
+          arguments: {
+            bars: { ref: priceRecord.evidenceId },
+            indicators: [
+              { name: "sma", periods: [5, 20] },
+              { name: "rsi", periods: [14] },
+            ],
+            window: 20,
+          },
+        },
+      });
+      expect(indRes.statusCode).toBe(200);
+      const indParsed = parseToolResultText(indRes.json);
+      expect(indParsed.isError).toBe(false);
+      expect(Buffer.byteLength(indParsed.text, "utf8")).toBeLessThanOrEqual(MAX_MCP_PREVIEW_BYTES);
+      expect(indParsed.parsed.kind).toBe("compute");
+      expect(indParsed.parsed.source).toBe("quant:indicators");
+      expect(indParsed.parsed.evidenceId).toMatch(/^ev_[0-9a-f]{8}$/);
+      expect(indParsed.parsed.inputEvidenceIds).toEqual([priceRecord.evidenceId]);
+
+      const storedInd = repository.getEvidence(sessionId, indParsed.parsed.evidenceId as string);
+      expect(storedInd?.kind).toBe("compute");
+      expect(storedInd?.source).toBe("quant:indicators");
+
+      // 3. Async quant_optimize_portfolio with two evidence references
+      const peerCloses = closes.map((c, idx) =>
+        Number((c * (1 + (idx % 4 === 0 ? 0.015 : -0.008))).toFixed(4)),
+      );
+      const peerRecord = repository.recordEvidence({
+        sessionId,
+        kind: "data",
+        source: "yahoo:price_history",
+        title: "Yahoo Price History: MSFT",
+        asOf: "2026-01-15T00:00:00.000Z",
+        summary: "60 daily closes for MSFT",
+        rawPayload: {
+          ticker: "MSFT",
+          dates,
+          closes: peerCloses,
+          perYear: 252,
+        },
+      });
+
+      const optRes = await callMcpJsonRpc(port, runId, {
+        jsonrpc: "2.0",
+        id: 103,
+        method: "tools/call",
+        params: {
+          name: "quant_optimize_portfolio",
+          arguments: {
+            series: [{ ref: priceRecord.evidenceId }, { ref: peerRecord.evidenceId }],
+            method: "min_variance",
+            maxWeight: 0.8,
+          },
+        },
+      });
+      expect(optRes.statusCode).toBe(200);
+      const optParsed = parseToolResultText(optRes.json);
+      expect(optParsed.isError).toBe(false);
+      expect(Buffer.byteLength(optParsed.text, "utf8")).toBeLessThanOrEqual(MAX_MCP_PREVIEW_BYTES);
+      expect(optParsed.parsed.kind).toBe("compute");
+      expect(optParsed.parsed.source).toBe("quant:optimize");
+      expect(optParsed.parsed.evidenceId).toMatch(/^ev_[0-9a-f]{8}$/);
+      expect(optParsed.parsed.inputEvidenceIds).toEqual([
+        priceRecord.evidenceId,
+        peerRecord.evidenceId,
+      ]);
+
+      const storedOpt = repository.getEvidence(sessionId, optParsed.parsed.evidenceId as string);
+      expect(storedOpt?.kind).toBe("compute");
+      expect(storedOpt?.source).toBe("quant:optimize");
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("TC-P2-MCP-SKILL-01: use_skill loads built-in skills and aliases without writing evidence, and rejects unknown skills", async () => {
+    const server = new AnchorMcpHttpServer({ repository });
+    const { port } = await server.listen(0);
+    const runId = server.registerRun(sessionId);
+
+    try {
+      // 1. Load built-in skill via `name`
+      const dcfSkillRes = await callMcpJsonRpc(port, runId, {
+        jsonrpc: "2.0",
+        id: 200,
+        method: "tools/call",
+        params: { name: "use_skill", arguments: { name: "dcf-valuation" } },
+      });
+      expect(dcfSkillRes.statusCode).toBe(200);
+      const dcfSkill = parseToolResultText(dcfSkillRes.json);
+      expect(dcfSkill.isError).toBe(false);
+      expect(dcfSkill.parsed.id).toBe("dcf-valuation");
+      expect(dcfSkill.parsed.group).toBe("Valuation");
+      expect(Array.isArray(dcfSkill.parsed.recommendedTools)).toBe(true);
+      expect(typeof dcfSkill.parsed.body).toBe("string");
+      expect((dcfSkill.parsed.body as string).length).toBeGreaterThan(50);
+
+      // 2. Resolve compatibility alias `equity-full-analysis` -> `full-analysis` via `skillId`
+      const aliasSkillRes = await callMcpJsonRpc(port, runId, {
+        jsonrpc: "2.0",
+        id: 201,
+        method: "tools/call",
+        params: { name: "use_skill", arguments: { skillId: "equity-full-analysis" } },
+      });
+      const aliasSkill = parseToolResultText(aliasSkillRes.json);
+      expect(aliasSkill.isError).toBe(false);
+      expect(aliasSkill.parsed.id).toBe("full-analysis");
+      expect(typeof aliasSkill.parsed.body).toBe("string");
+
+      // 3. Unknown skill returns structured isError with availableSkills list
+      const unknownRes = await callMcpJsonRpc(port, runId, {
+        jsonrpc: "2.0",
+        id: 202,
+        method: "tools/call",
+        params: { name: "use_skill", arguments: { name: "does-not-exist" } },
+      });
+      const unknownParsed = parseToolResultText(unknownRes.json);
+      expect(unknownParsed.isError).toBe(true);
+      expect(unknownParsed.parsed.code).toBe("SKILL_NOT_FOUND");
+      expect(Array.isArray(unknownParsed.parsed.availableSkills)).toBe(true);
+      expect((unknownParsed.parsed.availableSkills as string[]).length).toBe(16);
+
+      // 4. use_skill must never write to evidence_records
+      expect(repository.listEvidence(sessionId)).toHaveLength(0);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("TC-P2-MCP-AGENT-01: allowDelegation=true exposes run_agent, invokes onRunAgent, validates role, and handles missing handler", async () => {
+    const toolEvents: McpToolCalledEvent[] = [];
+    const receivedRequests: RunAgentRequest[] = [];
+    const server = new AnchorMcpHttpServer({
+      repository,
+      onToolCalled: (ev) => toolEvents.push(ev),
+    });
+
+    const { port } = await server.listen(0);
+    const runId = server.registerRun(sessionId, { allowDelegation: true, turnId: "turn-1" });
+
+    try {
+      // 1. tools/list exposes run_agent when allowDelegation is true
+      const listRes = await callMcpJsonRpc(port, runId, {
+        jsonrpc: "2.0",
+        id: 300,
+        method: "tools/list",
+        params: {},
+      });
+      const tools = (
+        (listRes.json?.result as { tools?: Array<{ name: string }> })?.tools ?? []
+      ).map((t) => t.name);
+      expect(tools).toContain("run_agent");
+      expect(tools).toContain("use_skill");
+
+      // 2. Without onRunAgent bound, calling run_agent returns clear error
+      const unconfiguredRes = await callMcpJsonRpc(port, runId, {
+        jsonrpc: "2.0",
+        id: 301,
+        method: "tools/call",
+        params: {
+          name: "run_agent",
+          arguments: { agent: "quant", task: "Check momentum" },
+        },
+      });
+      const unconfiguredParsed = parseToolResultText(unconfiguredRes.json);
+      expect(unconfiguredParsed.isError).toBe(true);
+      expect(unconfiguredParsed.parsed.code).toBe("DELEGATION_UNAVAILABLE");
+
+      // 3. Bind onRunAgent after construction via setOnRunAgent
+      server.setOnRunAgent(async (req) => {
+        receivedRequests.push(req);
+        return {
+          evidenceId: "ev_a1b2c3d4",
+          agent: req.agent,
+          label: "量化与技术研究",
+          summary: "Momentum remains positive with RSI at 58.",
+          report: "## Quant Summary\nRSI(14) = 58.2 [ev_11223344].",
+          durationMs: 420,
+        };
+      });
+
+      const okRes = await callMcpJsonRpc(port, runId, {
+        jsonrpc: "2.0",
+        id: 302,
+        method: "tools/call",
+        params: {
+          name: "run_agent",
+          arguments: {
+            agent: "quant",
+            brief: "Analyze AAPL momentum and volatility",
+            evidence: ["ev_11223344"],
+          },
+        },
+      });
+      const okParsed = parseToolResultText(okRes.json);
+      expect(okParsed.isError).toBe(false);
+      expect(okParsed.parsed.evidenceId).toBe("ev_a1b2c3d4");
+      expect(okParsed.parsed.kind).toBe("agent_report");
+      expect(okParsed.parsed.agent).toBe("quant");
+      expect(okParsed.parsed.summary).toBe("Momentum remains positive with RSI at 58.");
+      expect(okParsed.parsed.data).toContain("RSI(14) = 58.2");
+
+      expect(receivedRequests).toHaveLength(1);
+      expect(receivedRequests[0]).toEqual({
+        runId,
+        sessionId,
+        turnId: "turn-1",
+        agent: "quant",
+        brief: "Analyze AAPL momentum and volatility",
+        task: "Analyze AAPL momentum and volatility",
+        evidenceIds: ["ev_11223344"],
+      });
+
+      const succeededEvent = toolEvents.find(
+        (ev) => ev.toolName === "run_agent" && ev.status === "succeeded",
+      );
+      expect(succeededEvent?.evidenceId).toBe("ev_a1b2c3d4");
+      expect(succeededEvent?.turnId).toBe("turn-1");
+
+      // 4. Invalid specialist role & parameter boundaries are rejected without invoking onRunAgent
+      const badRoleRes = await callMcpJsonRpc(port, runId, {
+        jsonrpc: "2.0",
+        id: 303,
+        method: "tools/call",
+        params: {
+          name: "run_agent",
+          arguments: { agent: "hacker", task: "Do unauthorized work" },
+        },
+      });
+      const badRoleParsed = parseToolResultText(badRoleRes.json);
+      expect(badRoleParsed.isError).toBe(true);
+      expect(badRoleParsed.parsed.code).toBe("INVALID_ARGUMENTS");
+
+      const emptyBriefRes = await callMcpJsonRpc(port, runId, {
+        jsonrpc: "2.0",
+        id: 304,
+        method: "tools/call",
+        params: {
+          name: "run_agent",
+          arguments: { agent: "equity", brief: "   " },
+        },
+      });
+      const emptyBriefParsed = parseToolResultText(emptyBriefRes.json);
+      expect(emptyBriefParsed.isError).toBe(true);
+      expect(emptyBriefParsed.parsed.code).toBe("INVALID_ARGUMENTS");
+
+      const longBriefRes = await callMcpJsonRpc(port, runId, {
+        jsonrpc: "2.0",
+        id: 305,
+        method: "tools/call",
+        params: {
+          name: "run_agent",
+          arguments: { agent: "equity", brief: "a".repeat(4001) },
+        },
+      });
+      const longBriefParsed = parseToolResultText(longBriefRes.json);
+      expect(longBriefParsed.isError).toBe(true);
+      expect(longBriefParsed.parsed.code).toBe("INVALID_ARGUMENTS");
+
+      const tooManyEvRes = await callMcpJsonRpc(port, runId, {
+        jsonrpc: "2.0",
+        id: 306,
+        method: "tools/call",
+        params: {
+          name: "run_agent",
+          arguments: {
+            agent: "risk",
+            brief: "Assess portfolio downside risk",
+            evidence: [
+              "ev_00000001",
+              "ev_00000002",
+              "ev_00000003",
+              "ev_00000004",
+              "ev_00000005",
+              "ev_00000006",
+              "ev_00000007",
+              "ev_00000008",
+              "ev_00000009",
+            ],
+          },
+        },
+      });
+      const tooManyEvParsed = parseToolResultText(tooManyEvRes.json);
+      expect(tooManyEvParsed.isError).toBe(true);
+      expect(tooManyEvParsed.parsed.code).toBe("INVALID_ARGUMENTS");
+
+      const badEvIdRes = await callMcpJsonRpc(port, runId, {
+        jsonrpc: "2.0",
+        id: 307,
+        method: "tools/call",
+        params: {
+          name: "run_agent",
+          arguments: {
+            agent: "macro",
+            task: "Check yield curve",
+            evidenceIds: ["not-a-valid-ev-id"],
+          },
+        },
+      });
+      const badEvIdParsed = parseToolResultText(badEvIdRes.json);
+      expect(badEvIdParsed.isError).toBe(true);
+      expect(badEvIdParsed.parsed.code).toBe("INVALID_EVIDENCE_ID");
+
+      expect(receivedRequests).toHaveLength(1);
+
+      // 5. Oversized specialist report (> 12 KB) is strictly truncated with get_evidence hint
+      server.setOnRunAgent(async (req) => {
+        receivedRequests.push(req);
+        return {
+          evidenceId: "ev_b2c3d4e5",
+          agent: req.agent,
+          label: "权益基本面研究",
+          summary: "Full equity deep-dive report.",
+          report: `# Equity Report\n${"Detailed analysis line. ".repeat(1000)}`,
+          durationMs: 1200,
+        };
+      });
+
+      const largeRes = await callMcpJsonRpc(port, runId, {
+        jsonrpc: "2.0",
+        id: 308,
+        method: "tools/call",
+        params: {
+          name: "run_agent",
+          arguments: { agent: "equity", brief: "Write a comprehensive equity analysis" },
+        },
+      });
+      const largeParsed = parseToolResultText(largeRes.json);
+      expect(largeParsed.isError).toBe(false);
+      expect(Buffer.byteLength(largeParsed.text, "utf8")).toBeLessThanOrEqual(
+        MAX_MCP_PREVIEW_BYTES,
+      );
+      expect(largeParsed.parsed.truncated).toBe(true);
+      expect(largeParsed.parsed.evidenceId).toBe("ev_b2c3d4e5");
+      expect(String(largeParsed.parsed.hint)).toContain("get_evidence");
+      expect(receivedRequests).toHaveLength(2);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("TC-P2-MCP-AGENT-02: allowDelegation=false physically hides run_agent from tools/list and hard-rejects tools/call", async () => {
+    let delegationCalls = 0;
+    const server = new AnchorMcpHttpServer({
+      repository,
+      onRunAgent: async (req) => {
+        delegationCalls += 1;
+        return {
+          evidenceId: "ev_deadbeef",
+          agent: req.agent,
+          label: "权益基本面研究",
+          report: "Should never be reached",
+        };
+      },
+    });
+    const { port } = await server.listen(0);
+    const planRunId = server.registerRun(sessionId, { allowDelegation: false });
+
+    try {
+      // 1. tools/list physically omits run_agent
+      const listRes = await callMcpJsonRpc(port, planRunId, {
+        jsonrpc: "2.0",
+        id: 400,
+        method: "tools/list",
+        params: {},
+      });
+      expect(listRes.statusCode).toBe(200);
+      const tools = (
+        (listRes.json?.result as { tools?: Array<{ name: string }> })?.tools ?? []
+      ).map((t) => t.name);
+      expect(tools).not.toContain("run_agent");
+      expect(tools).toContain("use_skill");
+      expect(tools).toContain("quant_calc");
+
+      // 2. Force-calling run_agent is physically rejected and never invokes onRunAgent
+      const callRes = await callMcpJsonRpc(port, planRunId, {
+        jsonrpc: "2.0",
+        id: 401,
+        method: "tools/call",
+        params: {
+          name: "run_agent",
+          arguments: { agent: "equity", brief: "Bypass attempt in Plan/specialist mode" },
+        },
+      });
+      expect(callRes.statusCode).toBe(200);
+      const callParsed = parseToolResultText(callRes.json);
+      expect(callParsed.isError).toBe(true);
+      expect(callParsed.parsed.code).toBe("DELEGATION_DISABLED");
+      expect(delegationCalls).toBe(0);
+    } finally {
       await server.close();
     }
   });

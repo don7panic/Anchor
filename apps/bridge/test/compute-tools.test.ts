@@ -1,0 +1,714 @@
+import { describe, expect, it } from "vitest";
+import {
+  QUANT_TOOL_DEFINITIONS,
+  QUANT_TOOL_NAMES,
+  executeQuantTool,
+  isQuantToolName,
+} from "../src/mcp/compute-tools.js";
+import { INDICATORS, PORTFOLIO } from "../src/mcp/compute/limits.js";
+import type { ReferenceSource } from "../src/mcp/references.js";
+
+function makeDates(count: number, startIso = "2025-01-01"): string[] {
+  const start = Date.parse(`${startIso}T00:00:00Z`);
+  return Array.from({ length: count }, (_, i) =>
+    new Date(start + i * 86_400_000).toISOString().slice(0, 10),
+  );
+}
+
+function makeOscillatingCloses(count: number, base = 100, drift = 0.35, phase = 0): number[] {
+  return Array.from({ length: count }, (_, i) =>
+    Number((base + i * drift + Math.sin(i * 0.5 + phase) * 4).toFixed(4)),
+  );
+}
+
+function createMockSource(records: Record<string, unknown>): ReferenceSource {
+  return {
+    payload(id: string) {
+      if (Object.hasOwn(records, id)) {
+        return { payload: records[id] };
+      }
+      return undefined;
+    },
+  };
+}
+
+describe("quant_* compute-tools registry & definitions", () => {
+  it("registers all 9 quant_* tools with valid MCP JSON Schemas", () => {
+    expect(QUANT_TOOL_NAMES).toEqual([
+      "quant_dcf",
+      "quant_risk",
+      "quant_series",
+      "quant_correlation",
+      "quant_calc",
+      "quant_indicators",
+      "quant_portfolio_risk",
+      "quant_optimize_portfolio",
+      "quant_screen",
+    ]);
+    expect(QUANT_TOOL_DEFINITIONS).toHaveLength(9);
+
+    const names = QUANT_TOOL_DEFINITIONS.map((def) => def.name);
+    expect(names).toEqual([...QUANT_TOOL_NAMES]);
+
+    for (const def of QUANT_TOOL_DEFINITIONS) {
+      expect(isQuantToolName(def.name)).toBe(true);
+      expect(def.description.length).toBeGreaterThan(20);
+      expect(def.inputSchema.type).toBe("object");
+      expect(typeof def.inputSchema.properties).toBe("object");
+      expect(Object.keys(def.inputSchema.properties).length).toBeGreaterThan(0);
+    }
+
+    expect(isQuantToolName("quant_unknown")).toBe(false);
+    expect(isQuantToolName("yahoo_quote")).toBe(false);
+  });
+});
+
+describe("quant_* compute-tools execution & Pre-validation resolveReferences", () => {
+  const dates = makeDates(80);
+  const aaplCloses = makeOscillatingCloses(80, 180, 0.4, 0);
+  const msftCloses = makeOscillatingCloses(80, 400, 0.25, 1.2);
+  const spyCloses = makeOscillatingCloses(80, 500, 0.2, 0.5);
+
+  const source = createMockSource({
+    ev_11111111: {
+      ticker: "AAPL",
+      dates,
+      closes: aaplCloses,
+      highs: aaplCloses.map((c) => c + 2),
+      lows: aaplCloses.map((c) => c - 2),
+      perYear: 252,
+    },
+    ev_22222222: {
+      ticker: "MSFT",
+      dates,
+      closes: msftCloses,
+      perYear: 252,
+    },
+    ev_33333333: {
+      ticker: "SPY",
+      dates,
+      closes: spyCloses,
+      perYear: 252,
+    },
+    ev_44444444: {
+      baseFcf: 1000,
+      netDebt: -200,
+      shares: 100,
+      marketCap: 15000,
+    },
+    ev_55555555: {
+      rows: [
+        {
+          ciks: ["0000320193"],
+          name: "Apple Inc.",
+          symbols: ["AAPL"],
+          value: 391000,
+          unit: "USD",
+          unit_group: "currency:USD",
+          period_start: "2024-10-01",
+          period_end: "2025-09-30",
+        },
+        {
+          ciks: ["0000789019"],
+          name: "Microsoft Corp.",
+          symbols: ["MSFT"],
+          value: 245000,
+          unit: "USD",
+          unit_group: "currency:USD",
+          period_start: "2024-07-01",
+          period_end: "2025-06-30",
+        },
+      ],
+      priorRows: [
+        {
+          ciks: ["0000320193"],
+          name: "Apple Inc.",
+          symbols: ["AAPL"],
+          value: 380000,
+          unit: "USD",
+          unit_group: "currency:USD",
+          period_start: "2023-10-01",
+          period_end: "2024-09-30",
+        },
+        {
+          ciks: ["0000789019"],
+          name: "Microsoft Corp.",
+          symbols: ["MSFT"],
+          value: 210000,
+          unit: "USD",
+          unit_group: "currency:USD",
+          period_start: "2023-07-01",
+          period_end: "2024-06-30",
+        },
+      ],
+    },
+    ev_bad00001: {
+      badValues: [100, Number.POSITIVE_INFINITY, 102],
+      badScalar: Number.NaN,
+    },
+  });
+
+  it("executes quant_dcf (dcf + wacc) with Pre-validation reference injection", async () => {
+    const dcfRes = await executeQuantTool(
+      "quant_dcf",
+      {
+        base: { ref: "ev_44444444", path: "baseFcf" },
+        stages: [{ years: 3, growth_pct: 8 }],
+        terminal_growth_pct: 2.5,
+        discount_pct: 9,
+        net_debt: { ref: "ev_44444444", path: "netDebt" },
+        shares: { ref: "ev_44444444", path: "shares" },
+        market_cap: { ref: "ev_44444444", path: "marketCap" },
+      },
+      source,
+    );
+    expect(dcfRes.ok).toBe(true);
+    if (!dcfRes.ok) return;
+    expect(dcfRes.source).toBe("quant:dcf");
+    expect(dcfRes.inputEvidenceIds).toEqual(["ev_44444444"]);
+    expect(typeof dcfRes.computed.equity_value).toBe("number");
+    expect(typeof dcfRes.computed.per_share).toBe("number");
+
+    const waccRes = await executeQuantTool(
+      "quant_dcf",
+      {
+        mode: "wacc",
+        risk_free_pct: 4.2,
+        beta: 1.1,
+        equity_risk_premium_pct: 5,
+        cost_of_debt_pct: 4.5,
+        tax_rate_pct: 20,
+        equity_value: 900,
+        debt_value: 100,
+      },
+      source,
+    );
+    expect(waccRes.ok).toBe(true);
+    if (!waccRes.ok) return;
+    expect(waccRes.source).toBe("quant:wacc");
+    expect(typeof waccRes.computed.wacc_pct).toBe("number");
+  });
+
+  it("executes quant_risk (single + benchmark relative) with references", async () => {
+    const single = await executeQuantTool(
+      "quant_risk",
+      {
+        label: "AAPL",
+        dates: { ref: "ev_11111111", path: "dates" },
+        closes: { ref: "ev_11111111", path: "closes" },
+      },
+      source,
+    );
+    expect(single.ok).toBe(true);
+    if (!single.ok) return;
+    expect(single.source).toBe("quant:risk");
+    expect(single.inputEvidenceIds).toEqual(["ev_11111111"]);
+    expect(single.computed.returns).toBe(79);
+
+    const relative = await executeQuantTool(
+      "quant_risk",
+      {
+        asset: { ref: "ev_11111111", label: "AAPL" },
+        benchmark: { ref: "ev_33333333", label: "SPY" },
+        riskFreePct: 2,
+      },
+      source,
+    );
+    expect(relative.ok).toBe(true);
+    if (!relative.ok) return;
+    expect(relative.source).toBe("quant:relative");
+    expect(relative.inputEvidenceIds).toEqual(["ev_11111111", "ev_33333333"]);
+    expect(typeof relative.computed.beta).toBe("number");
+  });
+
+  it("executes quant_series (simple_returns, align, both) with slice references", async () => {
+    const simple = await executeQuantTool(
+      "quant_series",
+      {
+        operation: "simple_returns",
+        values: { ref: "ev_11111111", path: "closes[-6:]" },
+      },
+      source,
+    );
+    expect(simple.ok).toBe(true);
+    if (!simple.ok) return;
+    expect(simple.computed.count).toBe(5);
+
+    const both = await executeQuantTool(
+      "quant_series",
+      {
+        operation: "both",
+        series: [
+          { ref: "ev_11111111", label: "AAPL" },
+          { ref: "ev_22222222", label: "MSFT" },
+        ],
+      },
+      source,
+    );
+    expect(both.ok).toBe(true);
+    if (!both.ok) return;
+    expect(both.computed.labels).toEqual(["AAPL", "MSFT"]);
+    expect(Array.isArray(both.computed.returns)).toBe(true);
+  });
+
+  it("executes quant_correlation for returns and levels with references", async () => {
+    const corrReturns = await executeQuantTool(
+      "quant_correlation",
+      {
+        series: [
+          { ref: "ev_11111111", label: "AAPL" },
+          { ref: "ev_22222222", label: "MSFT" },
+          { ref: "ev_33333333", label: "SPY" },
+        ],
+        of: "returns",
+      },
+      source,
+    );
+    expect(corrReturns.ok).toBe(true);
+    if (!corrReturns.ok) return;
+    expect(corrReturns.source).toBe("quant:correlation");
+    expect(corrReturns.inputEvidenceIds).toEqual(["ev_11111111", "ev_22222222", "ev_33333333"]);
+    expect(corrReturns.computed.of).toBe("returns");
+    expect(corrReturns.computed.labels).toEqual(["AAPL", "MSFT", "SPY"]);
+    const matrix = corrReturns.computed.matrix as (number | null)[][];
+    expect(matrix[0]?.[0]).toBeCloseTo(1, 10);
+
+    const corrLevels = await executeQuantTool(
+      "quant_correlation",
+      {
+        series: [
+          { label: "X", values: [1, 2, 3, 4] },
+          { label: "Y", values: [10, 20, 30, 40] },
+        ],
+        of: "levels",
+      },
+      source,
+    );
+    expect(corrLevels.ok).toBe(true);
+    if (!corrLevels.ok) return;
+    expect((corrLevels.computed.matrix as number[][])[0]?.[1]).toBeCloseTo(1, 10);
+  });
+
+  it("executes quant_calc with nested $ev ref injection into vars (Pre-validation proof)", async () => {
+    const res = await executeQuantTool(
+      "quant_calc",
+      {
+        expression: "round(pct_change(closes[0], closes[-1]) + mean(last5) * 0, 2)",
+        vars: {
+          closes: { ref: "ev_11111111", path: "closes[-10:]" },
+          last5: { ref: "ev_11111111", path: "closes[-5:]" },
+        },
+      },
+      source,
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.source).toBe("quant:calc");
+    expect(res.inputEvidenceIds).toEqual(["ev_11111111"]);
+    expect(typeof res.computed.value).toBe("number");
+  });
+
+  it("executes quant_indicators with full bars ref and flat fields", async () => {
+    const res = await executeQuantTool(
+      "quant_indicators",
+      {
+        bars: { ref: "ev_11111111" },
+        indicators: [
+          { name: "sma", periods: [10, 20] },
+          { name: "rsi", periods: [14] },
+          { name: "atr", periods: [14] },
+        ],
+        window: 20,
+      },
+      source,
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.source).toBe("quant:indicators");
+    expect(res.inputEvidenceIds).toEqual(["ev_11111111"]);
+    expect(res.computed.ticker).toBe("AAPL");
+    expect(res.computed.bars).toBe(80);
+    expect(Array.isArray(res.computed.results)).toBe(true);
+    expect((res.computed.results as unknown[]).length).toBe(3);
+
+    // Close-only indicators work when highs/lows are omitted
+    const closeOnly = await executeQuantTool(
+      "quant_indicators",
+      {
+        dates: { ref: "ev_22222222", path: "dates" },
+        closes: { ref: "ev_22222222", path: "closes" },
+        indicators: [{ name: "ema", periods: [12] }],
+      },
+      source,
+    );
+    expect(closeOnly.ok).toBe(true);
+  });
+
+  it("executes quant_portfolio_risk with holdings and benchmark references", async () => {
+    const res = await executeQuantTool(
+      "quant_portfolio_risk",
+      {
+        holdings: [
+          { series: { ref: "ev_11111111", label: "AAPL" }, weight: 60 },
+          { series: { ref: "ev_22222222", label: "MSFT" }, weight: 40 },
+        ],
+        riskFreePct: 2,
+        benchmark: { ref: "ev_33333333", label: "SPY" },
+      },
+      source,
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.source).toBe("quant:portfolio");
+    expect(res.inputEvidenceIds).toEqual(["ev_11111111", "ev_22222222", "ev_33333333"]);
+    const holdings = res.computed.holdings as Array<{ weight: number }>;
+    expect(holdings.map((h) => h.weight)).toEqual([0.6, 0.4]);
+    expect(res.computed.benchmark).not.toBeNull();
+  });
+
+  it("executes quant_optimize_portfolio across min_variance, max_sharpe, risk_parity, and frontier", async () => {
+    const minVar = await executeQuantTool(
+      "quant_optimize_portfolio",
+      {
+        series: [
+          { ref: "ev_11111111", label: "AAPL" },
+          { ref: "ev_22222222", label: "MSFT" },
+          { ref: "ev_33333333", label: "SPY" },
+        ],
+        method: "min_variance",
+        maxWeight: 0.6,
+      },
+      source,
+    );
+    expect(minVar.ok).toBe(true);
+    if (!minVar.ok) return;
+    expect(minVar.source).toBe("quant:optimize");
+    expect(minVar.computed.method).toBe("min_variance");
+
+    const frontierRes = await executeQuantTool(
+      "quant_optimize_portfolio",
+      {
+        series: [
+          { ref: "ev_11111111", label: "AAPL" },
+          { ref: "ev_22222222", label: "MSFT" },
+          { ref: "ev_33333333", label: "SPY" },
+        ],
+        method: "frontier",
+        points: 4,
+      },
+      source,
+    );
+    expect(frontierRes.ok).toBe(true);
+    if (!frontierRes.ok) return;
+    expect(frontierRes.computed.method).toBe("frontier");
+    expect((frontierRes.computed.frontier as unknown[]).length).toBe(4);
+
+    const rpRes = await executeQuantTool(
+      "quant_optimize_portfolio",
+      {
+        series: [
+          { ref: "ev_11111111", label: "AAPL" },
+          { ref: "ev_22222222", label: "MSFT" },
+        ],
+        method: "risk_parity",
+      },
+      source,
+    );
+    expect(rpRes.ok).toBe(true);
+  });
+
+  it("executes quant_screen with rows/priorRows references and change_pct ranking", async () => {
+    const res = await executeQuantTool(
+      "quant_screen",
+      {
+        rows: { ref: "ev_55555555", path: "rows" },
+        priorRows: { ref: "ev_55555555", path: "priorRows" },
+        rankBy: "change_pct",
+        order: "desc",
+        limit: 5,
+      },
+      source,
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.source).toBe("quant:screen");
+    expect(res.inputEvidenceIds).toEqual(["ev_55555555"]);
+    const ranked = res.computed.ranked as Array<{ symbol: string; change_pct: number }>;
+    expect(ranked[0]?.symbol).toBe("MSFT");
+    expect(ranked[0]?.change_pct).toBeGreaterThan(ranked[1]?.change_pct ?? 0);
+  });
+
+  it("propagates structured ReferenceResolutionError codes and enforces post-resolution validation", async () => {
+    const missing = await executeQuantTool(
+      "quant_calc",
+      {
+        expression: "mean(x)",
+        vars: { x: { ref: "ev_99999999", path: "closes" } },
+      },
+      source,
+    );
+    expect(missing.ok).toBe(false);
+    if (!missing.ok) {
+      expect(missing.code).toBe("EVIDENCE_NOT_FOUND");
+      expect(missing.evidenceId).toBe("ev_99999999");
+    }
+
+    const badId = await executeQuantTool(
+      "quant_calc",
+      {
+        expression: "mean(x)",
+        vars: { x: { ref: "bad_id", path: "closes" } },
+      },
+      source,
+    );
+    expect(badId.ok).toBe(false);
+    if (!badId.ok) {
+      expect(badId.code).toBe("INVALID_EVIDENCE_ID");
+    }
+
+    // Post-resolution validation rejects Infinity/NaN resolved from evidence
+    const badResolvedArr = await executeQuantTool(
+      "quant_calc",
+      {
+        expression: "mean(x)",
+        vars: { x: { ref: "ev_bad00001", path: "badValues" } },
+      },
+      source,
+    );
+    expect(badResolvedArr.ok).toBe(false);
+    if (!badResolvedArr.ok) {
+      expect(badResolvedArr.code).toBe("INVALID_ARGUMENTS");
+      expect(badResolvedArr.error).toContain("finite number");
+    }
+
+    const badResolvedScalar = await executeQuantTool(
+      "quant_calc",
+      {
+        expression: "x + 1",
+        vars: { x: { ref: "ev_bad00001", path: "badScalar" } },
+      },
+      source,
+    );
+    expect(badResolvedScalar.ok).toBe(false);
+    if (!badResolvedScalar.ok) {
+      expect(badResolvedScalar.code).toBe("INVALID_ARGUMENTS");
+    }
+  });
+});
+
+describe("quant_* security hardening & invalid input rejection", () => {
+  const dates = makeDates(30);
+  const closes = makeOscillatingCloses(30);
+  const source = createMockSource({});
+
+  it("rejects quant_indicators periods <= 0, non-integers, or > INDICATORS.maxPeriod", async () => {
+    const invalidCases = [
+      [{ name: "sma", periods: [0] }],
+      [{ name: "sma", periods: [-14] }],
+      [{ name: "rsi", periods: [14.5] }],
+      [{ name: "sma", periods: [INDICATORS.maxPeriod + 1] }],
+      [{ name: "sma", periods: [] }],
+      [{ name: "sma", periods: [Number.POSITIVE_INFINITY] }],
+    ];
+
+    for (const indicators of invalidCases) {
+      const res = await executeQuantTool("quant_indicators", { dates, closes, indicators }, source);
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.code).toBe("INVALID_ARGUMENTS");
+      }
+    }
+
+    // Exceeding INDICATORS.perCall
+    const tooMany = await executeQuantTool(
+      "quant_indicators",
+      {
+        dates,
+        closes,
+        indicators: Array.from({ length: INDICATORS.perCall + 1 }, () => ({
+          name: "sma",
+          periods: [5],
+        })),
+      },
+      source,
+    );
+    expect(tooMany.ok).toBe(false);
+
+    // Invalid window <= 0
+    const badWindow = await executeQuantTool(
+      "quant_indicators",
+      {
+        dates,
+        closes,
+        indicators: [{ name: "sma", periods: [5] }],
+        window: 0,
+      },
+      source,
+    );
+    expect(badWindow.ok).toBe(false);
+
+    // All indicators failing (insufficient bars for SMA 200) -> COMPUTE_ERROR
+    const insufficient = await executeQuantTool(
+      "quant_indicators",
+      {
+        dates,
+        closes,
+        indicators: [{ name: "sma", periods: [200] }],
+      },
+      source,
+    );
+    expect(insufficient.ok).toBe(false);
+    if (!insufficient.ok) {
+      expect(insufficient.code).toBe("COMPUTE_ERROR");
+    }
+  });
+
+  it("rejects Infinity/NaN weights in quant_portfolio_risk and invalid caps in quant_optimize_portfolio", async () => {
+    const seriesA = { label: "A", dates, values: closes, perYear: 252 };
+    const seriesB = { label: "B", dates, values: closes.map((c) => c * 1.1), perYear: 252 };
+
+    for (const badWeight of [Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NaN]) {
+      const res = await executeQuantTool(
+        "quant_portfolio_risk",
+        {
+          holdings: [
+            { series: seriesA, weight: badWeight },
+            { series: seriesB, weight: 0.5 },
+          ],
+        },
+        source,
+      );
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.code).toBe("INVALID_ARGUMENTS");
+        expect(res.error).toContain("finite number");
+      }
+    }
+
+    const tooManyHoldings = await executeQuantTool(
+      "quant_portfolio_risk",
+      {
+        holdings: Array.from({ length: PORTFOLIO.holdings + 1 }, () => ({
+          series: seriesA,
+          weight: 1,
+        })),
+      },
+      source,
+    );
+    expect(tooManyHoldings.ok).toBe(false);
+
+    const badCap = await executeQuantTool(
+      "quant_optimize_portfolio",
+      {
+        series: [seriesA, seriesB],
+        method: "min_variance",
+        maxWeight: Number.POSITIVE_INFINITY,
+      },
+      source,
+    );
+    expect(badCap.ok).toBe(false);
+
+    const badPoints = await executeQuantTool(
+      "quant_optimize_portfolio",
+      {
+        series: [seriesA, seriesB],
+        method: "frontier",
+        points: PORTFOLIO.frontierPoints + 1,
+      },
+      source,
+    );
+    expect(badPoints.ok).toBe(false);
+  });
+
+  it("rejects Infinity/NaN in quant_calc vars, forbidden var names, and prototype-chain expressions", async () => {
+    for (const badVal of [Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NaN]) {
+      const scalarRes = await executeQuantTool(
+        "quant_calc",
+        { expression: "x + 1", vars: { x: badVal } },
+        source,
+      );
+      expect(scalarRes.ok).toBe(false);
+      if (!scalarRes.ok) expect(scalarRes.code).toBe("INVALID_ARGUMENTS");
+
+      const arrRes = await executeQuantTool(
+        "quant_calc",
+        { expression: "mean(xs)", vars: { xs: [1, badVal, 3] } },
+        source,
+      );
+      expect(arrRes.ok).toBe(false);
+      if (!arrRes.ok) expect(arrRes.code).toBe("INVALID_ARGUMENTS");
+    }
+
+    // Prototype chain expression attacks must be rejected cleanly
+    const maliciousExpressions = [
+      "constructor",
+      "toString",
+      "__proto__",
+      "hasOwnProperty",
+      "constructor('return 1')()",
+      "process.exit(1)",
+      "1 + 2; 3",
+      "1 / 0",
+    ];
+    for (const expr of maliciousExpressions) {
+      const res = await executeQuantTool(
+        "quant_calc",
+        { expression: expr, vars: { a: 1 } },
+        source,
+      );
+      expect(res.ok, `Expected rejection for "${expr}"`).toBe(false);
+      if (!res.ok) {
+        expect(res.code).toBe("COMPUTE_ERROR");
+      }
+    }
+
+    // Forbidden var keys
+    for (const forbiddenKey of ["constructor", "prototype"]) {
+      const forbiddenRes = await executeQuantTool(
+        "quant_calc",
+        { expression: "1 + 1", vars: { [forbiddenKey]: 1 } },
+        source,
+      );
+      expect(forbiddenRes.ok).toBe(false);
+      if (!forbiddenRes.ok) {
+        expect(forbiddenRes.code).toBe("INVALID_ARGUMENTS");
+      }
+    }
+
+    // Legitimate variable named "error" must work without colliding with internal error wrappers
+    const errorVarRes = await executeQuantTool(
+      "quant_calc",
+      { expression: "error * 100", vars: { error: 0.05 } },
+      source,
+    );
+    expect(errorVarRes.ok).toBe(true);
+    if (errorVarRes.ok) {
+      expect(errorVarRes.computed.value).toBe(5);
+    }
+  });
+
+  it("rejects invalid quant_correlation, quant_screen, and unknown quant tool calls", async () => {
+    const oneSeries = await executeQuantTool(
+      "quant_correlation",
+      { series: [{ label: "A", values: [1, 2, 3, 4] }] },
+      source,
+    );
+    expect(oneSeries.ok).toBe(false);
+
+    const emptyScreen = await executeQuantTool("quant_screen", { rows: [] }, source);
+    expect(emptyScreen.ok).toBe(false);
+
+    const badScreenVal = await executeQuantTool(
+      "quant_screen",
+      { rows: [{ value: Number.POSITIVE_INFINITY }] },
+      source,
+    );
+    expect(badScreenVal.ok).toBe(false);
+
+    const unknownTool = await executeQuantTool("quant_nonexistent", {}, source);
+    expect(unknownTool.ok).toBe(false);
+    if (!unknownTool.ok) {
+      expect(unknownTool.code).toBe("UNKNOWN_TOOL");
+    }
+  });
+});
