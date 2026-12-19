@@ -1,0 +1,954 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import {
+  type Server as HttpServer,
+  type IncomingMessage,
+  type ServerResponse,
+  createServer,
+} from "node:http";
+import type { AddressInfo, Socket } from "node:net";
+import path from "node:path";
+import {
+  type PreflightAgent,
+  type WorkbenchEvent,
+  cancelSessionResponseSchema,
+  createSessionRequestSchema,
+  createSessionResponseSchema,
+  datasourceConfigSchema,
+  listSessionsResponseSchema,
+  preflightResponseSchema,
+  resumeSessionRequestSchema,
+  resumeSessionResponseSchema,
+  sessionDetailResponseSchema,
+  updateDatasourcesRequestSchema,
+  wsClientFrameSchema,
+  wsEventFrameSchema,
+  wsPongFrameSchema,
+} from "@anchor/shared";
+import { type RawData, WebSocket, WebSocketServer } from "ws";
+import {
+  type DetectedAgent,
+  type LocalAgentProfile,
+  detectAvailableAgents,
+} from "../acp/agent-profiles.js";
+import type { CredentialsStore } from "../config/credentials.js";
+import type { AnchorRepository } from "../db/repository.js";
+import type { AnchorMcpHttpServer } from "../mcp/server.js";
+import type { RunManager } from "../orchestrator/run-manager.js";
+
+export const DEFAULT_BRIDGE_PORT = 3847;
+export const SESSION_COOKIE_NAME = "anchor_sid";
+const MAX_JSON_BODY_BYTES = 1024 * 1024;
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".txt": "text/plain; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+};
+
+export interface AnchorHttpWsServerOptions {
+  repository: AnchorRepository;
+  credentialsStore: CredentialsStore;
+  mcpServer: AnchorMcpHttpServer;
+  runManager: RunManager;
+  webDistDir?: string | undefined;
+  agentProfiles?: readonly LocalAgentProfile[] | undefined;
+  agentsConfigPath?: string | undefined;
+  detectAgents?: (() => readonly (DetectedAgent | PreflightAgent)[]) | undefined;
+  bootstrapToken?: string | undefined;
+  sessionCookieValue?: string | undefined;
+}
+
+export interface ListenResult {
+  host: "127.0.0.1";
+  port: number;
+  baseUrl: string;
+  bootstrapUrl: string;
+}
+
+function safeEqual(left: string, right: string): boolean {
+  const leftBuf = Buffer.from(left, "utf8");
+  const rightBuf = Buffer.from(right, "utf8");
+  if (leftBuf.length !== rightBuf.length) {
+    return false;
+  }
+  return timingSafeEqual(leftBuf, rightBuf);
+}
+
+function parseCookies(cookieHeader: string | undefined): Map<string, string> {
+  const cookies = new Map<string, string>();
+  if (!cookieHeader) {
+    return cookies;
+  }
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const value = part.slice(idx + 1).trim();
+    if (key.length > 0) {
+      cookies.set(key, value);
+    }
+  }
+  return cookies;
+}
+
+function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(payload, "utf8"),
+    "Cache-Control": "no-store",
+  });
+  res.end(payload);
+}
+
+function writeUpgradeError(socket: Socket, statusCode: number, statusText: string): void {
+  if (!socket.destroyed) {
+    socket.write(
+      `HTTP/1.1 ${statusCode} ${statusText}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+    );
+    socket.destroy();
+  }
+}
+
+async function readJsonBody(
+  req: IncomingMessage,
+  options?: { allowEmpty?: boolean },
+): Promise<{ ok: true; value: unknown } | { ok: false; statusCode: number; message: string }> {
+  const raw = await new Promise<
+    { ok: true; text: string } | { ok: false; statusCode: number; message: string }
+  >((resolve) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+
+    req.on("data", (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      total += buf.length;
+      if (total > MAX_JSON_BODY_BYTES) {
+        settled = true;
+        resolve({
+          ok: false,
+          statusCode: 413,
+          message: `Request body exceeds ${MAX_JSON_BODY_BYTES} bytes`,
+        });
+        return;
+      }
+      chunks.push(buf);
+    });
+
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve({ ok: true, text: Buffer.concat(chunks).toString("utf8") });
+    });
+
+    req.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      resolve({ ok: false, statusCode: 400, message: error.message });
+    });
+  });
+
+  if (!raw.ok) {
+    return raw;
+  }
+
+  const trimmed = raw.text.trim();
+  if (trimmed.length === 0) {
+    if (options?.allowEmpty) {
+      return { ok: true, value: {} };
+    }
+    return { ok: false, statusCode: 400, message: "Request body is required" };
+  }
+
+  try {
+    return { ok: true, value: JSON.parse(trimmed) as unknown };
+  } catch {
+    return { ok: false, statusCode: 400, message: "Invalid JSON request body" };
+  }
+}
+
+function rawDataToString(data: RawData): string {
+  if (typeof data === "string") {
+    return data;
+  }
+  if (Buffer.isBuffer(data)) {
+    return data.toString("utf8");
+  }
+  if (Array.isArray(data)) {
+    return Buffer.concat(data).toString("utf8");
+  }
+  return Buffer.from(data).toString("utf8");
+}
+
+function decodePathParam(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+function deriveSessionTitle(input: {
+  title?: string | undefined;
+  ticker?: string | undefined;
+  prompt: string;
+}): string {
+  if (input.title && input.title.trim().length > 0) {
+    return input.title.trim();
+  }
+  if (input.ticker && input.ticker.trim().length > 0) {
+    return `${input.ticker.trim().toUpperCase()} 研究分析`;
+  }
+  const singleLine = input.prompt.replace(/\s+/g, " ").trim();
+  return singleLine.length > 60 ? `${singleLine.slice(0, 57)}...` : singleLine;
+}
+
+/**
+ * Local loopback HTTP REST + WebSocket + Static SPA + embedded MCP server for Anchor Bridge.
+ *
+ * Security invariants:
+ * - Strictly binds to `127.0.0.1` (never `0.0.0.0`).
+ * - One-time 256-bit Bootstrap token (`GET /auth/bootstrap?token=<once>`) issues
+ *   `anchor_sid=<val>; HttpOnly; SameSite=Strict; Path=/` and immediately invalidates the token.
+ * - All `/api/*` and `/ws` endpoints require valid `Host === 127.0.0.1:<port>`,
+ *   same-origin `Origin === http://127.0.0.1:<port>` (always on non-GET / WS or whenever `Origin`
+ *   is present), and valid `anchor_sid` cookie compared with `timingSafeEqual`.
+ * - Embeds `AnchorMcpHttpServer.handleHttpRequest` for `/mcp/:runId` and `.well-known` probes.
+ */
+export class AnchorHttpWsServer {
+  private readonly repository: AnchorRepository;
+  private readonly credentialsStore: CredentialsStore;
+  private readonly mcpServer: AnchorMcpHttpServer;
+  private readonly runManager: RunManager;
+  private readonly webDistDir: string | undefined;
+  private readonly options: AnchorHttpWsServerOptions;
+
+  private readonly bootstrapToken: string;
+  private readonly sessionCookieValue: string;
+  private bootstrapConsumed = false;
+
+  private httpServer: HttpServer | undefined;
+  private wsServer: WebSocketServer | undefined;
+  private boundPort: number | undefined;
+  private readonly wsSubscriptions = new Map<WebSocket, Set<string>>();
+
+  constructor(options: AnchorHttpWsServerOptions) {
+    this.options = options;
+    this.repository = options.repository;
+    this.credentialsStore = options.credentialsStore;
+    this.mcpServer = options.mcpServer;
+    this.runManager = options.runManager;
+    this.webDistDir = options.webDistDir;
+    this.bootstrapToken = options.bootstrapToken ?? randomBytes(32).toString("hex");
+    this.sessionCookieValue = options.sessionCookieValue ?? randomBytes(32).toString("hex");
+  }
+
+  getBootstrapToken(): string {
+    return this.bootstrapToken;
+  }
+
+  isBootstrapConsumed(): boolean {
+    return this.bootstrapConsumed;
+  }
+
+  getPort(): number | undefined {
+    return this.boundPort;
+  }
+
+  getBaseUrl(): string {
+    if (this.boundPort === undefined) {
+      throw new Error("AnchorHttpWsServer is not listening");
+    }
+    return `http://127.0.0.1:${this.boundPort}`;
+  }
+
+  getBootstrapUrl(): string {
+    return `${this.getBaseUrl()}/auth/bootstrap?token=${this.bootstrapToken}`;
+  }
+
+  /** Broadcasts a persisted `WorkbenchEvent` to all WebSocket clients subscribed to its session. */
+  broadcastEvent(event: WorkbenchEvent): void {
+    const frame = wsEventFrameSchema.parse({ type: "event", event });
+    const serialized = JSON.stringify(frame);
+
+    for (const [socket, sessionIds] of this.wsSubscriptions.entries()) {
+      if (socket.readyState !== WebSocket.OPEN) {
+        continue;
+      }
+      if (sessionIds.has(event.sessionId)) {
+        socket.send(serialized);
+      }
+    }
+  }
+
+  /** Starts the HTTP/WS server strictly bound to `127.0.0.1`. */
+  async listen(port = DEFAULT_BRIDGE_PORT): Promise<ListenResult> {
+    if (this.httpServer && this.boundPort !== undefined) {
+      return {
+        host: "127.0.0.1",
+        port: this.boundPort,
+        baseUrl: this.getBaseUrl(),
+        bootstrapUrl: this.getBootstrapUrl(),
+      };
+    }
+
+    const wsServer = new WebSocketServer({ noServer: true });
+    wsServer.on("connection", (ws) => {
+      this.handleWsConnection(ws);
+    });
+
+    const server = createServer((req, res) => {
+      void this.handleHttpRequest(req, res).catch((error) => {
+        if (!res.writableEnded) {
+          const message = error instanceof Error ? error.message : "Internal server error";
+          sendJson(res, 500, { error: message });
+        }
+      });
+    });
+
+    server.on("upgrade", (req, socket, head) => {
+      this.handleWsUpgrade(req, socket as Socket, head, wsServer);
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(port, "127.0.0.1", () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+
+    const address = server.address() as AddressInfo;
+    this.httpServer = server;
+    this.wsServer = wsServer;
+    this.boundPort = address.port;
+
+    return {
+      host: "127.0.0.1",
+      port: address.port,
+      baseUrl: this.getBaseUrl(),
+      bootstrapUrl: this.getBootstrapUrl(),
+    };
+  }
+
+  /** Gracefully closes all WebSocket connections and stops the HTTP server. */
+  async close(): Promise<void> {
+    const wsServer = this.wsServer;
+    const server = this.httpServer;
+    this.wsServer = undefined;
+    this.httpServer = undefined;
+    this.boundPort = undefined;
+
+    for (const ws of this.wsSubscriptions.keys()) {
+      try {
+        ws.terminate();
+      } catch {
+        // Ignore socket teardown errors during shutdown.
+      }
+    }
+    this.wsSubscriptions.clear();
+
+    if (wsServer) {
+      await new Promise<void>((resolve) => {
+        wsServer.close(() => resolve());
+      });
+    }
+
+    if (server) {
+      server.closeIdleConnections?.();
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => {
+          if (error) reject(error);
+          else resolve();
+        });
+      });
+    }
+  }
+
+  private getExpectedHost(req: IncomingMessage): string | undefined {
+    const port = this.boundPort ?? req.socket?.localPort;
+    if (port === undefined || port <= 0) {
+      return undefined;
+    }
+    return `127.0.0.1:${port}`;
+  }
+
+  private isValidHost(req: IncomingMessage): boolean {
+    const expectedHost = this.getExpectedHost(req);
+    if (expectedHost === undefined) {
+      return false;
+    }
+    return req.headers.host === expectedHost;
+  }
+
+  private isValidOrigin(req: IncomingMessage, requireOrigin: boolean): boolean {
+    const expectedHost = this.getExpectedHost(req);
+    if (expectedHost === undefined) {
+      return false;
+    }
+    const expectedOrigin = `http://${expectedHost}`;
+    const originHeader = req.headers.origin;
+
+    if (originHeader === undefined) {
+      return !requireOrigin;
+    }
+    return originHeader === expectedOrigin;
+  }
+
+  private hasValidSessionCookie(req: IncomingMessage): boolean {
+    const cookies = parseCookies(req.headers.cookie);
+    const sid = cookies.get(SESSION_COOKIE_NAME);
+    if (sid === undefined) {
+      return false;
+    }
+    return safeEqual(sid, this.sessionCookieValue);
+  }
+
+  private handleWsUpgrade(
+    req: IncomingMessage,
+    socket: Socket,
+    head: Buffer,
+    wsServer: WebSocketServer,
+  ): void {
+    const rawUrl = req.url ?? "/";
+    let pathname: string;
+    try {
+      pathname = new URL(rawUrl, "http://127.0.0.1").pathname;
+    } catch {
+      writeUpgradeError(socket, 400, "Bad Request");
+      return;
+    }
+
+    if (pathname !== "/ws") {
+      writeUpgradeError(socket, 404, "Not Found");
+      return;
+    }
+
+    if (!this.isValidHost(req)) {
+      writeUpgradeError(socket, 403, "Forbidden");
+      return;
+    }
+
+    if (!this.isValidOrigin(req, true)) {
+      writeUpgradeError(socket, 403, "Forbidden");
+      return;
+    }
+
+    if (!this.hasValidSessionCookie(req)) {
+      writeUpgradeError(socket, 401, "Unauthorized");
+      return;
+    }
+
+    wsServer.handleUpgrade(req, socket, head, (ws) => {
+      wsServer.emit("connection", ws, req);
+    });
+  }
+
+  private handleWsConnection(ws: WebSocket): void {
+    const subscribedSessions = new Set<string>();
+    this.wsSubscriptions.set(ws, subscribedSessions);
+
+    ws.on("message", (data) => {
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(rawDataToString(data));
+      } catch {
+        return;
+      }
+
+      const parsed = wsClientFrameSchema.safeParse(parsedJson);
+      if (!parsed.success) {
+        return;
+      }
+
+      const frame = parsed.data;
+      if (frame.type === "ping") {
+        if (ws.readyState === WebSocket.OPEN) {
+          const pong = wsPongFrameSchema.parse({ type: "pong" });
+          ws.send(JSON.stringify(pong));
+        }
+        return;
+      }
+
+      // Replay missed events synchronously before subscribing to live broadcasts
+      const missedEvents = this.repository.listEventsAfter(frame.sessionId, frame.lastSeq);
+      for (const event of missedEvents) {
+        if (ws.readyState !== WebSocket.OPEN) {
+          return;
+        }
+        const eventFrame = wsEventFrameSchema.parse({ type: "event", event });
+        ws.send(JSON.stringify(eventFrame));
+      }
+      subscribedSessions.add(frame.sessionId);
+    });
+
+    ws.on("close", () => {
+      this.wsSubscriptions.delete(ws);
+    });
+
+    ws.on("error", () => {
+      this.wsSubscriptions.delete(ws);
+    });
+  }
+
+  private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    // 1. Embedded MCP Streamable HTTP + .well-known discovery probes
+    const handledByMcp = await this.mcpServer.handleHttpRequest(req, res);
+    if (handledByMcp) {
+      return;
+    }
+
+    const rawUrl = req.url ?? "/";
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawUrl, "http://127.0.0.1");
+    } catch {
+      sendJson(res, 400, { error: "Invalid request URL" });
+      return;
+    }
+
+    const method = (req.method ?? "GET").toUpperCase();
+    const pathname = parsedUrl.pathname;
+
+    // 2. Host validation (DNS rebinding protection across all routes)
+    if (!this.isValidHost(req)) {
+      sendJson(res, 403, { error: "Forbidden: invalid Host header" });
+      return;
+    }
+
+    // 3. One-time Bootstrap Cookie exchange
+    if (pathname === "/auth/bootstrap") {
+      this.handleBootstrap(method, parsedUrl, res);
+      return;
+    }
+
+    // 4. Protected REST API
+    if (pathname === "/api" || pathname.startsWith("/api/")) {
+      await this.handleApiRequest(req, res, method, pathname);
+      return;
+    }
+
+    // 5. Same-origin static SPA assets
+    this.handleStaticRequest(res, method, rawUrl, pathname);
+  }
+
+  private handleBootstrap(method: string, parsedUrl: URL, res: ServerResponse): void {
+    if (method !== "GET") {
+      sendJson(res, 405, { error: "Method Not Allowed" });
+      return;
+    }
+
+    const token = parsedUrl.searchParams.get("token");
+    if (this.bootstrapConsumed || token === null || !safeEqual(token, this.bootstrapToken)) {
+      sendJson(res, 401, { error: "Unauthorized: invalid or already consumed bootstrap token" });
+      return;
+    }
+
+    this.bootstrapConsumed = true;
+    res.writeHead(302, {
+      Location: "/",
+      "Set-Cookie": `${SESSION_COOKIE_NAME}=${this.sessionCookieValue}; HttpOnly; SameSite=Strict; Path=/`,
+      "Cache-Control": "no-store",
+    });
+    res.end();
+  }
+
+  private async handleApiRequest(
+    req: IncomingMessage,
+    res: ServerResponse,
+    method: string,
+    pathname: string,
+  ): Promise<void> {
+    const requireOrigin = method !== "GET" && method !== "HEAD";
+    if (!this.isValidOrigin(req, requireOrigin)) {
+      sendJson(res, 403, { error: "Forbidden: invalid Origin header" });
+      return;
+    }
+
+    if (!this.hasValidSessionCookie(req)) {
+      sendJson(res, 401, { error: "Unauthorized" });
+      return;
+    }
+
+    // GET /api/preflight
+    if (pathname === "/api/preflight" && method === "GET") {
+      this.handlePreflight(res);
+      return;
+    }
+
+    // GET /api/datasources | PUT /api/datasources
+    if (pathname === "/api/datasources") {
+      if (method === "GET") {
+        const masked = datasourceConfigSchema.parse(
+          this.credentialsStore.getMaskedDatasourceConfig(),
+        );
+        sendJson(res, 200, masked);
+        return;
+      }
+      if (method === "PUT") {
+        await this.handleUpdateDatasources(req, res);
+        return;
+      }
+      sendJson(res, 405, { error: "Method Not Allowed" });
+      return;
+    }
+
+    // GET /api/sessions | POST /api/sessions
+    if (pathname === "/api/sessions") {
+      if (method === "GET") {
+        const sessions = this.repository.listSessions();
+        const body = listSessionsResponseSchema.parse({ sessions });
+        sendJson(res, 200, body);
+        return;
+      }
+      if (method === "POST") {
+        await this.handleCreateSession(req, res);
+        return;
+      }
+      sendJson(res, 405, { error: "Method Not Allowed" });
+      return;
+    }
+
+    // POST /api/sessions/:id/resume
+    const resumeMatch = /^\/api\/sessions\/([^/]+)\/resume$/.exec(pathname);
+    if (resumeMatch) {
+      if (method !== "POST") {
+        sendJson(res, 405, { error: "Method Not Allowed" });
+        return;
+      }
+      const sessionId = decodePathParam(resumeMatch[1] as string);
+      if (sessionId === null) {
+        sendJson(res, 400, { error: "Malformed session ID" });
+        return;
+      }
+      await this.handleResumeSession(req, res, sessionId);
+      return;
+    }
+
+    // POST /api/sessions/:id/cancel
+    const cancelMatch = /^\/api\/sessions\/([^/]+)\/cancel$/.exec(pathname);
+    if (cancelMatch) {
+      if (method !== "POST") {
+        sendJson(res, 405, { error: "Method Not Allowed" });
+        return;
+      }
+      const sessionId = decodePathParam(cancelMatch[1] as string);
+      if (sessionId === null) {
+        sendJson(res, 400, { error: "Malformed session ID" });
+        return;
+      }
+      await this.handleCancelSession(res, sessionId);
+      return;
+    }
+
+    // GET /api/sessions/:id
+    const detailMatch = /^\/api\/sessions\/([^/]+)$/.exec(pathname);
+    if (detailMatch) {
+      if (method !== "GET") {
+        sendJson(res, 405, { error: "Method Not Allowed" });
+        return;
+      }
+      const sessionId = decodePathParam(detailMatch[1] as string);
+      if (sessionId === null) {
+        sendJson(res, 400, { error: "Malformed session ID" });
+        return;
+      }
+      this.handleGetSessionDetail(res, sessionId);
+      return;
+    }
+
+    sendJson(res, 404, { error: "Not found" });
+  }
+
+  private handlePreflight(res: ServerResponse): void {
+    const detected = this.options.detectAgents
+      ? this.options.detectAgents()
+      : detectAvailableAgents({
+          ...(this.options.agentProfiles !== undefined
+            ? { profiles: this.options.agentProfiles }
+            : {}),
+          ...(this.options.agentsConfigPath !== undefined
+            ? { configPath: this.options.agentsConfigPath }
+            : {}),
+        });
+
+    const agents: PreflightAgent[] = detected.map((agent) => ({
+      id: agent.id,
+      ...(agent.name !== undefined ? { name: agent.name } : {}),
+      available: agent.available,
+      command: agent.command,
+      ...(agent.authenticatedHint !== undefined
+        ? { authenticatedHint: agent.authenticatedHint }
+        : {}),
+    }));
+
+    const ds = this.credentialsStore.getMaskedDatasourceConfig();
+    const payload = preflightResponseSchema.parse({
+      agents,
+      datasources: {
+        yahoo: ds.yahoo.enabled,
+        secEdgar: {
+          configured: ds.secEdgar.configured,
+          userAgentSet: ds.secEdgar.userAgentSet,
+        },
+        longport: {
+          configured: ds.longport.configured,
+        },
+      },
+    });
+
+    sendJson(res, 200, payload);
+  }
+
+  private async handleUpdateDatasources(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const bodyResult = await readJsonBody(req);
+    if (!bodyResult.ok) {
+      sendJson(res, bodyResult.statusCode, { error: bodyResult.message });
+      return;
+    }
+
+    const parsed = updateDatasourcesRequestSchema.safeParse(bodyResult.value);
+    if (!parsed.success) {
+      sendJson(res, 400, {
+        error: "Invalid datasource update payload",
+        issues: parsed.error.issues,
+      });
+      return;
+    }
+
+    try {
+      this.credentialsStore.updateFromRequest(parsed.data);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Failed to update datasources";
+      sendJson(res, 400, { error: message });
+      return;
+    }
+
+    const masked = datasourceConfigSchema.parse(this.credentialsStore.getMaskedDatasourceConfig());
+    sendJson(res, 200, masked);
+  }
+
+  private async handleCreateSession(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const bodyResult = await readJsonBody(req);
+    if (!bodyResult.ok) {
+      sendJson(res, bodyResult.statusCode, { error: bodyResult.message });
+      return;
+    }
+
+    const parsed = createSessionRequestSchema.safeParse(bodyResult.value);
+    if (!parsed.success) {
+      sendJson(res, 400, {
+        error: "Invalid create session payload",
+        issues: parsed.error.issues,
+      });
+      return;
+    }
+
+    const input = parsed.data;
+    const title = deriveSessionTitle({
+      title: input.title,
+      ticker: input.ticker,
+      prompt: input.prompt,
+    });
+
+    const created = this.repository.createSession({
+      title,
+      ticker: input.ticker ?? null,
+      preferredAgent: input.agentId,
+      status: "IDLE",
+    });
+
+    try {
+      const handle = this.runManager.startRun(created.id, {
+        prompt: input.prompt,
+        agentId: input.agentId,
+        ...(input.skillId !== undefined ? { skillId: input.skillId } : {}),
+      });
+      void handle.done.catch(() => {});
+    } catch (error) {
+      this.repository.deleteSession(created.id);
+      const message = error instanceof Error ? error.message : "Failed to start research session";
+      sendJson(res, 400, { error: message });
+      return;
+    }
+
+    const session = this.repository.getSession(created.id) ?? created;
+    const payload = createSessionResponseSchema.parse({ session });
+    sendJson(res, 201, payload);
+  }
+
+  private handleGetSessionDetail(res: ServerResponse, sessionId: string): void {
+    const session = this.repository.getSession(sessionId);
+    if (session === null) {
+      sendJson(res, 404, { error: "Session not found" });
+      return;
+    }
+
+    const latestSnapshot = this.repository.getLatestReportSnapshot(sessionId);
+    const evidence = this.repository.listEvidence(sessionId);
+    const events = this.repository.listEventsAfter(sessionId, 0);
+
+    const payload = sessionDetailResponseSchema.parse({
+      session,
+      report: latestSnapshot?.bundle ?? null,
+      evidence,
+      events,
+    });
+    sendJson(res, 200, payload);
+  }
+
+  private async handleResumeSession(
+    req: IncomingMessage,
+    res: ServerResponse,
+    sessionId: string,
+  ): Promise<void> {
+    const existing = this.repository.getSession(sessionId);
+    if (existing === null) {
+      sendJson(res, 404, { error: "Session not found" });
+      return;
+    }
+
+    const bodyResult = await readJsonBody(req, { allowEmpty: true });
+    if (!bodyResult.ok) {
+      sendJson(res, bodyResult.statusCode, { error: bodyResult.message });
+      return;
+    }
+
+    const parsed = resumeSessionRequestSchema.safeParse(bodyResult.value);
+    if (!parsed.success) {
+      sendJson(res, 400, {
+        error: "Invalid resume session payload",
+        issues: parsed.error.issues,
+      });
+      return;
+    }
+
+    try {
+      const handle = this.runManager.resumeRun(
+        sessionId,
+        parsed.data.agentId !== undefined ? { agentId: parsed.data.agentId } : {},
+      );
+      void handle.done.catch(() => {});
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Failed to resume session";
+      const statusCode = message.includes("already has an active run") ? 409 : 400;
+      sendJson(res, statusCode, { error: message });
+      return;
+    }
+
+    const updated = this.repository.getSession(sessionId) ?? existing;
+    const payload = resumeSessionResponseSchema.parse({ session: updated });
+    sendJson(res, 200, payload);
+  }
+
+  private async handleCancelSession(res: ServerResponse, sessionId: string): Promise<void> {
+    const existing = this.repository.getSession(sessionId);
+    if (existing === null) {
+      sendJson(res, 404, { error: "Session not found" });
+      return;
+    }
+
+    const cancelled = await this.runManager.cancelRun(sessionId);
+    const updated = this.repository.getSession(sessionId) ?? existing;
+    const payload = cancelSessionResponseSchema.parse({
+      session: updated,
+      cancelled,
+    });
+    sendJson(res, 200, payload);
+  }
+
+  private handleStaticRequest(
+    res: ServerResponse,
+    method: string,
+    rawUrl: string,
+    pathname: string,
+  ): void {
+    if (method !== "GET" && method !== "HEAD") {
+      sendJson(res, 405, { error: "Method Not Allowed" });
+      return;
+    }
+
+    if (!this.webDistDir || !existsSync(this.webDistDir)) {
+      sendJson(res, 404, { error: "Not found" });
+      return;
+    }
+
+    const rawPathOnly = rawUrl.split(/[?#]/, 1)[0] ?? pathname;
+    let decodedRawPath: string;
+    let decodedPath: string;
+    try {
+      decodedRawPath = decodeURIComponent(rawPathOnly);
+      decodedPath = decodeURIComponent(pathname);
+    } catch {
+      sendJson(res, 400, { error: "Malformed URL path" });
+      return;
+    }
+
+    // Reject path traversal and null bytes before URL dot-segment normalization or resolving
+    const rawSegments = decodedRawPath.split(/[\\/]+/);
+    const normalizedSegments = decodedPath.split(/[\\/]+/);
+    if (
+      decodedRawPath.includes("\0") ||
+      decodedPath.includes("\0") ||
+      rawSegments.includes("..") ||
+      normalizedSegments.includes("..")
+    ) {
+      sendJson(res, 403, { error: "Forbidden" });
+      return;
+    }
+
+    const resolvedRoot = path.resolve(this.webDistDir);
+    const relativePath = decodedPath.replace(/^\/+/, "");
+    const candidatePath = path.resolve(resolvedRoot, relativePath);
+
+    if (candidatePath !== resolvedRoot && !candidatePath.startsWith(`${resolvedRoot}${path.sep}`)) {
+      sendJson(res, 403, { error: "Forbidden" });
+      return;
+    }
+
+    let targetFile: string | undefined;
+    if (relativePath.length > 0 && existsSync(candidatePath) && statSync(candidatePath).isFile()) {
+      targetFile = candidatePath;
+    } else {
+      const indexFile = path.join(resolvedRoot, "index.html");
+      if (existsSync(indexFile) && statSync(indexFile).isFile()) {
+        targetFile = indexFile;
+      }
+    }
+
+    if (!targetFile) {
+      sendJson(res, 404, { error: "Not found" });
+      return;
+    }
+
+    const ext = path.extname(targetFile).toLowerCase();
+    const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
+    const content = readFileSync(targetFile);
+
+    res.writeHead(200, {
+      "Content-Type": contentType,
+      "Content-Length": content.length,
+    });
+    if (method === "HEAD") {
+      res.end();
+    } else {
+      res.end(content);
+    }
+  }
+}

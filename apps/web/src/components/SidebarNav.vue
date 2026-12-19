@@ -1,0 +1,204 @@
+<script setup lang="ts">
+import Badge from "@/components/ui/Badge.vue";
+import Button from "@/components/ui/Button.vue";
+import { sanitizeDisplayText } from "@/utils/export-report";
+import type { ResearchSession, SessionStatus } from "@anchor/shared";
+import { Anchor, Plus, RefreshCw, Settings2 } from "lucide-vue-next";
+
+interface EnvStatusSummary {
+  tone: "ok" | "warn" | "error";
+  label: string;
+}
+
+interface Props {
+  sessions: readonly ResearchSession[];
+  activeSessionId: string | null;
+  envStatus: EnvStatusSummary;
+  testIdPrefix?: string;
+}
+
+const props = withDefaults(defineProps<Props>(), {
+  testIdPrefix: "",
+});
+
+const emit = defineEmits<{
+  newResearch: [];
+  selectSession: [id: string];
+  refreshSessions: [];
+  openOnboarding: [];
+  openDatasourceSettings: [];
+}>();
+
+function testId(name: string): string | undefined {
+  return props.testIdPrefix ? `${props.testIdPrefix}-${name}` : name;
+}
+
+function statusDotClass(status: SessionStatus): string {
+  switch (status) {
+    case "COMPLETED":
+      return "bg-emerald-500";
+    case "RUNNING":
+      return "animate-pulse bg-primary";
+    case "PAUSED_QUOTA":
+    case "INTERRUPTED":
+      return "bg-amber-500";
+    case "FAILED":
+      return "bg-destructive";
+    default:
+      return "bg-muted-foreground/40";
+  }
+}
+
+function statusShortLabel(status: SessionStatus): string {
+  switch (status) {
+    case "COMPLETED":
+      return "已完成";
+    case "RUNNING":
+      return "研究中";
+    case "PAUSED_QUOTA":
+      return "限流暂停";
+    case "INTERRUPTED":
+      return "已中断";
+    case "FAILED":
+      return "失败";
+    default:
+      return "待命";
+  }
+}
+
+function envDotClass(tone: EnvStatusSummary["tone"]): string {
+  switch (tone) {
+    case "ok":
+      return "bg-emerald-500";
+    case "warn":
+      return "bg-amber-500";
+    default:
+      return "bg-destructive";
+  }
+}
+</script>
+
+<template>
+  <div class="flex h-full flex-col">
+    <div class="space-y-3 border-b p-4">
+      <div class="flex items-center gap-2.5">
+        <div
+          class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-sm"
+        >
+          <Anchor class="h-4 w-4" />
+        </div>
+        <div class="min-w-0">
+          <p class="text-sm font-semibold tracking-tight text-foreground">Anchor</p>
+          <p class="truncate text-[11px] text-muted-foreground">AI 投研工作台</p>
+        </div>
+      </div>
+
+      <Button
+        size="sm"
+        class="w-full justify-start gap-2 shadow-sm"
+        :data-testid="testId('new-research-btn')"
+        @click="emit('newResearch')"
+      >
+        <Plus class="h-4 w-4" />
+        <span>新建研究</span>
+      </Button>
+    </div>
+
+    <div class="flex min-h-0 flex-1 flex-col px-3 py-3">
+      <div class="mb-2 flex items-center justify-between px-1.5">
+        <span class="text-xs font-medium text-muted-foreground">历史研究</span>
+        <button
+          type="button"
+          :data-testid="testId('refresh-sessions-btn')"
+          title="刷新历史研究列表"
+          class="rounded p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          @click="emit('refreshSessions')"
+        >
+          <RefreshCw class="h-3.5 w-3.5" />
+        </button>
+      </div>
+
+      <div
+        :data-testid="testId('session-list')"
+        class="flex-1 space-y-1 overflow-y-auto pr-0.5"
+      >
+        <p
+          v-if="sessions.length === 0"
+          :data-testid="testId('session-list-empty')"
+          class="px-2 py-4 text-xs text-muted-foreground/80"
+        >
+          暂无历史研报
+        </p>
+
+        <button
+          v-for="item in sessions"
+          :key="item.id"
+          type="button"
+          :data-testid="testId(`session-item-${item.id}`)"
+          class="group flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors"
+          :class="
+            activeSessionId === item.id
+              ? 'bg-background text-foreground shadow-sm ring-1 ring-border'
+              : 'text-foreground/80 hover:bg-background/70 hover:text-foreground'
+          "
+          @click="emit('selectSession', item.id)"
+        >
+          <span
+            class="mt-1.5 h-2 w-2 shrink-0 rounded-full"
+            :class="statusDotClass(item.status)"
+          />
+          <div class="min-w-0 flex-1 space-y-0.5">
+            <div class="flex items-center justify-between gap-1.5">
+              <span class="truncate text-xs font-medium leading-snug">
+                {{ sanitizeDisplayText(item.title) || item.id }}
+              </span>
+              <Badge
+                v-if="item.ticker"
+                variant="secondary"
+                class="shrink-0 px-1 py-0 font-mono text-[10px] font-semibold"
+              >
+                {{ sanitizeDisplayText(item.ticker) }}
+              </Badge>
+            </div>
+            <p class="truncate text-[11px] text-muted-foreground">
+              {{ statusShortLabel(item.status) }} · {{ sanitizeDisplayText(item.preferredAgent) }}
+            </p>
+          </div>
+        </button>
+      </div>
+    </div>
+
+    <div class="border-t p-3">
+      <div
+        data-testid="env-status-pill"
+        class="flex items-center justify-between gap-1.5 rounded-xl border bg-background px-2.5 py-1.5 shadow-sm"
+      >
+        <button
+          type="button"
+          :data-testid="testId('open-onboarding-btn')"
+          class="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-0.5 text-left transition-colors hover:bg-muted/60"
+          @click="emit('openOnboarding')"
+        >
+          <span
+            class="h-2 w-2 shrink-0 rounded-full"
+            :class="envDotClass(envStatus.tone)"
+          />
+          <span class="truncate text-xs font-medium text-foreground">
+            {{ envStatus.label }}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          :data-testid="testId('open-datasource-settings-btn')"
+          title="数据源与凭证设置"
+          class="inline-flex shrink-0 items-center gap-1 rounded-md border border-transparent px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border hover:bg-muted hover:text-foreground"
+          @click="emit('openDatasourceSettings')"
+        >
+          <Settings2 class="h-3.5 w-3.5" />
+          <span>数据源</span>
+        </button>
+      </div>
+    </div>
+  </div>
+</template>

@@ -2,7 +2,15 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
-    include: ["packages/**/test/**/*.test.ts", "apps/**/test/**/*.test.ts"],
+    projects: [
+      {
+        test: {
+          name: "node",
+          include: ["packages/**/test/**/*.test.ts", "apps/bridge/test/**/*.test.ts"],
+        },
+      },
+      "apps/web/vitest.config.ts",
+    ],
     coverage: {
       provider: "v8",
       reporter: ["text", "html"],

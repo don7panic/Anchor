@@ -30,7 +30,7 @@
 ## 2. 安全红线（Security Invariants — 不可妥协）
 
 1. **实盘写操作物理隔离**：`longport-mcp` 等券商 MCP 的所有下单/撤单/资金写工具必须在 `tools/list` 阶段物理剔除且在 `tools/call` 阶段硬性拒绝；Phase 1 仅允许只读白名单工具。
-2. **凭证隔离**：Longbridge 凭证与 SEC `User-Agent` 仅存储于 `~/.finbench/credentials.json`（文件权限 `0600`），仅注入 `apps/bridge` 托管的对应外部 MCP 子进程环境。**严禁**将任何密钥传给 ACP Agent 进程、写入 `event_log`/`evidence_records`/`report_snapshots`、或在 `GET /api/datasources` 返回明文。
+2. **凭证隔离**：Longbridge 凭证与 SEC `User-Agent` 仅存储于 `~/.anchor/credentials.json`（文件权限 `0600`），仅注入 `apps/bridge` 托管的对应外部 MCP 子进程环境。**严禁**将任何密钥传给 ACP Agent 进程、写入 `event_log`/`evidence_records`/`report_snapshots`、或在 `GET /api/datasources` 返回明文。
 3. **ACP 权限网关默认拒绝**：
    * `initialize` 必须声明零 `fs` / `terminal` 能力。
    * 所有 `session/request_permission` 回调走默认拒绝策略：仅放行发往本地 Anchor MCP 端点的只读工具调用，拒绝所有原生 `bash`/shell/文件写入请求并记录 `tool.denied` 事件。

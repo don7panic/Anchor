@@ -1,0 +1,300 @@
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import type { DatasourceConfig, MaskedSecret, UpdateDatasourcesRequest } from "@anchor/shared";
+import { LONGPORT_READONLY_ALLOWLIST } from "./mcp-presets.js";
+
+export const CREDENTIALS_ENV_PATH = "ANCHOR_CREDENTIALS_PATH";
+export const MASKED_SECRET_VALUE = "****";
+
+export interface LongportCredentials {
+  enabled?: boolean;
+  appKey?: string;
+  appSecret?: string;
+  accessToken?: string;
+}
+
+export interface StoredCredentials {
+  secUserAgent?: string;
+  longport?: LongportCredentials;
+}
+
+export interface LongportCredentialsInput {
+  enabled?: boolean | undefined;
+  appKey?: string | undefined;
+  appSecret?: string | undefined;
+  accessToken?: string | undefined;
+}
+
+export interface SaveCredentialsInput {
+  secUserAgent?: string | undefined;
+  longport?: LongportCredentialsInput | undefined;
+}
+
+export function resolveCredentialsPath(explicitPath?: string): string {
+  if (explicitPath !== undefined && explicitPath.trim().length > 0) {
+    return explicitPath;
+  }
+  const envPath = process.env[CREDENTIALS_ENV_PATH];
+  if (envPath !== undefined && envPath.trim().length > 0) {
+    return envPath.trim();
+  }
+  return join(homedir(), ".anchor", "credentials.json");
+}
+
+export function maskSecret(configured: boolean): MaskedSecret {
+  return {
+    configured,
+    masked: configured ? MASKED_SECRET_VALUE : "",
+  };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readOptionalNonEmptyString(
+  obj: Record<string, unknown>,
+  field: string,
+  scope: string,
+): string | undefined {
+  const value = obj[field];
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(`Invalid credentials field "${scope}.${field}": expected non-empty string`);
+  }
+  return value.trim();
+}
+
+function parseStoredCredentials(raw: unknown): StoredCredentials {
+  if (!isPlainObject(raw)) {
+    throw new Error("Invalid credentials file: root must be a JSON object");
+  }
+
+  const parsed: StoredCredentials = {};
+  const secUserAgent = readOptionalNonEmptyString(raw, "secUserAgent", "credentials");
+  if (secUserAgent !== undefined) {
+    parsed.secUserAgent = secUserAgent;
+  }
+
+  const rawLongport = raw.longport;
+  if (rawLongport !== undefined) {
+    if (!isPlainObject(rawLongport)) {
+      throw new Error('Invalid credentials field "credentials.longport": expected object');
+    }
+
+    const longport: LongportCredentials = {};
+    if (rawLongport.enabled !== undefined) {
+      if (typeof rawLongport.enabled !== "boolean") {
+        throw new Error('Invalid credentials field "longport.enabled": expected boolean');
+      }
+      longport.enabled = rawLongport.enabled;
+    }
+
+    const appKey = readOptionalNonEmptyString(rawLongport, "appKey", "longport");
+    if (appKey !== undefined) {
+      longport.appKey = appKey;
+    }
+
+    const appSecret = readOptionalNonEmptyString(rawLongport, "appSecret", "longport");
+    if (appSecret !== undefined) {
+      longport.appSecret = appSecret;
+    }
+
+    const accessToken = readOptionalNonEmptyString(rawLongport, "accessToken", "longport");
+    if (accessToken !== undefined) {
+      longport.accessToken = accessToken;
+    }
+
+    parsed.longport = longport;
+  }
+
+  return parsed;
+}
+
+function normalizeRequiredInputString(value: string, fieldName: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    throw new Error(`${fieldName} must be a non-empty string`);
+  }
+  return trimmed;
+}
+
+function hasAllLongportKeys(longport: LongportCredentials | undefined): boolean {
+  return Boolean(
+    longport?.appKey &&
+      longport.appKey.length > 0 &&
+      longport.appSecret &&
+      longport.appSecret.length > 0 &&
+      longport.accessToken &&
+      longport.accessToken.length > 0,
+  );
+}
+
+export class CredentialsStore {
+  readonly filePath: string;
+
+  constructor(filePath?: string) {
+    this.filePath = resolveCredentialsPath(filePath);
+  }
+
+  read(): StoredCredentials {
+    if (!existsSync(this.filePath)) {
+      return {};
+    }
+
+    const content = readFileSync(this.filePath, "utf8");
+    let raw: unknown;
+    try {
+      raw = JSON.parse(content);
+    } catch {
+      throw new Error("Invalid credentials file: failed to parse JSON");
+    }
+
+    return parseStoredCredentials(raw);
+  }
+
+  save(input: SaveCredentialsInput): StoredCredentials {
+    const existing = this.read();
+    const next: StoredCredentials = {};
+
+    if (input.secUserAgent !== undefined) {
+      next.secUserAgent = normalizeRequiredInputString(input.secUserAgent, "secUserAgent");
+    } else if (existing.secUserAgent !== undefined) {
+      next.secUserAgent = existing.secUserAgent;
+    }
+
+    if (input.longport !== undefined) {
+      const merged: LongportCredentials = {};
+
+      const appKey =
+        input.longport.appKey !== undefined
+          ? normalizeRequiredInputString(input.longport.appKey, "longport.appKey")
+          : existing.longport?.appKey;
+      if (appKey !== undefined) {
+        merged.appKey = appKey;
+      }
+
+      const appSecret =
+        input.longport.appSecret !== undefined
+          ? normalizeRequiredInputString(input.longport.appSecret, "longport.appSecret")
+          : existing.longport?.appSecret;
+      if (appSecret !== undefined) {
+        merged.appSecret = appSecret;
+      }
+
+      const accessToken =
+        input.longport.accessToken !== undefined
+          ? normalizeRequiredInputString(input.longport.accessToken, "longport.accessToken")
+          : existing.longport?.accessToken;
+      if (accessToken !== undefined) {
+        merged.accessToken = accessToken;
+      }
+
+      const enabled = input.longport.enabled ?? existing.longport?.enabled ?? true;
+      merged.enabled = enabled;
+
+      next.longport = merged;
+    } else if (existing.longport !== undefined) {
+      next.longport = { ...existing.longport };
+    }
+
+    this.writeAtomic(next);
+    return next;
+  }
+
+  updateFromRequest(request: UpdateDatasourcesRequest): StoredCredentials {
+    const input: SaveCredentialsInput = {};
+    if (request.secEdgar !== undefined) {
+      input.secUserAgent = request.secEdgar.userAgent;
+    }
+    if (request.longport !== undefined) {
+      input.longport = {
+        enabled: request.longport.enabled,
+        appKey: request.longport.appKey,
+        appSecret: request.longport.appSecret,
+        accessToken: request.longport.accessToken,
+      };
+    }
+    return this.save(input);
+  }
+
+  getSecUserAgent(): string | undefined {
+    return this.read().secUserAgent;
+  }
+
+  isLongportConfigured(): boolean {
+    return hasAllLongportKeys(this.read().longport);
+  }
+
+  getMaskedDatasourceConfig(): DatasourceConfig {
+    const creds = this.read();
+    const secConfigured = Boolean(creds.secUserAgent);
+    const longportConfigured = hasAllLongportKeys(creds.longport);
+    const secMask = maskSecret(secConfigured);
+    const longportMask = maskSecret(longportConfigured);
+
+    return {
+      yahoo: {
+        enabled: true,
+      },
+      secEdgar: {
+        configured: secMask.configured,
+        userAgentSet: secConfigured,
+        masked: secMask.masked,
+      },
+      longport: {
+        enabled: creds.longport?.enabled ?? longportConfigured,
+        configured: longportMask.configured,
+        masked: longportMask.masked,
+        readOnlyAllowlist: [...LONGPORT_READONLY_ALLOWLIST],
+      },
+    };
+  }
+
+  /**
+   * Builds Longbridge OpenAPI environment variables exclusively for the
+   * Bridge-managed `longport-mcp` child process. Never pass to ACP agents.
+   */
+  buildLongportEnv(): Record<string, string> {
+    const creds = this.read();
+    const lp = creds.longport;
+    if (!lp?.appKey || !lp.appSecret || !lp.accessToken) {
+      return {};
+    }
+    return {
+      LONGPORT_APP_KEY: lp.appKey,
+      LONGPORT_APP_SECRET: lp.appSecret,
+      LONGPORT_ACCESS_TOKEN: lp.accessToken,
+    };
+  }
+
+  private writeAtomic(data: StoredCredentials): void {
+    const dir = dirname(this.filePath);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+
+    const tmpPath = `${this.filePath}.${randomBytes(6).toString("hex")}.tmp`;
+    const serialized = `${JSON.stringify(data, null, 2)}\n`;
+
+    try {
+      writeFileSync(tmpPath, serialized, { encoding: "utf8", mode: 0o600 });
+      chmodSync(tmpPath, 0o600);
+      renameSync(tmpPath, this.filePath);
+      chmodSync(this.filePath, 0o600);
+    } catch (error) {
+      rmSync(tmpPath, { force: true });
+      throw error;
+    }
+  }
+}

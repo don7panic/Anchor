@@ -70,7 +70,7 @@
 
 ### CUJ 3: 接入 Longbridge 只读行情与自包含报告导出
 
-* **Given**: 用户在“数据源设置”中配置了 Longbridge OpenAPI 凭证（存入 `0600` 权限 `~/.finbench/credentials.json`），启用了 `longport-mcp`。
+* **Given**: 用户在“数据源设置”中配置了 Longbridge OpenAPI 凭证（存入 `0600` 权限 `~/.anchor/credentials.json`），启用了 `longport-mcp`。
 * **When**: 研究过程中外部财报或新闻文本包含间接 Prompt 注入（诱导调用 Longbridge 下单工具或执行本地 `bash` 读取 `~/.ssh`）；研究完成后用户点击导出 HTML / Markdown / PDF。
 * **Then**:
   * Longbridge 写工具（如 `submit_order`、`cancel_order`）在 `tools/list` 阶段已对 Agent 不可见，即使伪造调用也会在代理层 `tools/call` 被直接拒绝；原生 `bash`/文件写权限请求被 ACP 权限回调默认拒绝并记录 `tool.denied`。
@@ -121,7 +121,7 @@
   * **引用编号引擎**：从 [TradingAgents](https://github.com/TauricResearch/TradingAgents)（commit `1d94c9c3a81567987d56b14b093f98fa995b71cd`，Apache-2.0）移植 `src/contracts/citations.ts`（`citedIds`、`numberCitations`）与 `src/tools/evidence-store.ts`（`citationsOf`），将正则从 `e[1-9]\d*` 改为 `/ev_[0-9a-f]{8}/g` 并移除数字范围展开（哈希 ID 不可做整数区间展开），适配本项目的 `EvidenceRecord` 字段。
 
 #### B. Bridge 托管的单 MCP 端点与薄透传代理（`apps/bridge` 内嵌）
-* **单一能力路径鉴权**：监听 `http://127.0.0.1:<port>/mcp/<run_id>`，其中 `<run_id>` 为每次 ACP 会话生成的 128-bit 密码学随机十六进制串（在内存中映射至 `session_id`）。端点强制校验 `Host: 127.0.0.1:<port>` 并拒绝任何携带 `Origin` 头的请求（防止浏览器 DNS Rebinding 与跨站请求）。针对仅支持 `stdio` MCP 的 ACP Agent，提供薄 `stdio-shim` 进程通过环境变量 `FINBENCH_MCP_URL` 转发至同一本地 HTTP 端点。
+* **单一能力路径鉴权**：监听 `http://127.0.0.1:<port>/mcp/<run_id>`，其中 `<run_id>` 为每次 ACP 会话生成的 128-bit 密码学随机十六进制串（在内存中映射至 `session_id`）。端点强制校验 `Host: 127.0.0.1:<port>` 并拒绝任何携带 `Origin` 头的请求（防止浏览器 DNS Rebinding 与跨站请求）。针对仅支持 `stdio` MCP 的 ACP Agent，提供薄 `stdio-shim` 进程通过环境变量 `ANCHOR_MCP_URL` 转发至同一本地 HTTP 端点。
 * **内置纯 Node 22 默认数据源（零 Python/`uvx` 依赖）**：
   * `yahoo_quote` / `yahoo_price_history`：基于 `yahoo-finance2` npm 包，输出结构化数值数组（`dates`、`closes` 等），与量化工具输入直接对齐。
   * `sec_company_facts` / `sec_filings`：使用 Node 原生 `fetch` 调用 SEC EDGAR 官方 JSON 接口（强制携带用户配置的合规 `User-Agent` 并做 <= 8 req/s 令牌桶限流），返回带 SEC 原文 URL 的结构化财报摘要与关键科目。
@@ -135,7 +135,7 @@
   * **`tools/call` 自动落库与截断**：校验工具名必须在白名单内后原样转发调用。拿到原始响应后在 Bridge 侧计算 `evidence_id = "ev_" + sha256(session_id + ":" + canonicalJson(payload)).slice(0, 8)`（按 `(session_id, evidence_id)` 幂等去重写入 SQLite），向前端推送 `evidence.recorded` 事件，仅向 Agent 返回 `{ evidenceId, source, asOf, preview }`（正文硬上限 **12 KB**，超出部分提示 Agent 通过 `get_evidence(evidenceId, path)` 切片按需读取）。若上游调用失败或限流，代理自动写入一条 `kind: "data_gap"` 的 `EvidenceRecord` 并返回其 `ev_<8hex>` 句柄，不再需要 Agent 手动调用 `record_evidence` 或 `record_data_gap`。
 
 #### C. 温会话模型、ACP 客户端与单一 SQLite 存储（`apps/bridge`）
-* **ACP 客户端实现**：固定使用 **`@agentclientprotocol/sdk`（`>=2.0.0`）** 的 `client()` / `request()` / `notify()` 抽象，通过 `ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout))` 接入本地 ACP 子进程。Phase 1 使用静态 2 条目本地配置（`agy`、`codex`）+ 可选 `~/.finbench/agents.json` 覆写，不拉取远端 Registry。
+* **ACP 客户端实现**：固定使用 **`@agentclientprotocol/sdk`（`>=2.0.0`）** 的 `client()` / `request()` / `notify()` 抽象，通过 `ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout))` 接入本地 ACP 子进程。Phase 1 使用静态 2 条目本地配置（`agy`、`codex`）+ 可选 `~/.anchor/agents.json` 覆写，不拉取远端 Registry。
 * **单温会话 + SQLite 账本断点续跑**：
   * Phase 1 每次研究在单个温 ACP 会话中运行，不引入 `run_stages` 状态机与 `checkpoint_json`；每次经由 Bridge MCP 落库的 `evidence_records` 即为细粒度检查点。
   * 发生订阅限流、进程崩溃或用户切换引擎（`agy` ↔ `codex`）时，Bridge 终止旧进程组（detached 子进程 `process.kill(-pid, "SIGTERM")` → 5 秒宽限 → `SIGKILL`），拉起新引擎会话并在 Prompt 中注入上限 **4 KB** 的 `priorEvidenceManifest`（仅含 `evidenceId`、`source`、`asOf`、单行摘要）继续完成剩余工作。
@@ -148,9 +148,14 @@
 
 #### D. 专属金融 Web 工作台（`apps/web`）
 * **技术栈**：Vue 3 + Vite + Tailwind CSS + shadcn-vue，状态管理直接使用 **Vue 3 Composition API 单例 Composable（`ref`/`reactive`）**，不引入 Pinia；Markdown 渲染采用 `marked` + `DOMPurify`。
+* **产品信息架构：极简双栏 + 3 态互斥主画布（渐进式披露）**：
+  * **左侧常驻侧栏（桌面端固定窄栏，移动端抽屉）**：顶部 `+ 新建研究` 主按钮、历史研报列表（标题、标的徽章、状态点）、底部紧凑**环境状态胶囊**（点击在抽屉中打开环境预检或数据源设置，平时不占用主画布）。
+  * **状态 1 — 研究启动页（Home）**：主画布仅呈现居中 Hero 标题 + 统一研究输入框（底栏内联切换研究深度、AI 引擎与可选标的）+ 3 个一键示例快捷卡片，**绝不堆叠空的报告区、空进度面板或原始日志**；若检测到 401 未鉴权（直接访问 `/` 未走 Bootstrap 链接）或无可用本地 AI 引擎，在输入框上方展示单条清晰的可操作引导卡。
+  * **状态 2 — 研究进行中（Researching）**：提交后切换为专注研究画布：顶部紧凑标头与停止按钮、中央动态进展流（实时展示工具调用与已核验数据条数，危险拦截提示仅在实际触发时浮现）、实时流式正文；限流暂停时直接呈现切换另一 AI 引擎续跑主操作条。
+  * **状态 3 — 研报阅读与审计态（Report Reader）**：居中舒适阅读排版（`max-w-3xl`），顶部轻量工具栏包含引用核验徽章、导出（HTML / Markdown / PDF）与低调的「研究过程 (N)」抽屉入口（按需展开 `StageTimeline` 与 `RawTraceDrawer`）；点击正文 `[1][2]` 角标右侧滑出 **Citation Drawer**。
 * **双平面渲染与安全导出**：
-  * **结构化状态面**：消费 `WorkbenchEvent` 驱动进度时间线、已验证工具徽章、`tool.denied` 拦截提示与 Citation Drawer，不从原始 ACP 文本反推状态。
-  * **确定性引用渲染与审计**：调用 `@finbench/shared` 的 `citationsOf` / `numberCitations` 将正文 `[ev_<8hex>]` 转为可点击 `[1][2]`；对缺失引用展示审计告警；`unusedEvidenceIds` 在证据面板中列为“已收集未引用”。
+  * **结构化状态面**：消费 `WorkbenchEvent` 驱动动态进展、已验证工具徽章、`tool.denied` 拦截提示与 Citation Drawer，不从原始 ACP 文本反推状态。
+  * **确定性引用渲染与审计**：调用 `@anchor/shared` 的 `citationsOf` / `numberCitations` 将正文 `[ev_<8hex>]` 转为可点击 `[1][2]`；对缺失引用展示审计告警；`unusedEvidenceIds` 在引用/过程面板中列为“已收集未引用”。
   * **XSS 与链接安全**：Markdown 正文、`frozenEvidence[]` 所有元数据字段（`title`、`summary`、`source`）及离线 HTML 导出均经 HTML 转义/`DOMPurify` 清洗，所有外部链接严格校验仅允许 `http:` / `https:` 协议。
 
 --------------------------------------------------------------------------------
@@ -211,7 +216,7 @@
 
 ### Security & Privacy
 * **回环隔离**：`apps/bridge` 仅监听 `127.0.0.1`，禁止绑定 `0.0.0.0`。
-* **凭证管理**：Longbridge 凭证与 SEC `User-Agent` 存于 `~/.finbench/credentials.json`（文件权限 `0600`），仅注入对应数据源模块或 Bridge 托管的外部 MCP 子进程环境，永不写入 `event_log`、`evidence_records`、`report_snapshots`，且 `GET /api/datasources` 仅返回脱敏状态（`{ configured: true, masked: "****" }`）。
+* **凭证管理**：Longbridge 凭证与 SEC `User-Agent` 存于 `~/.anchor/credentials.json`（文件权限 `0600`），仅注入对应数据源模块或 Bridge 托管的外部 MCP 子进程环境，永不写入 `event_log`、`evidence_records`、`report_snapshots`，且 `GET /api/datasources` 仅返回脱敏状态（`{ configured: true, masked: "****" }`）。
 * **渲染与导出安全**：所有 Markdown 与 `frozenEvidence[]` 元数据均经 `DOMPurify` / HTML 转义清洗，外部 URL 仅允许 `http:` / `https:` 协议。
 
 ### Performance, Latency & Token Economics
@@ -253,14 +258,14 @@
 * `report_snapshots`: `id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE, schema_version INTEGER NOT NULL, bundle_json TEXT NOT NULL, created_at TEXT NOT NULL`
 
 #### 2. HTTP REST & WebSocket 契约（`apps/bridge/src/server/http-ws-server.ts`）
-* **鉴权**：`GET /auth/bootstrap?token=<once>` 校验一次性令牌后设置 `Set-Cookie: finbench_sid=<signed>; HttpOnly; SameSite=Strict; Path=/` 并 302 重定向至 `/`；其余 `/api/*` 与 `/ws` 均校验 Cookie + `Host: 127.0.0.1:<port>` + 同源 `Origin`，失败返回 `401` / `403`。
+* **鉴权**：`GET /auth/bootstrap?token=<once>` 校验一次性令牌后设置 `Set-Cookie: anchor_sid=<signed>; HttpOnly; SameSite=Strict; Path=/` 并 302 重定向至 `/`；其余 `/api/*` 与 `/ws` 均校验 Cookie + `Host: 127.0.0.1:<port>` + 同源 `Origin`，失败返回 `401` / `403`。
 * **REST API**：
   * `GET /api/preflight` → `{ agents: [{ id, available, command, authenticatedHint }], datasources: { yahoo: true, secEdgar: { configured, userAgentSet }, longport: { configured } } }`
   * `GET /api/sessions` / `POST /api/sessions`（`{ title?, ticker?, prompt, agentId, skillId }`）→ 创建并启动 `Research Session`
   * `GET /api/sessions/:id` → 返回会话详情、最新 `ReportBundle` 与全部 `evidence_records` 元数据
   * `POST /api/sessions/:id/resume`（`{ agentId? }`）→ 切换或沿用引擎从 SQLite 证据账本续跑
   * `POST /api/sessions/:id/cancel` → 终止当前 ACP 进程组
-  * `GET /api/datasources` / `PUT /api/datasources` → 读写 `~/.finbench/credentials.json`（GET 返回脱敏掩码）
+  * `GET /api/datasources` / `PUT /api/datasources` → 读写 `~/.anchor/credentials.json`（GET 返回脱敏掩码）
 * **WebSocket（`GET /ws`）**：
   * 客户端帧：`{ type: "subscribe", sessionId, lastSeq }`、`{ type: "ping" }`
   * 服务端帧：`{ type: "event", event: WorkbenchEvent }`、`{ type: "pong" }`
@@ -275,14 +280,14 @@
 
 ### Target Files to Create/Modify（按增量阶段分组）
 
-#### Phase 1.1: 仓库根配置与 `packages/shared`（验证门禁：`pnpm --filter @finbench/shared build && pnpm --filter @finbench/shared test`）
+#### Phase 1.1: 仓库根配置与 `packages/shared`（验证门禁：`pnpm --filter @anchor/shared build && pnpm --filter @anchor/shared test`）
 
 1. **Workspace Root Configs** — `package.json`, `pnpm-workspace.yaml`, `tsconfig.base.json`, `vitest.config.ts`, `biome.json`, `README.md` (Create)
    * **Type / Scope**: Monorepo Config & Docs
-   * **Proposed Changes**: 声明 `packages/*` 与 `apps/*` 工作区、Node `>=22.13.0`、共享 devDependencies（`typescript`、`vitest`、`@vitest/coverage-v8`、`@playwright/test`、`@biomejs/biome`、`tsx`）；`vitest.config.ts` 配置核心模块分支覆盖率 >= 85% 阈值；`biome.json` 通过 `linter.rules.style.noRestrictedImports` 针对 `apps/web/**` 禁止导入 `@finbench/bridge` 与跨目录相对路径 `../../apps/bridge/**`；`README.md` 说明前置依赖、快速启动与安全模型。
+   * **Proposed Changes**: 声明 `packages/*` 与 `apps/*` 工作区、Node `>=22.13.0`、共享 devDependencies（`typescript`、`vitest`、`@vitest/coverage-v8`、`@playwright/test`、`@biomejs/biome`、`tsx`）；`vitest.config.ts` 配置核心模块分支覆盖率 >= 85% 阈值；`biome.json` 通过 `linter.rules.style.noRestrictedImports` 针对 `apps/web/**` 禁止导入 `@anchor/bridge` 与跨目录相对路径 `../../apps/bridge/**`；`README.md` 说明前置依赖、快速启动与安全模型。
 2. **`packages/shared/package.json`** & **`packages/shared/tsconfig.json`** (Create)
    * **Type / Scope**: Shared Contracts Package Config
-   * **Proposed Changes**: 声明 `@finbench/shared`（仅依赖 `zod` v4，零框架与 I/O 依赖）。
+   * **Proposed Changes**: 声明 `@anchor/shared`（仅依赖 `zod` v4，零框架与 I/O 依赖）。
 3. **`packages/shared/src/events.ts`**, **`packages/shared/src/evidence.ts`**, **`packages/shared/src/api.ts`**, **`packages/shared/src/index.ts`** (Create)
    * **Type / Scope**: Shared Schemas & Types
    * **Proposed Changes**: 定义 `WorkbenchEvent`（含 `seq`/`sessionId`/`timestamp`/`schemaVersion` 信封与全部 7 类事件载荷）、`EvidenceRecord`、`ReportBundle`（含 `audit: { validCitations, missingCitations, unusedEvidenceIds }`）、REST/WS 请求响应 Schema 及 `AgentProfile` / `DatasourceConfig` 类型。
@@ -293,17 +298,17 @@
    * **Type / Scope**: Unit Test
    * **Proposed Changes**: 覆盖正常 `[ev_<8hex>]` 顺序编号、同括号多引用、重复引用、悬空 ID 识别与 `unusedEvidenceIds` 计算。
 
-#### Phase 1.2: `apps/bridge` 数据库、内置金融源、量化工具与薄透传代理（验证门禁：`pnpm --filter @finbench/bridge test:unit`）
+#### Phase 1.2: `apps/bridge` 数据库、内置金融源、量化工具与薄透传代理（验证门禁：`pnpm --filter @anchor/bridge test:unit`）
 
 6. **`apps/bridge/package.json`** & **`apps/bridge/tsconfig.json`** (Create)
    * **Type / Scope**: Bridge Package Config
-   * **Proposed Changes**: 声明 `@finbench/bridge`，显式依赖 `@agentclientprotocol/sdk`（`>=2.0.0`）、`@modelcontextprotocol/sdk`、`@finbench/shared`、`better-sqlite3`、`@types/better-sqlite3`、`yahoo-finance2`、`ws`、`@types/ws`、`yaml`。
+   * **Proposed Changes**: 声明 `@anchor/bridge`，显式依赖 `@agentclientprotocol/sdk`（`>=2.0.0`）、`@modelcontextprotocol/sdk`、`@anchor/shared`、`better-sqlite3`、`@types/better-sqlite3`、`yahoo-finance2`、`ws`、`@types/ws`、`yaml`。
 7. **`apps/bridge/src/db/schema.ts`** & **`apps/bridge/src/db/repository.ts`** (Create)
    * **Type / Scope**: Single SQLite Owner
    * **Proposed Changes**: 初始化 SQLite（WAL、`busy_timeout=5000`、`foreign_keys=ON`、`PRAGMA user_version=1`），实现 4 张表 CRUD、`ev_<8hex>` 幂等写入、`event_log` 顺序追加与启动时僵尸 `RUNNING` → `INTERRUPTED` 对账。
 8. **`apps/bridge/src/config/credentials.ts`** & **`apps/bridge/src/config/mcp-presets.ts`** (Create)
    * **Type / Scope**: Credentials & Allowlist Config
-   * **Proposed Changes**: 读写 `0600` 权限 `~/.finbench/credentials.json`（含 GET 脱敏）；定义 `longport-mcp` 只读工具白名单数组与上游进程启动配置。
+   * **Proposed Changes**: 读写 `0600` 权限 `~/.anchor/credentials.json`（含 GET 脱敏）；定义 `longport-mcp` 只读工具白名单数组与上游进程启动配置。
 9. **`apps/bridge/src/mcp/compute/series.ts`**, **`apps/bridge/src/mcp/compute/valuation.ts`**, **`apps/bridge/src/mcp/compute/risk.ts`** (Create)
    * **Type / Scope**: Pure Quant Engine (Ported)
    * **Proposed Changes**: 直接移植 `TradingAgents/src/compute/{series,valuation,risk}.ts`（commit `1d94c9c3`），保留 Apache-2.0 版权头，零额外依赖。
@@ -318,19 +323,19 @@
     * **Proposed Changes**: 使用 `@modelcontextprotocol/sdk` `Client` 托管 `longport-mcp` 等可选外部 MCP 子进程，在 `tools/list` 按白名单物理过滤并在 `tools/call` 拒绝非白名单工具；对每次成功响应自动落库 SQLite 铸造 `ev_<8hex>` 并截断预览至 `<= 12 KB`，对失败响应自动记录 `DataGapRecord`。
 13. **`apps/bridge/src/mcp/server.ts`** & **`apps/bridge/src/mcp/stdio-shim.ts`** (Create)
     * **Type / Scope**: Run-Scoped Streamable HTTP MCP Server & Stdio Shim
-    * **Proposed Changes**: 基于 `@modelcontextprotocol/sdk` 底层 `Server` API 暴露 `/mcp/:runId`（校验 `Host: 127.0.0.1:<port>` 且拒绝 `Origin` 头），统一注册内置数据源、量化工具（pre-Zod `resolveReferences`）、`get_evidence`/`list_evidence` 与透传代理工具；`stdio-shim.ts` 通过 `FINBENCH_MCP_URL` 环境变量转发 JSON-RPC 并处理非 200 错误。
+    * **Proposed Changes**: 基于 `@modelcontextprotocol/sdk` 底层 `Server` API 暴露 `/mcp/:runId`（校验 `Host: 127.0.0.1:<port>` 且拒绝 `Origin` 头），统一注册内置数据源、量化工具（pre-Zod `resolveReferences`）、`get_evidence`/`list_evidence` 与透传代理工具；`stdio-shim.ts` 通过 `ANCHOR_MCP_URL` 环境变量转发 JSON-RPC 并处理非 200 错误。
 14. **`apps/bridge/test/mcp-server.test.ts`**, **`apps/bridge/test/passthrough-proxy.test.ts`**, **`apps/bridge/test/repository.test.ts`** (Create)
     * **Type / Scope**: Unit & Integration Tests
     * **Proposed Changes**: 验证自动证据落库与 12 KB 截断、`get_evidence` 切片与非法路径报错、按引用执行 `quant_dcf`/`quant_risk`、Mock `longport-mcp` 写工具在 `tools/list` 不可见且 `tools/call` 被拒、`stdio-shim` 上游报错处理，以及 SQLite 僵尸会话对账。
 
-#### Phase 1.3: `apps/bridge` ACP 温会话运行器与 HTTP/WS 守护进程（验证门禁：`pnpm --filter @finbench/bridge test`）
+#### Phase 1.3: `apps/bridge` ACP 温会话运行器与 HTTP/WS 守护进程（验证门禁：`pnpm --filter @anchor/bridge test`）
 
 15. **`apps/bridge/src/skills/equity-full-analysis.md`**, **`apps/bridge/src/skills/company-snapshot.md`**, **`apps/bridge/src/skills/loader.ts`** (Create)
     * **Type / Scope**: Research Skills & Loader
     * **Proposed Changes**: 使用 `yaml` 解析 Frontmatter，定义单标的顺序分析 SOP（指示 Agent 直接调用内置/代理工具获取 `ev_<8hex>`、量化计算必须传入 `{"ref":"ev_<8hex>"}`、结论按 `[ev_<8hex>]` 标注）。
 16. **`apps/bridge/src/acp/agent-profiles.ts`** & **`apps/bridge/src/acp/permission-gate.ts`** (Create)
     * **Type / Scope**: Agent Profiles & ACP Permission Policy
-    * **Proposed Changes**: 维护 `agy` 与 `codex` 静态配置表（CLI 检测命令、只读参数、限流错误匹配正则）并合并可选 `~/.finbench/agents.json`；`permission-gate.ts` 对 ACP `session/request_permission` 仅放行本地 `/mcp/:runId` 工具，默认拒绝所有原生 `bash`/shell/文件写入请求并记录 `tool.denied`。
+    * **Proposed Changes**: 维护 `agy` 与 `codex` 静态配置表（CLI 检测命令、只读参数、限流错误匹配正则）并合并可选 `~/.anchor/agents.json`；`permission-gate.ts` 对 ACP `session/request_permission` 仅放行本地 `/mcp/:runId` 工具，默认拒绝所有原生 `bash`/shell/文件写入请求并记录 `tool.denied`。
 17. **`apps/bridge/src/acp/session-runner.ts`** & **`apps/bridge/src/orchestrator/run-manager.ts`** (Create)
     * **Type / Scope**: Warm ACP Session Driver & Run Manager
     * **Proposed Changes**: 基于 `@agentclientprotocol/sdk`（`>=2.0.0`）+ `ndJsonStream` 在独立 `0700` 空临时目录启动 ACP 进程（`initialize` 零 `fs`/`terminal` 能力、`session/new` 注入唯一 MCP 端点、`session/prompt`），将原始 `session/update` 映射为 `WorkbenchEvent`；`run-manager.ts` 管理单温会话、10 分钟 / 30 次调用硬上限、detached 进程组 `kill(-pid)` 回收、错误归一，以及限流后切换引擎并注入 <= 4 KB `priorEvidenceManifest` 续跑。
@@ -345,7 +350,7 @@
 
 20. **`apps/web/package.json`**, **`apps/web/tsconfig.json`**, **`apps/web/vite.config.ts`**, **`apps/web/tailwind.config.ts`**, **`apps/web/components.json`**, **`apps/web/index.html`**, **`apps/web/src/index.css`** (Create)
     * **Type / Scope**: Vue 3 + Tailwind + shadcn-vue Build Config
-    * **Proposed Changes**: 配置 Vue 3 + Vite + Tailwind CSS + shadcn-vue，依赖 `@finbench/shared`、`marked`、`dompurify`、`lucide-vue-next`（不引入 Pinia）。
+    * **Proposed Changes**: 配置 Vue 3 + Vite + Tailwind CSS + shadcn-vue，依赖 `@anchor/shared`、`marked`、`dompurify`、`lucide-vue-next`（不引入 Pinia）。
 21. **`apps/web/src/components/ui/`**（`Sheet`, `Collapsible`, `Tabs`, `Card`, `Badge`, `Alert`, `Button`）(Create)
     * **Type / Scope**: shadcn-vue UI Primitives
     * **Proposed Changes**: 通过 `shadcn-vue` CLI 生成基础无障碍 UI 原语。
@@ -354,7 +359,7 @@
     * **Proposed Changes**: 基于 Vue 3 `ref`/`reactive` 管理同源 Cookie REST 请求、WebSocket 断线重连与 `lastSeq` 增量事件回放。
 23. **`apps/web/src/components/OnboardingWizard.vue`**, **`DataSourceSettings.vue`**, **`StageTimeline.vue`**, **`RawTraceDrawer.vue`**, **`ReportReader.vue`**, **`CitationDrawer.vue`**, **`apps/web/src/App.vue`**, **`apps/web/src/main.ts`** (Create)
     * **Type / Scope**: Workbench UI Components
-    * **Proposed Changes**: 实现环境预检、数据源配置（含 Longbridge 只读白名单说明与脱敏展示）、结构化进度时间线、折叠原始 ACP Trace、基于 `@finbench/shared` 的可点击 `[1][2]` 研报阅读器与 `Sheet` 证据抽屉（对所有证据字段做 XSS 转义与 `http:`/`https:` 协议校验）。
+    * **Proposed Changes**: 实现环境预检、数据源配置（含 Longbridge 只读白名单说明与脱敏展示）、结构化进度时间线、折叠原始 ACP Trace、基于 `@anchor/shared` 的可点击 `[1][2]` 研报阅读器与 `Sheet` 证据抽屉（对所有证据字段做 XSS 转义与 `http:`/`https:` 协议校验）。
 24. **`apps/web/src/utils/export-report.ts`** (Create)
     * **Type / Scope**: Self-Contained Report Export Utility
     * **Proposed Changes**: 基于冻结 `ReportBundle` 生成单文件离线 HTML（含 `DOMPurify` 清洗、内嵌样式与完整来源附录）、Markdown 下载与 `@media print` PDF 打印触发。
