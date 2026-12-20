@@ -1,9 +1,14 @@
 <script setup lang="ts">
+import WatchlistPanel from "@/components/WatchlistPanel.vue";
 import Badge from "@/components/ui/Badge.vue";
 import Button from "@/components/ui/Button.vue";
+import type { WatchlistItem } from "@/composables/useWatchlist";
 import { sanitizeDisplayText } from "@/utils/export-report";
+import { formatDateTime } from "@/utils/format";
 import type { ResearchSession, SessionStatus } from "@anchor/shared";
-import { Anchor, Cpu, Plus, RefreshCw, Settings2 } from "lucide-vue-next";
+import dayjs from "dayjs";
+import { Anchor, Cpu, Plus, RefreshCw, Search, Settings2 } from "lucide-vue-next";
+import { computed } from "vue";
 
 interface EnvStatusSummary {
   tone: "ok" | "warn" | "error";
@@ -16,20 +21,56 @@ interface Props {
   activeTurnCount?: number | null;
   envStatus: EnvStatusSummary;
   testIdPrefix?: string;
+  watchlist?: readonly WatchlistItem[];
+  historyGrouping?: "time" | "symbol";
 }
 
 const props = withDefaults(defineProps<Props>(), {
   activeTurnCount: null,
   testIdPrefix: "",
+  watchlist: () => [],
+  historyGrouping: "time",
 });
 
 const emit = defineEmits<{
   newResearch: [];
+  openCommand: [];
+  addSymbol: [];
+  removeSymbol: [symbol: string];
+  researchSymbol: [symbol: string];
+  refreshQuotes: [];
+  updateHistoryGrouping: [grouping: "time" | "symbol"];
   selectSession: [id: string];
   refreshSessions: [];
   openOnboarding: [];
   openDatasourceSettings: [];
 }>();
+
+const grouped = computed(() => {
+  const groups = new Map<string, ResearchSession[]>();
+  const now = dayjs();
+  for (const item of [...props.sessions].sort(
+    (a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt),
+  )) {
+    const date = dayjs(item.updatedAt);
+    const label =
+      props.historyGrouping === "symbol"
+        ? item.ticker?.trim().toUpperCase() || "主题 / 组合研究"
+        : date.isSame(now, "day")
+          ? "今天"
+          : date.isSame(now.subtract(1, "day"), "day")
+            ? "昨天"
+            : date.isAfter(now.subtract(7, "day").endOf("day"))
+              ? "最近 7 天"
+              : date.isValid()
+                ? date.format("YYYY 年 MM 月")
+                : "时间未知";
+    const group = groups.get(label) ?? [];
+    group.push(item);
+    groups.set(label, group);
+  }
+  return [...groups].map(([label, items]) => ({ label, items }));
+});
 
 function testId(name: string): string | undefined {
   return props.testIdPrefix ? `${props.testIdPrefix}-${name}` : name;
@@ -68,18 +109,6 @@ function statusShortLabel(status: SessionStatus): string {
   }
 }
 
-function formatSessionTime(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) {
-    return "";
-  }
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  const hours = String(date.getHours()).padStart(2, "0");
-  const mins = String(date.getMinutes()).padStart(2, "0");
-  return `${month}/${day} ${hours}:${mins}`;
-}
-
 function envDotClass(tone: EnvStatusSummary["tone"]): string {
   switch (tone) {
     case "ok":
@@ -93,34 +122,39 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
 </script>
 
 <template>
-  <div class="flex h-full flex-col">
-    <div class="space-y-3 border-b p-4">
+  <div class="flex min-h-0 flex-1 flex-col">
+    <div class="shrink-0 space-y-2 border-b px-3 pb-3 pt-2">
       <div class="flex items-center gap-2.5">
         <div
-          class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-sm"
+          class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground"
         >
           <Anchor class="h-4 w-4" />
         </div>
         <div class="min-w-0">
-          <p class="text-sm font-semibold tracking-tight text-foreground">Anchor</p>
-          <p class="truncate text-[11px] text-muted-foreground">对话式 AI 投研工作台</p>
+          <p class="text-xl font-semibold tracking-tight text-foreground">Anchor</p>
+          <p class="truncate text-[11px] text-muted-foreground">金融研究工作台</p>
         </div>
       </div>
 
       <Button
         size="sm"
-        class="w-full justify-start gap-2 shadow-sm"
+        class="h-10 w-full justify-start gap-2"
         :data-testid="testId('new-research-btn')"
         @click="emit('newResearch')"
       >
         <Plus class="h-4 w-4" />
         <span>新建研究</span>
       </Button>
+      <Button variant="outline" class="h-9 w-full justify-start gap-2 text-xs" :data-testid="testId('command-open')" @click="emit('openCommand')">
+        <Search class="size-4 text-muted-foreground" /><span>搜索研究</span><kbd class="ml-auto rounded border px-1 text-[10px] text-muted-foreground">⌘ / Ctrl K</kbd>
+      </Button>
     </div>
 
-    <div class="flex min-h-0 flex-1 flex-col px-3 py-3">
+    <div class="min-h-0 flex-1 overflow-y-auto">
+    <WatchlistPanel :items="watchlist" :test-id-prefix="testIdPrefix" @add="emit('addSymbol')" @remove="emit('removeSymbol', $event)" @research="emit('researchSymbol', $event)" @refresh="emit('refreshQuotes')" />
+    <div class="px-3 py-3">
       <div class="mb-2 flex items-center justify-between px-1.5">
-        <span class="text-xs font-medium text-muted-foreground">历史研究</span>
+        <span class="text-xs font-semibold tracking-wide text-muted-foreground">历史研究</span>
         <button
           type="button"
           :data-testid="testId('refresh-sessions-btn')"
@@ -132,9 +166,12 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
         </button>
       </div>
 
+      <div role="group" aria-label="历史分组方式" class="mb-2 flex gap-1 rounded-md border bg-background p-0.5">
+        <button v-for="group in (['time', 'symbol'] as const)" :key="group" type="button" class="flex-1 rounded px-1 py-1 text-[11px]" :class="historyGrouping === group ? 'bg-muted font-semibold text-foreground' : 'text-muted-foreground hover:text-foreground'" :aria-pressed="historyGrouping === group" :data-testid="testId('history-group-' + group)" @click="emit('updateHistoryGrouping', group)">{{ group === 'time' ? '按时间' : '按标的' }}</button>
+      </div>
       <div
         :data-testid="testId('session-list')"
-        class="flex-1 space-y-1 overflow-y-auto pr-0.5"
+        class="space-y-2 pr-0.5"
       >
         <p
           v-if="sessions.length === 0"
@@ -144,15 +181,17 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
           暂无历史研究会话
         </p>
 
+        <section v-for="group in grouped" :key="group.label" class="space-y-0.5">
+        <h3 class="truncate px-2 py-1 text-[10px] font-medium text-muted-foreground">{{ sanitizeDisplayText(group.label) }}</h3>
         <button
-          v-for="item in sessions"
+          v-for="item in group.items"
           :key="item.id"
           type="button"
           :data-testid="testId(`session-item-${item.id}`)"
           class="group flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors"
           :class="
             activeSessionId === item.id
-              ? 'bg-background text-foreground shadow-sm ring-1 ring-border'
+              ? 'bg-card text-primary ring-1 ring-border'
               : 'text-foreground/80 hover:bg-background/70 hover:text-foreground'
           "
           @click="emit('selectSession', item.id)"
@@ -182,18 +221,20 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
                 <template v-if="activeSessionId === item.id && activeTurnCount !== null && activeTurnCount > 0">
                   {{ activeTurnCount }} 轮 ·
                 </template>
-                {{ formatSessionTime(item.updatedAt) }}
+                {{ formatDateTime(item.updatedAt, "MM/DD HH:mm") }}
               </span>
             </div>
           </div>
         </button>
+        </section>
       </div>
     </div>
+    </div>
 
-    <div class="space-y-1.5 border-t p-3">
+    <div class="shrink-0 space-y-1.5 border-t p-3">
       <div
         :data-testid="testId('env-status-pill')"
-        class="flex items-center justify-between gap-1.5 rounded-xl border bg-background px-2.5 py-1.5 shadow-sm"
+        class="flex items-center justify-between gap-1.5 rounded-md border bg-card px-2.5 py-2"
       >
         <button
           type="button"

@@ -2,6 +2,7 @@
 import Badge from "@/components/ui/Badge.vue";
 import Sheet from "@/components/ui/Sheet.vue";
 import { sanitizeDisplayText, sanitizeUrl } from "@/utils/export-report";
+import { formatNumber, isDateOnly, isFiniteNumber } from "@/utils/format";
 import type { CitationSource, EvidenceRecord } from "@anchor/shared";
 import { CalendarClock, Database, ExternalLink, ShieldAlert } from "lucide-vue-next";
 import { computed } from "vue";
@@ -56,6 +57,57 @@ const hasRejectedUrl = computed(() => {
   );
 });
 
+const details = computed(() => {
+  const rows: { key: string; value: string; exact?: string }[] = [];
+  function visit(value: unknown, key: string): void {
+    if (rows.length >= 100) return;
+    if (typeof value === "number" || typeof value === "string")
+      rows.push({ key, value: String(value) });
+    else if (Array.isArray(value)) {
+      for (const [index, item] of value.entries()) visit(item, `${key}[${index}]`);
+    } else if (value && typeof value === "object") {
+      for (const [field, item] of Object.entries(value))
+        visit(item, key ? `${key}.${field}` : field);
+    }
+  }
+  if (props.citation && "rawPayload" in props.citation) {
+    const payload = props.citation.rawPayload;
+    if (
+      props.citation.kind === "compute" &&
+      props.citation.source === "quant:indicators" &&
+      payload &&
+      typeof payload === "object" &&
+      !Array.isArray(payload)
+    ) {
+      const { results, ...rest } = payload as Record<string, unknown>;
+      // The server exposes only the RSI latest observation in this results array.
+      if (Array.isArray(results)) {
+        for (const result of results) {
+          if (result?.name !== "rsi" || !Array.isArray(result.lines)) continue;
+          for (const line of result.lines) {
+            if (
+              typeof line?.column !== "string" ||
+              !/^rsi_[1-9]\d*$/.test(line.column) ||
+              !isFiniteNumber(line.latest?.value) ||
+              typeof line.latest?.date !== "string" ||
+              !isDateOnly(line.latest.date)
+            )
+              continue;
+            rows.push({
+              key: line.column,
+              value: formatNumber(line.latest.value),
+              exact: String(line.latest.value),
+            });
+            rows.push({ key: `${line.column} 观测日期`, value: line.latest.date });
+          }
+        }
+      }
+      visit(rest, "");
+    } else visit(payload, "");
+  }
+  return rows;
+});
+
 const kindLabel = computed(() => {
   if (!props.citation) {
     return "";
@@ -65,6 +117,8 @@ const kindLabel = computed(() => {
       return "量化计算";
     case "data_gap":
       return "数据缺口";
+    case "agent_report":
+      return "专家报告";
     default:
       return "原始数据";
   }
@@ -77,7 +131,7 @@ const kindLabel = computed(() => {
     side="right"
     :title="safeTitle"
     description="冻结证据元数据与安全链接核验"
-    class="overflow-y-auto sm:max-w-md"
+    class="overflow-y-auto break-words sm:max-w-md"
     @update:open="emit('update:open', $event)"
   >
     <div v-if="citation" data-testid="citation-drawer" class="space-y-4">
@@ -125,6 +179,16 @@ const kindLabel = computed(() => {
         </p>
       </div>
 
+      <details class="rounded-md border p-3 text-sm" open>
+        <summary class="cursor-pointer font-medium">冻结数值（安全投影）</summary>
+        <dl v-if="details.length" data-testid="citation-values" class="mt-2 space-y-1">
+          <div v-for="row in details" :key="row.key" class="flex flex-wrap justify-between gap-2 border-b py-1 break-all">
+            <dt>{{ row.key }}</dt><dd class="font-mono" :title="row.exact">{{ row.value }}</dd>
+          </div>
+        </dl>
+        <p v-else class="text-muted-foreground">此来源无可安全展示的结构化数值。</p>
+        <p class="mt-2 text-xs text-muted-foreground">仅展示允许公开的字段与有限样本，非完整原始响应。</p>
+      </details>
       <div class="space-y-1.5" data-testid="citation-url-section">
         <h4 class="text-xs font-medium uppercase tracking-wide text-muted-foreground">原文链接</h4>
         <a

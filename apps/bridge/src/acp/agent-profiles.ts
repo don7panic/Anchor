@@ -1,4 +1,5 @@
-import { constants, accessSync, existsSync, readFileSync, statSync } from "node:fs";
+import { constants, accessSync, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import type { NormalizedErrorCode, PreflightAgent } from "@anchor/shared";
@@ -98,7 +99,6 @@ export const DEFAULT_AGENT_PROFILES: readonly LocalAgentProfile[] = [
     name: "Codex CLI",
     command: "codex-acp",
     args: [],
-    fallbackCommands: ["codex"],
     mcpTransport: "stdio",
     quotaErrorPatterns: [
       "rate\\s*limit",
@@ -393,6 +393,84 @@ function defaultIsExecutable(filePath: string): boolean {
   }
 }
 
+function resolvePathCommand(
+  command: string,
+  pathEnv: string,
+  isExecutable = defaultIsExecutable,
+): string | undefined {
+  const pathDirs = pathEnv
+    .split(delimiter)
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0);
+  return resolveExecutableCommand(command, pathDirs, isExecutable);
+}
+
+/**
+ * Finds the real Codex executable for the ACP adapter without reading any auth
+ * material. ChatGPT Desktop currently ships one outside PATH, while npm
+ * installs may expose a generated hidden shim instead of a `codex` symlink.
+ */
+export function resolveCodexAcpExecutable(): string | undefined {
+  try {
+    const require = createRequire(import.meta.url);
+    const entry = require.resolve("@agentclientprotocol/codex-acp");
+    return defaultIsExecutable(entry) ? entry : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function resolveCodexExecutable(options?: {
+  pathEnv?: string;
+  explicitPath?: string;
+  isExecutable?: (filePath: string) => boolean;
+}): string | undefined {
+  const isExecutable = options?.isExecutable ?? defaultIsExecutable;
+  const explicit = options?.explicitPath ?? process.env.CODEX_PATH;
+  if (explicit !== undefined) {
+    return isExecutable(explicit) ? explicit : undefined;
+  }
+
+  const pathEnv = options?.pathEnv ?? process.env.PATH ?? "";
+  const fromPath = resolvePathCommand("codex", pathEnv, isExecutable);
+  if (fromPath !== undefined) {
+    return fromPath;
+  }
+
+  const pathDirs = pathEnv
+    .split(delimiter)
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0);
+  for (const directory of pathDirs) {
+    try {
+      const generatedShim = readdirSync(directory)
+        .filter((name) => /^\\.codex-[A-Za-z0-9]+$/.test(name))
+        .map((name) => join(directory, name))
+        .find(isExecutable);
+      if (generatedShim !== undefined) {
+        return generatedShim;
+      }
+    } catch {
+      // Ignore inaccessible PATH entries.
+    }
+  }
+
+  const bundledCandidates = [
+    join(
+      homedir(),
+      "Applications",
+      "ChatGPT.app",
+      "Contents",
+      "Resources",
+      "codex-cli",
+      "bin",
+      "codex",
+    ),
+    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+  ];
+  return bundledCandidates.find(isExecutable);
+}
+
 function resolveExecutableCommand(
   command: string,
   pathDirs: readonly string[],
@@ -426,11 +504,22 @@ export function detectAvailableAgents(options?: DetectAvailableAgentsOptions): D
   const isExecutable = options?.isExecutable ?? defaultIsExecutable;
 
   return profiles.map((profile) => {
-    const candidates = [profile.command, ...(profile.fallbackCommands ?? [])];
+    const builtinCodex = profile.id === "codex" && profile.command === "codex-acp";
+    const specialCodexAdapter = builtinCodex ? resolveCodexAcpExecutable() : undefined;
+    const codexAvailable =
+      builtinCodex && resolveCodexExecutable({ pathEnv, isExecutable }) !== undefined;
+    // The runner never falls back to a PATH adapter for this profile.
+    const candidates = builtinCodex ? [] : [profile.command, ...(profile.fallbackCommands ?? [])];
     let matchedCommand: string | undefined;
     let resolvedPath: string | undefined;
 
+    if (specialCodexAdapter !== undefined) {
+      matchedCommand = profile.command;
+      resolvedPath = specialCodexAdapter;
+    }
+
     for (const candidate of candidates) {
+      if (resolvedPath !== undefined) break;
       const found = resolveExecutableCommand(candidate, pathDirs, isExecutable);
       if (found !== undefined) {
         matchedCommand = candidate;
@@ -442,7 +531,7 @@ export function detectAvailableAgents(options?: DetectAvailableAgentsOptions): D
     const detected: DetectedAgent = {
       id: profile.id,
       name: profile.name,
-      available: resolvedPath !== undefined,
+      available: resolvedPath !== undefined && (!builtinCodex || codexAvailable),
       command: matchedCommand ?? profile.command,
       resolvedCommand: resolvedPath ?? profile.command,
       args: [...profile.args],

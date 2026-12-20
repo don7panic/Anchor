@@ -257,11 +257,19 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
 
     // Toggle Plan mode and select Codex engine
     await wrapper.find('[data-testid="mode-toggle-plan"]').trigger("click");
-    await wrapper.find('[data-testid="research-agent-select"]').setValue("codex");
+    await wrapper
+      .find('[data-testid="research-agent-select"]')
+      .trigger("keydown", { key: "ArrowDown" });
+    await nextTick();
+    const codex = Array.from(document.querySelectorAll('[role="option"]')).find((option) =>
+      option.textContent?.includes("Codex"),
+    );
+    expect(codex).toBeDefined();
+    codex?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await vi.waitFor(() => expect(wrapper.props("agentId")).toBe("codex"));
     await nextTick();
 
     const agentSelectText = wrapper.find('[data-testid="research-agent-select"]').text();
-    expect(agentSelectText).toContain("Antigravity");
     expect(agentSelectText).toContain("Codex");
 
     // Shift+Enter should NOT submit; plain Enter submits
@@ -357,7 +365,7 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
     const viewBtn = completedCard.find('[data-testid="view-specialist-report-btn"]');
     expect(viewBtn.exists()).toBe(true);
     expect(viewBtn.text()).toContain("查看专家报告");
-    expect(viewBtn.text()).toContain("ev_abcd1234");
+    expect(viewBtn.text()).not.toContain("ev_abcd1234");
     await viewBtn.trigger("click");
     expect(viewCalls.length).toBe(1);
     expect(viewCalls[0]?.evidenceId).toBe("ev_abcd1234");
@@ -378,7 +386,188 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
     });
     mountedWrappers.push(failedCard);
     expect(failedCard.find('[data-testid="specialist-status-badge"]').text()).toBe("失败");
-    expect(failedCard.find('[data-testid="specialist-error"]').text()).toContain("数据源超时");
+    expect(failedCard.find('[data-testid="specialist-error"]').text()).toContain("详情见 Trace");
+  });
+
+  it("shows actual catalog labels and zero-tool follow-up reuse without changing the report", async () => {
+    const evidence = makeEvidence({});
+    const report: ReportBundle = {
+      schemaVersion: 1,
+      sessionId: evidence.sessionId,
+      title: "Original",
+      markdown: "Result [ev_11111111]",
+      frozenEvidence: [evidence],
+      audit: { validCitations: [evidence.evidenceId], missingCitations: [], unusedEvidenceIds: [] },
+      generatedAt: evidence.createdAt,
+    };
+    const wrapper = mount(ConversationTurn, {
+      props: {
+        turn: makeTurn({
+          turnIndex: 2,
+          status: "COMPLETED",
+          agentId: "codex",
+          actualConfig: { modelId: "actual", effortId: "medium" },
+          report,
+        }),
+        catalog: {
+          model: {
+            id: "model",
+            name: "Model",
+            currentValue: "actual",
+            options: [{ value: "actual", name: "Actual label" }],
+          },
+          effort: {
+            id: "effort",
+            name: "Effort",
+            currentValue: "medium",
+            options: [{ value: "medium", name: "Medium" }],
+          },
+        },
+      },
+    });
+    mountedWrappers.push(wrapper);
+    expect(wrapper.get('[data-testid="turn-actual-config"]').text()).toBe("Actual label · Medium");
+    expect(wrapper.get('[data-testid="turn-process-toggle"]').text()).not.toContain(
+      "已调用 0 次工具",
+    );
+    const base = {
+      sessionId: evidence.sessionId,
+      turnId: wrapper.props().turn.id,
+      timestamp: report.generatedAt,
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+    };
+    await wrapper.setProps({
+      events: [
+        { ...base, seq: 1, type: "session.state", status: "RUNNING" },
+        { ...base, seq: 2, type: "run.completed", bundle: report },
+      ],
+    });
+    expect(wrapper.get('[data-testid="turn-process-toggle"]').text()).toContain(
+      "已调用 0 次工具 · 本轮新增 0 条证据 · 复用 1 条引用证据",
+    );
+    expect(report.title).toBe("Original");
+  });
+
+  it("counts idempotent re-fetches as reuse across turns in live and replay, including legacy evidence", async () => {
+    const evidence = makeEvidence({});
+    const fresh = makeEvidence({ evidenceId: "ev_22222222" });
+    const report: ReportBundle = {
+      schemaVersion: 1,
+      sessionId: evidence.sessionId,
+      markdown: "[ev_11111111] [ev_22222222]",
+      frozenEvidence: [evidence, fresh],
+      audit: {
+        validCitations: [evidence.evidenceId, fresh.evidenceId],
+        missingCitations: [],
+        unusedEvidenceIds: [],
+      },
+    };
+    const turn = makeTurn({ id: "turn_2", turnIndex: 2 });
+    const base = {
+      sessionId: turn.sessionId,
+      timestamp: evidence.createdAt,
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+    };
+    const recorded = (record: EvidenceRecord, seq: number, turnId?: string): WorkbenchEvent => ({
+      ...base,
+      seq,
+      ...(turnId ? { turnId } : {}),
+      type: "evidence.recorded",
+      evidenceId: record.evidenceId,
+      kind: record.kind,
+      title: record.title,
+      source: record.source,
+      asOf: record.asOf,
+      summary: record.summary,
+    });
+    const prior = recorded(evidence, 1); // Legacy no turnId.
+    const start: WorkbenchEvent = {
+      ...base,
+      seq: 2,
+      turnId: turn.id,
+      type: "session.state",
+      status: "RUNNING",
+    };
+    const repeat = recorded(evidence, 3, turn.id);
+    const newRecord = recorded(fresh, 4, turn.id);
+    const done: WorkbenchEvent = {
+      ...base,
+      seq: 5,
+      turnId: turn.id,
+      type: "run.completed",
+      bundle: report,
+    };
+    const wrapper = mount(ConversationTurn, { props: { turn, events: [prior, start, repeat] } });
+    mountedWrappers.push(wrapper);
+    const summary = () => wrapper.get('[data-testid="turn-process-toggle"]').text();
+    expect(summary()).toContain("本轮新增 0 条证据");
+    expect(wrapper.get('[data-testid="timeline-evidence-count"]').text()).toBe("0 条证据");
+    await wrapper.setProps({ events: [prior, start, repeat, newRecord] });
+    expect(summary()).toContain("本轮新增 1 条证据");
+    expect(wrapper.get('[data-testid="timeline-evidence-count"]').text()).toBe("1 条证据");
+    await wrapper.setProps({
+      turn: { ...turn, status: "COMPLETED", report },
+      events: [done, newRecord, repeat, start, prior, repeat],
+    });
+    expect(summary()).toContain("本轮新增 1 条证据 · 复用 1 条引用证据");
+    expect(wrapper.get('[data-testid="report-reader"]').text()).toContain("本轮新增 1 条");
+    const previous = makeTurn({
+      status: "COMPLETED",
+      report: { ...report, frozenEvidence: [evidence] },
+    });
+    await wrapper.setProps({
+      events: [start, repeat, newRecord, done],
+      sessionTurns: [previous, turn],
+    });
+    expect(summary()).toContain("本轮新增 1 条证据 · 复用 1 条引用证据");
+  });
+
+  it("counts correlated tool calls once, without guessing historical call identities", async () => {
+    const base = {
+      sessionId: "sess_conv_1",
+      turnId: "turn_1",
+      timestamp: "2026-12-19T10:00:01Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "tool.called" as const,
+      toolName: "yahoo_quote",
+    };
+    const starts: WorkbenchEvent[] = [
+      { ...base, seq: 1, callId: "a", status: "started" },
+      { ...base, seq: 2, callId: "b", status: "started" },
+    ];
+    const finished: WorkbenchEvent[] = [
+      ...starts,
+      { ...base, seq: 3, callId: "b", status: "failed" },
+      { ...base, seq: 4, callId: "a", status: "succeeded" },
+    ];
+    const wrapper = mount(ConversationTurn, {
+      props: { turn: makeTurn({ status: "RUNNING" }), events: starts },
+    });
+    mountedWrappers.push(wrapper);
+    const summary = () => wrapper.get('[data-testid="turn-process-toggle"]').text();
+    const rows = () => wrapper.findAll('[data-testid^="tool-call-item-"]');
+    expect(summary()).toContain("已调用 2 次工具");
+    expect(rows()).toHaveLength(2);
+    expect(rows().every((row) => row.text().includes("执行中"))).toBe(true);
+    await wrapper.setProps({ events: finished });
+    expect(summary()).toContain("已调用 2 次工具");
+    expect(rows()).toHaveLength(2);
+    expect(rows()[0]?.text()).toContain("已完成");
+    expect(rows()[1]?.text()).toContain("失败");
+    await wrapper.setProps({
+      events: [
+        ...finished,
+        { ...base, seq: 5, status: "started" },
+        { ...base, seq: 6, status: "succeeded" },
+      ],
+    });
+    expect(summary()).toContain("调用次数无法精确统计");
+    expect(wrapper.get('[data-testid="timeline-tool-calls"]').text()).toContain(
+      "调用次数无法精确统计",
+    );
+    expect(rows()).toHaveLength(4);
+    expect(rows()[2]?.text()).toContain("结果未知");
+    expect(rows()[2]?.text()).not.toContain("执行中");
   });
 
   it("TC-P2-WEB-03: ConversationTurn expands process while running, auto-collapses on completion, and renders Plan execute button", async () => {
@@ -422,6 +611,21 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
         type: "tool.called",
         toolName: "yahoo_quote",
         status: "succeeded",
+      },
+      {
+        seq: 2,
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        sessionId: "sess_conv_1",
+        turnId: "turn_plan_1",
+        timestamp: "2026-12-19T10:00:02Z",
+        type: "specialist.status",
+        subRunId: "sub_eq",
+        agent: "equity",
+        label: "权益基本面研究",
+        brief: "核查营收增速",
+        status: "completed",
+        evidenceId: "ev_99998888",
+        durationMs: 900,
       },
     ];
 
@@ -500,6 +704,214 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
     expect(executedPlans[0]?.id).toBe("turn_plan_1");
   });
 
+  it("shows actual configuration immediately for first turn, retry and cross-engine resume", async () => {
+    class StubSocket implements BridgeWebSocket {
+      readyState = 1;
+      send(): void {}
+      close(): void {}
+    }
+    const session = {
+      id: "sess_conv_1",
+      title: "Research",
+      ticker: null,
+      status: "RUNNING",
+      preferredAgent: "codex",
+      createdAt: "2026-12-19T10:00:00Z",
+      updatedAt: "2026-12-19T10:00:00Z",
+    } as const;
+    const base = {
+      sessionId: session.id,
+      timestamp: session.createdAt,
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+    } as const;
+    let attempt = 0;
+    const requests: unknown[] = [];
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/auth/session") return new Response(null, { status: 204 });
+      const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+      if (url.endsWith("/api/preflight"))
+        return json({
+          preference: { agentId: "codex" },
+          agents: [
+            { id: "codex", name: "Codex", command: "codex", available: true },
+            { id: "agy", name: "Antigravity", command: "agy", enabled: false, available: true },
+          ],
+          datasources: {
+            yahoo: true,
+            secEdgar: { configured: true, userAgentSet: true },
+            longport: { configured: false },
+          },
+        });
+      if (url.endsWith("/api/skills")) return json({ skills: [] });
+      if (url.endsWith("/api/sessions") && init?.method === "POST") return json({ session }); // legacy response fallback
+      if (url.endsWith("/api/sessions")) return json({ sessions: [] });
+      if (url.endsWith("/resume")) {
+        requests.push(JSON.parse(String(init?.body)));
+        attempt++;
+        const turn = makeTurn({
+          id: attempt === 1 ? "turn_1" : "turn_2",
+          turnIndex: attempt === 1 ? 1 : 2,
+          agentId: "codex",
+        });
+        client.ingestEvents([
+          { ...base, turnId: turn.id, seq: attempt * 10, type: "session.state", status: "RUNNING" },
+          {
+            ...base,
+            turnId: turn.id,
+            seq: attempt * 10 + 1,
+            type: "config.confirmed",
+            modelId: `actual-${attempt}`,
+            effortId: "medium",
+          },
+        ]);
+        return json({ session, turn });
+      }
+      return json({});
+    });
+    const client = useBridgeClient({
+      fetchImpl,
+      WebSocketImpl: StubSocket as unknown as WebSocketConstructor,
+      autoReconnect: false,
+    });
+    const wrapper = mount(App);
+    mountedWrappers.push(wrapper);
+    await vi.waitFor(() => expect(client.preflight.value).not.toBeNull());
+    await client.createSession({ prompt: "research", agentId: "codex" });
+    client.ingestEvents([
+      {
+        ...base,
+        turnId: "turn_1",
+        seq: 1,
+        type: "config.confirmed",
+        modelId: "first",
+        effortId: "medium",
+      },
+    ]);
+    await nextTick();
+    expect(wrapper.find('[data-testid="conversation-turn-1"]').text()).toContain("first · medium");
+    client.ingestEvents([
+      { ...base, turnId: "turn_1", seq: 2, type: "session.state", status: "FAILED" },
+    ]);
+    await nextTick();
+    expect(wrapper.find('[data-testid="resume-agent-select"]').text()).not.toContain("Antigravity");
+    await wrapper.find('[data-testid="resume-switch-agent-btn"]').trigger("click");
+    await vi.waitFor(() =>
+      expect(wrapper.find('[data-testid="conversation-turn-1"]').text()).toContain(
+        "actual-1 · medium",
+      ),
+    );
+    expect(requests[0]).toEqual({ agentId: "codex" });
+    // Simulate switching from an older agy turn to Codex (new turn ID).
+    await client.resumeSession(session.id, "codex");
+    await nextTick();
+    expect(wrapper.find('[data-testid="conversation-turn-2"]').text()).toContain(
+      "actual-2 · medium",
+    );
+    client.ingestEvents([
+      { ...base, turnId: "turn_2", seq: 22, type: "session.state", status: "RUNNING" },
+      {
+        ...base,
+        turnId: "turn_2",
+        seq: 23,
+        type: "config.confirmed",
+        modelId: "specialist",
+        subRunId: "sub",
+      },
+    ]);
+    await nextTick();
+    expect(wrapper.find('[data-testid="conversation-turn-2"]').text()).toContain(
+      "模型未记录/待确认",
+    );
+  });
+
+  it("keeps the last rapid model choice and restores its saved preference on remount", async () => {
+    class StubSocket implements BridgeWebSocket {
+      readyState = 1;
+      send(): void {}
+      close(): void {}
+    }
+    let preference = { agentId: "codex", modelId: "a", effortId: "medium" };
+    const saves: (typeof preference)[] = [];
+    const catalog = (modelId: string) => ({
+      model: {
+        id: "model",
+        category: "model",
+        currentValue: modelId,
+        options: ["a", "b", "c"].map((value) => ({ value, name: value })),
+      },
+      effort: {
+        id: "effort",
+        category: "thought_level",
+        currentValue: "medium",
+        options: [{ value: "medium", name: "Medium" }],
+      },
+    });
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/auth/session") return new Response(null, { status: 204 });
+      const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+      if (url.endsWith("/api/preflight"))
+        return json({
+          preference,
+          agents: [
+            { id: "codex", name: "Codex", command: "codex-acp", available: true },
+            { id: "agy", name: "Antigravity", command: "agy", enabled: false, available: true },
+          ],
+          datasources: {
+            yahoo: true,
+            secEdgar: { configured: true, userAgentSet: true },
+            longport: { configured: false },
+          },
+        });
+      if (url.endsWith("/api/model-catalog")) {
+        const { modelId } = JSON.parse(String(init?.body));
+        return json(catalog(modelId ?? "a"));
+      }
+      if (url.endsWith("/api/research-preference")) {
+        preference = JSON.parse(String(init?.body));
+        saves.push(preference);
+        return json(preference);
+      }
+      if (url.endsWith("/api/skills")) return json({ skills: [] });
+      if (url.endsWith("/api/sessions")) return json({ sessions: [] });
+      return json({});
+    });
+    const setup = () => {
+      useBridgeClient({
+        fetchImpl,
+        WebSocketImpl: StubSocket as unknown as WebSocketConstructor,
+        autoReconnect: false,
+      });
+      return mount(App);
+    };
+    const wrapper = setup();
+    mountedWrappers.push(wrapper);
+    const select = () => wrapper.get<HTMLButtonElement>('[data-testid="research-model-select"]');
+    await vi.waitFor(() => expect(select().element.disabled).toBe(false));
+    const component = wrapper.getComponent({ name: "ModelSelector" });
+    component.vm.$emit("model", "b");
+    component.vm.$emit("model", "c");
+    await vi.waitFor(() => expect(preference.modelId).toBe("c"));
+    expect(saves.map((p) => p.modelId)).not.toContain("b");
+    expect(select().attributes("data-value")).toBe("c");
+    wrapper.unmount();
+    mountedWrappers.pop();
+    resetBridgeClient();
+    const reloaded = setup();
+    mountedWrappers.push(reloaded);
+    await vi.waitFor(() =>
+      expect(
+        reloaded
+          .get<HTMLButtonElement>('[data-testid="research-model-select"]')
+          .attributes("data-value"),
+      ).toBe("c"),
+    );
+    expect(reloaded.find('[data-testid="research-agent-select"]').text()).not.toContain(
+      "Antigravity",
+    );
+  });
+
   it("App.vue full multi-turn conversational flow: '/' skill, Plan -> Execute Plan -> Specialist report & CitationDrawer, no protocol jargon", async () => {
     class StubSocket implements BridgeWebSocket {
       readyState = 1;
@@ -510,13 +922,16 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
     const requests: Array<{ url: string; method: string; body?: string }> = [];
     const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (url === "/auth/session") return new Response(null, { status: 204 });
       const method = init?.method ?? "GET";
       const bodyText = typeof init?.body === "string" ? init.body : undefined;
       requests.push({ url, method, ...(bodyText !== undefined ? { body: bodyText } : {}) });
 
+      if (url.endsWith("/api/research-preference")) return new Response(bodyText, { status: 200 });
       if (url.endsWith("/api/preflight")) {
         return new Response(
           JSON.stringify({
+            preference: { agentId: "agy" },
             agents: [
               { id: "agy", name: "Antigravity", available: true, command: "agy" },
               { id: "codex", name: "Codex", available: true, command: "codex" },

@@ -144,7 +144,7 @@ function printHelp(): void {
       `  --port <port>       Loopback port on 127.0.0.1 (default: ${DEFAULT_BRIDGE_PORT}, 0 for random)`,
       "  --db <path>         SQLite database file path (default: ~/.anchor/anchor.db)",
       "  --web-dist <path>   Static frontend dist directory (default: apps/web/dist if present)",
-      "  --no-open           Do not open the Bootstrap URL in the default browser",
+      "  --no-open           Do not open the workbench URL in the default browser",
       "  -h, --help          Show this help message",
       "",
     ].join("\n"),
@@ -166,7 +166,6 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   });
 
   process.stdout.write(`Anchor Bridge listening on ${bridge.baseUrl}\n`);
-  process.stdout.write(`One-time Bootstrap URL: ${bridge.bootstrapUrl}\n`);
   if (bridge.reconciledCount > 0) {
     process.stdout.write(
       `Reconciled ${bridge.reconciledCount} interrupted session(s) from previous run.\n`,
@@ -174,7 +173,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
   }
 
   if (!options.noOpen) {
-    openBrowserUrl(bridge.bootstrapUrl);
+    openBrowserUrl(bridge.baseUrl);
   }
 
   let shuttingDown = false;

@@ -12,25 +12,28 @@ interface Props {
   preflight: PreflightResponse | null;
   loading?: boolean;
   error?: string | null;
-  authRequired?: boolean;
+  connectionError?: string | null;
 }
 
 const props = withDefaults(defineProps<Props>(), {
   open: false,
   loading: false,
   error: null,
-  authRequired: false,
+  connectionError: null,
 });
 
 const emit = defineEmits<{
   "update:open": [value: boolean];
   refresh: [];
+  toggleEngine: [id: string, enabled: boolean];
   openDatasourceSettings: [];
   continueToWorkbench: [];
 }>();
 
 const availableAgentCount = computed(
-  () => props.preflight?.agents.filter((agent) => agent.available).length ?? 0,
+  () =>
+    props.preflight?.agents.filter((agent) => agent.available && agent.enabled !== false).length ??
+    0,
 );
 
 const secUserAgentReady = computed(
@@ -54,11 +57,11 @@ function handleClose(): void {
   >
     <div data-testid="onboarding-wizard" class="space-y-5">
       <Alert
-        v-if="authRequired"
+        v-if="connectionError"
         variant="destructive"
-        data-testid="onboarding-auth-alert"
-        title="未完成本地安全连接"
-        description="当前未完成本地安全连接，请复制终端启动时输出的专属链接在浏览器打开，然后点击“重新检测”。"
+        data-testid="onboarding-connection-alert"
+        title="本地连接异常"
+        :description="connectionError"
       />
 
       <Alert
@@ -113,6 +116,10 @@ function handleClose(): void {
             >
               {{ agent.available ? "就绪" : "不可用" }}
             </Badge>
+            <label v-if="agent.id === 'agy' || agent.id === 'codex'" class="flex items-center gap-1 text-xs">
+              <input type="checkbox" :checked="agent.enabled !== false" @change="emit('toggleEngine', agent.id, ($event.target as HTMLInputElement).checked)" />
+              {{ agent.enabled === false ? '已停用' : '已启用' }}
+            </label>
           </div>
         </div>
 

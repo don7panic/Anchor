@@ -1,4 +1,5 @@
 import YahooFinance from "yahoo-finance2";
+import { ExtendedCookieJar } from "yahoo-finance2/lib/cookieJar";
 import { DataSourceError } from "./sec-edgar.js";
 
 export { DataSourceError };
@@ -25,6 +26,9 @@ export interface YahooRawQuote {
   currency?: string | undefined;
   regularMarketChangePercent?: number | undefined;
   marketCap?: number | undefined;
+  trailingPE?: number | undefined;
+  fiftyTwoWeekLow?: number | undefined;
+  fiftyTwoWeekHigh?: number | undefined;
   regularMarketTime?: Date | string | number | undefined;
 }
 
@@ -49,8 +53,21 @@ export interface YahooRawChartResult {
   quotes: YahooRawChartQuote[];
 }
 
+interface YahooRequestOptions {
+  fetchOptions: { signal: AbortSignal };
+}
+
 export interface YahooFinanceClient {
-  quote(symbol: string): Promise<YahooRawQuote>;
+  quote(
+    symbol: string,
+    options?: Record<string, never>,
+    requestOptions?: YahooRequestOptions,
+  ): Promise<YahooRawQuote>;
+  search?(
+    query: string,
+    options: { quotesCount: number; newsCount: number },
+    requestOptions: YahooRequestOptions,
+  ): Promise<{ quotes: unknown[] }>;
   chart(
     symbol: string,
     options: {
@@ -64,6 +81,7 @@ export interface YahooFinanceClient {
 export interface YahooProviderOptions {
   client?: YahooFinanceClient | undefined;
   now?: (() => Date) | undefined;
+  signal?: AbortSignal | undefined;
 }
 
 export interface YahooPriceHistoryOptions extends YahooProviderOptions {
@@ -79,6 +97,11 @@ export interface YahooQuoteResult {
   currency: string | null;
   changePercent: number | null;
   marketCap: number | null;
+  trailingPE?: number;
+  fiftyTwoWeekLow?: number;
+  fiftyTwoWeekHigh?: number;
+  marketTimeKnown: boolean;
+  marketSymbolKnown: boolean;
   asOf: string;
   sourceUrl: string;
 }
@@ -95,15 +118,23 @@ export interface YahooPriceHistoryResult {
   lows: (number | null)[];
   volumes: (number | null)[];
   perYear: 252;
+  marketTimeKnown: boolean;
+  marketSymbolKnown: boolean;
   asOf: string;
   sourceUrl: string;
 }
 
 let defaultClient: YahooFinanceClient | undefined;
 
+function createYahooClient(): YahooFinanceClient {
+  // The library's default jar is shared across instances. Crumb acquisition is
+  // keyed by jar, so each independently cancellable request needs its own jar.
+  return new YahooFinance({ cookieJar: new ExtendedCookieJar() }) as unknown as YahooFinanceClient;
+}
+
 function getDefaultClient(): YahooFinanceClient {
   if (!defaultClient) {
-    defaultClient = new YahooFinance() as unknown as YahooFinanceClient;
+    defaultClient = createYahooClient();
   }
   return defaultClient;
 }
@@ -124,7 +155,7 @@ function toFiniteNumberOrNull(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function toIsoTimestamp(value: Date | string | number | undefined, fallback: Date): string {
+function toIsoTimestamp(value: Date | string | number | undefined): string | undefined {
   if (value instanceof Date && Number.isFinite(value.getTime())) {
     return value.toISOString();
   }
@@ -134,7 +165,7 @@ function toIsoTimestamp(value: Date | string | number | undefined, fallback: Dat
       return parsed.toISOString();
     }
   }
-  return fallback.toISOString();
+  return undefined;
 }
 
 function toIsoDate(value: Date | string | number): string | null {
@@ -220,12 +251,14 @@ export async function fetchYahooQuote(
   options: YahooProviderOptions = {},
 ): Promise<YahooQuoteResult> {
   const normalizedTicker = normalizeTicker(ticker);
-  const client = options.client ?? getDefaultClient();
+  const client = options.client ?? (options.signal ? createYahooClient() : getDefaultClient());
   const now = options.now ?? (() => new Date());
 
   let raw: YahooRawQuote;
   try {
-    raw = await client.quote(normalizedTicker);
+    raw = options.signal
+      ? await client.quote(normalizedTicker, {}, { fetchOptions: { signal: options.signal } })
+      : await client.quote(normalizedTicker);
   } catch (error) {
     throw wrapYahooError(error, normalizedTicker, "实时报价");
   }
@@ -239,17 +272,50 @@ export async function fetchYahooQuote(
     });
   }
 
+  const marketTime = toIsoTimestamp(raw.regularMarketTime);
   return {
     ticker: raw.symbol?.trim().toUpperCase() || normalizedTicker,
+    marketSymbolKnown: Boolean(raw.symbol?.trim()),
     shortName: typeof raw.shortName === "string" && raw.shortName.length > 0 ? raw.shortName : null,
     longName: typeof raw.longName === "string" && raw.longName.length > 0 ? raw.longName : null,
     price,
     currency: typeof raw.currency === "string" && raw.currency.length > 0 ? raw.currency : null,
     changePercent: toFiniteNumberOrNull(raw.regularMarketChangePercent),
     marketCap: toFiniteNumberOrNull(raw.marketCap),
-    asOf: toIsoTimestamp(raw.regularMarketTime, now()),
+    asOf: marketTime ?? now().toISOString(),
+    marketTimeKnown: marketTime !== undefined,
+    ...(toFiniteNumberOrNull(raw.trailingPE) !== null
+      ? { trailingPE: raw.trailingPE as number }
+      : {}),
+    ...(toFiniteNumberOrNull(raw.fiftyTwoWeekLow) !== null
+      ? { fiftyTwoWeekLow: raw.fiftyTwoWeekLow as number }
+      : {}),
+    ...(toFiniteNumberOrNull(raw.fiftyTwoWeekHigh) !== null
+      ? { fiftyTwoWeekHigh: raw.fiftyTwoWeekHigh as number }
+      : {}),
     sourceUrl: `https://finance.yahoo.com/quote/${encodeURIComponent(normalizedTicker)}`,
   };
+}
+
+/** Search with a request-scoped auth jar, independent of formal research and other reads. */
+export async function searchYahooSymbols(
+  query: string,
+  signal: AbortSignal,
+  client = createYahooClient(),
+): Promise<unknown[]> {
+  try {
+    if (!client.search) throw new Error("Search unavailable");
+    const result = await client.search(
+      query,
+      { quotesCount: 12, newsCount: 0 },
+      {
+        fetchOptions: { signal },
+      },
+    );
+    return result.quotes;
+  } catch (error) {
+    throw wrapYahooError(error, query, "标的检索");
+  }
 }
 
 export async function fetchYahooPriceHistory(
@@ -334,8 +400,10 @@ export async function fetchYahooPriceHistory(
       ? raw.meta.currency
       : null;
 
+  const marketTime = toIsoTimestamp(raw.meta?.regularMarketTime);
   return {
     ticker: resolvedTicker,
+    marketSymbolKnown: Boolean(raw.meta?.symbol?.trim()),
     range,
     interval,
     currency,
@@ -346,7 +414,8 @@ export async function fetchYahooPriceHistory(
     lows,
     volumes,
     perYear: 252,
-    asOf: toIsoTimestamp(raw.meta?.regularMarketTime, period2),
+    asOf: marketTime ?? period2.toISOString(),
+    marketTimeKnown: marketTime !== undefined,
     sourceUrl: `https://finance.yahoo.com/quote/${encodeURIComponent(normalizedTicker)}/history`,
   };
 }

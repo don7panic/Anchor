@@ -11,6 +11,7 @@ import {
   type YahooFinanceClient,
   fetchYahooPriceHistory,
   fetchYahooQuote,
+  searchYahooSymbols,
 } from "../src/mcp/providers/yahoo.js";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -36,6 +37,28 @@ function makeChartQuotes(count: number, startIso = "2025-01-01") {
 }
 
 describe("providers/yahoo", () => {
+  it("limits symbol search and forwards cancellation to Yahoo market requests", async () => {
+    const signal = new AbortController().signal;
+    const quotes = [{ symbol: "AAPL", isYahooFinance: true }];
+    const client: YahooFinanceClient = {
+      search: vi.fn().mockResolvedValue({ quotes }),
+      quote: vi.fn().mockResolvedValue({
+        symbol: "AAPL",
+        currency: "USD",
+        regularMarketPrice: 12,
+        regularMarketTime: new Date("2026-12-18T21:00:00Z"),
+      }),
+      chart: vi.fn(),
+    };
+    expect(await searchYahooSymbols("Apple", signal, client)).toEqual(quotes);
+    expect(client.search).toHaveBeenCalledWith(
+      "Apple",
+      { quotesCount: 12, newsCount: 0 },
+      { fetchOptions: { signal } },
+    );
+    await fetchYahooQuote("AAPL", { client, signal });
+    expect(client.quote).toHaveBeenCalledWith("AAPL", {}, { fetchOptions: { signal } });
+  });
   it("fetches and normalizes quote fields", async () => {
     const mockClient: YahooFinanceClient = {
       quote: vi.fn().mockResolvedValue({
@@ -55,6 +78,8 @@ describe("providers/yahoo", () => {
     expect(mockClient.quote).toHaveBeenCalledWith("AAPL");
     expect(result).toEqual({
       ticker: "AAPL",
+      marketSymbolKnown: true,
+      marketTimeKnown: true,
       shortName: "Apple Inc.",
       longName: "Apple Inc.",
       price: 225.4,
@@ -66,6 +91,24 @@ describe("providers/yahoo", () => {
     });
   });
 
+  it("records explicit market identity and timestamp confirmation, including absent provider fields", async () => {
+    const client: YahooFinanceClient = {
+      quote: vi.fn().mockResolvedValue({ regularMarketPrice: 123, currency: "USD" }),
+      chart: vi.fn().mockResolvedValue({ quotes: makeChartQuotes(2), meta: { currency: "USD" } }),
+    };
+    const now = () => new Date("2026-12-19T12:00:00Z");
+    expect(await fetchYahooQuote("AAPL", { client, now })).toMatchObject({
+      ticker: "AAPL",
+      asOf: now().toISOString(),
+      marketSymbolKnown: false,
+      marketTimeKnown: false,
+    });
+    expect(await fetchYahooPriceHistory("AAPL", { client, now })).toMatchObject({
+      ticker: "AAPL",
+      marketSymbolKnown: false,
+      marketTimeKnown: false,
+    });
+  });
   it("fetches price history strictly aligned with compute/series and compute/risk", async () => {
     const validQuotes = makeChartQuotes(30);
     const duplicateQuote = validQuotes[2];
@@ -117,6 +160,7 @@ describe("providers/yahoo", () => {
       interval: "1d",
     });
     expect(history.ticker).toBe("AAPL");
+    expect(history).toMatchObject({ marketSymbolKnown: true, marketTimeKnown: true });
     expect(history.perYear).toBe(252);
     expect(history.dates).toHaveLength(30);
     expect(history.closes).toHaveLength(30);

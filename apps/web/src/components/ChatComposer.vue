@@ -3,6 +3,14 @@ import SkillSlashPopover from "@/components/SkillSlashPopover.vue";
 import Alert from "@/components/ui/Alert.vue";
 import Badge from "@/components/ui/Badge.vue";
 import Button from "@/components/ui/Button.vue";
+import { Input } from "@/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import type { ResearchMode, SkillSummary } from "@anchor/shared";
 import { Cpu, ListChecks, Send, Slash, Sparkles, Square, X, Zap } from "lucide-vue-next";
 import { computed, ref } from "vue";
@@ -26,6 +34,7 @@ interface Props {
   skillId?: string | null;
   mode?: ResearchMode;
   agentId?: string;
+  configLabel?: string | undefined;
   ticker?: string;
   skills?: readonly SkillSummary[];
   agentOptions?: readonly EngineOption[];
@@ -89,7 +98,23 @@ const BUILTIN_SKILL_IDS = [
   "thesis-review",
 ] as const;
 
-const LEGACY_SKILL_LABELS: Record<string, string> = {
+const SKILL_LABELS: Record<string, string> = {
+  "company-snapshot": "公司速览",
+  "earnings-preview": "财报前瞻",
+  "earnings-review": "财报复盘",
+  "filing-review": "监管文件分析",
+  "full-analysis": "全面研究",
+  "dcf-valuation": "DCF 估值",
+  "relative-valuation": "相对估值",
+  "scenario-analysis": "情景分析",
+  "macro-outlook": "宏观展望",
+  "market-brief": "市场简报",
+  "performance-comparison": "表现对比",
+  "sector-review": "行业研究",
+  "technical-analysis": "技术分析",
+  "portfolio-review": "组合分析",
+  "risk-assessment": "风险评估",
+  "thesis-review": "投资逻辑复核",
   "equity-full-analysis": "深度基本面与估值",
 };
 
@@ -109,14 +134,14 @@ const localError = ref<string | null>(null);
 const selectSkillOptions = computed(() => {
   const fromProps = props.skills.map((skill) => ({
     id: skill.id,
-    label: skill.name,
+    label: SKILL_LABELS[skill.id] ?? skill.name,
   }));
   const base =
     fromProps.length > 0
       ? fromProps
       : BUILTIN_SKILL_IDS.map((id) => ({
           id,
-          label: id,
+          label: SKILL_LABELS[id] ?? id,
         }));
   const seen = new Set(base.map((item) => item.id));
   if (!seen.has("equity-full-analysis")) {
@@ -135,7 +160,7 @@ const activeSkillSummary = computed(() => {
   }
   return {
     id: props.skillId,
-    name: LEGACY_SKILL_LABELS[props.skillId] ?? props.skillId,
+    name: SKILL_LABELS[props.skillId] ?? props.skillId,
   };
 });
 
@@ -227,15 +252,8 @@ function handleHiddenSkillChange(event: Event): void {
   emit("update:skillId", value.length > 0 ? value : null);
 }
 
-function handleAgentChange(event: Event): void {
-  emit("update:agentId", (event.target as HTMLSelectElement).value);
-}
-
-function handleTickerInput(event: Event): void {
-  emit("update:ticker", (event.target as HTMLInputElement).value);
-}
-
 function handleKeydown(event: KeyboardEvent): void {
+  if (event.isComposing) return;
   if (slashOpen.value) {
     if (event.key === "ArrowDown") {
       event.preventDefault();
@@ -316,7 +334,7 @@ defineExpose({
 
     <form
       data-testid="new-research-form"
-      class="rounded-2xl border bg-card shadow-sm transition-all focus-within:border-primary/40 focus-within:ring-2 focus-within:ring-ring/20"
+      class="rounded-xl border border-input bg-card shadow-sm transition-all focus-within:border-primary/40 focus-within:ring-2 focus-within:ring-ring/20"
       @submit.prevent="handleSubmit"
     >
       <Alert
@@ -358,10 +376,10 @@ defineExpose({
         :value="modelValue"
         data-testid="research-prompt-input"
         aria-label="研究问题"
-        rows="3"
+        :rows="popoverPlacement === 'top' ? 2 : 3"
         :disabled="disabled"
         :placeholder="placeholder"
-        class="w-full resize-none rounded-t-2xl border-0 bg-transparent px-4 pb-2.5 pt-3.5 text-sm leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none disabled:opacity-60"
+        class="min-h-16 w-full resize-none rounded-t-xl border-0 bg-transparent px-4 pb-3 pt-4 text-base leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none disabled:opacity-60"
         @input="handleTextareaInput"
         @keydown="handleKeydown"
       />
@@ -381,7 +399,7 @@ defineExpose({
       </select>
 
       <div
-        class="flex flex-wrap items-center justify-between gap-2 rounded-b-2xl border-t bg-muted/20 px-3 py-2"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-b-xl border-t bg-muted/30 px-3 py-2"
       >
         <div class="flex flex-wrap items-center gap-1.5">
           <Button
@@ -434,34 +452,35 @@ defineExpose({
             </button>
           </div>
 
-          <div class="inline-flex items-center gap-1 rounded-lg border bg-background px-2">
-            <Cpu class="h-3 w-3 text-muted-foreground" />
-            <select
-              :value="agentId"
-              data-testid="research-agent-select"
-              aria-label="AI 引擎"
-              class="h-7 bg-transparent text-[11px] font-medium text-foreground focus:outline-none"
-              @change="handleAgentChange"
-            >
-              <option v-for="opt in agentOptions" :key="opt.id" :value="opt.id">
-                {{ formatEngineLabel(opt) }}
-              </option>
-            </select>
-          </div>
-
-          <input
+          <Input
             v-if="showTickerInput"
-            :value="ticker"
+            :model-value="ticker"
             data-testid="research-ticker-input"
             aria-label="标的代号（可选）"
             type="text"
             placeholder="标的 (如 AAPL)"
             class="h-7 w-24 rounded-lg border border-input bg-background px-2 text-[11px] uppercase placeholder:normal-case placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring sm:w-28"
-            @input="handleTickerInput"
+            @update:model-value="emit('update:ticker', String($event))"
           />
+
+          <details class="max-w-full" data-testid="advanced-research-settings">
+            <summary class="cursor-pointer text-xs text-muted-foreground">高级设置 · {{ configLabel ?? agentId }}</summary>
+            <div class="flex flex-wrap items-center gap-2 py-2">
+          <div class="inline-flex items-center gap-1 rounded-lg border bg-background px-2">
+            <Cpu class="h-3 w-3 text-muted-foreground" />
+            <Select :model-value="agentId" @update:model-value="emit('update:agentId', String($event))">
+              <SelectTrigger data-testid="research-agent-select" aria-label="AI 引擎" class="h-8 w-36 border-0 bg-transparent px-1 text-xs"><SelectValue placeholder="选择引擎" /></SelectTrigger>
+              <SelectContent><SelectItem v-for="opt in agentOptions" :key="opt.id" :value="opt.id">{{ formatEngineLabel(opt) }}</SelectItem></SelectContent>
+            </Select>
+          </div>
+
+          <slot name="engine-config" />
+
+            </div>
+          </details>
         </div>
 
-        <div class="flex items-center gap-1.5">
+        <div class="ml-auto flex items-center gap-1.5">
           <Button
             v-if="isRunning"
             type="button"
@@ -480,7 +499,7 @@ defineExpose({
             size="sm"
             data-testid="start-research-btn"
             :disabled="isRunning || submitting || disabled || !canSubmit"
-            class="h-7 gap-1 rounded-lg px-3 text-xs"
+            class="h-9 gap-1.5 rounded-md px-4 text-xs"
           >
             <Send class="h-3 w-3" />
             <span>{{ submitting ? "正在启动..." : submitLabel }}</span>

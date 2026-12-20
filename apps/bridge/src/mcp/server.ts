@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import {
   type Server as HttpServer,
   type IncomingMessage,
@@ -84,6 +84,7 @@ export interface McpToolCalledEvent {
   turnId?: string | undefined;
   toolName: string;
   callCount: number;
+  callId: string;
   status: "started" | "succeeded" | "failed";
   durationMs?: number | undefined;
   evidenceId?: string | undefined;
@@ -149,16 +150,19 @@ export interface AnchorMcpHttpServerOptions {
 }
 
 export interface RegisterRunOptions {
+  catalogOnly?: boolean;
   maxToolCalls?: number | undefined;
   allowDelegation?: boolean | undefined;
   turnId?: string | undefined;
 }
 
 interface RunContext {
+  catalogOnly: boolean;
   runId: string;
   sessionId: string;
   turnId?: string | undefined;
   allowDelegation: boolean;
+  toolsListed: boolean;
   toolCallCount: number;
   maxToolCalls: number;
 }
@@ -535,7 +539,9 @@ export class AnchorMcpHttpServer {
       runId,
       sessionId,
       ...(options?.turnId !== undefined ? { turnId: options.turnId } : {}),
+      catalogOnly: options?.catalogOnly ?? false,
       allowDelegation: options?.allowDelegation ?? true,
+      toolsListed: false,
       toolCallCount: 0,
       maxToolCalls: options?.maxToolCalls ?? this.defaultMaxToolCalls,
     });
@@ -555,6 +561,11 @@ export class AnchorMcpHttpServer {
   /** Returns the number of `tools/call` invocations recorded for a `runId`. */
   getToolCallCount(runId: string): number {
     return this.runs.get(runId)?.toolCallCount ?? 0;
+  }
+
+  /** Confirms the run-specific tool catalogue was actually requested. */
+  hasListedTools(runId: string): boolean {
+    return this.runs.get(runId)?.toolsListed === true;
   }
 
   /** Returns the full local endpoint URL for a `runId` when listening standalone. */
@@ -773,6 +784,10 @@ export class AnchorMcpHttpServer {
     );
 
     server.setRequestHandler(ListToolsRequestSchema, async () => {
+      if (run.catalogOnly) {
+        run.toolsListed = true;
+        return { tools: [] };
+      }
       const tools: Array<Record<string, unknown>> = BUILTIN_TOOLS.map((tool) => ({ ...tool }));
       if (run.allowDelegation) {
         tools.push({ ...RUN_AGENT_TOOL_DEFINITION });
@@ -783,11 +798,15 @@ export class AnchorMcpHttpServer {
           tools.push({ ...upstreamTool });
         }
       }
+      run.toolsListed = true;
       return { tools };
     });
 
     server.setRequestHandler(CallToolRequestSchema, async (request) => {
+      if (run.catalogOnly) return textResult({ error: "Catalog probe forbids tools/call" }, true);
       const toolName = request.params.name;
+      // Independent of the secret MCP run URL and the quota counter (including rejected attempts).
+      const callId = randomUUID();
       const rawArgs = isPlainRecord(request.params.arguments) ? request.params.arguments : {};
 
       if (run.toolCallCount >= run.maxToolCalls) {
@@ -798,6 +817,7 @@ export class AnchorMcpHttpServer {
           ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
           toolName,
           callCount: run.toolCallCount,
+          callId,
           status: "failed",
           error: limitMessage,
         });
@@ -819,6 +839,7 @@ export class AnchorMcpHttpServer {
         ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
         toolName,
         callCount,
+        callId,
         status: "started",
       });
 
@@ -830,6 +851,7 @@ export class AnchorMcpHttpServer {
         ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
         toolName,
         callCount,
+        callId,
         status: execution.failed ? "failed" : "succeeded",
         durationMs,
         ...(execution.evidenceId !== undefined ? { evidenceId: execution.evidenceId } : {}),
@@ -1202,10 +1224,14 @@ export class AnchorMcpHttpServer {
     title: string,
     computed: Record<string, unknown>,
     inputEvidenceIds: string[],
+    riskPriceHistoryEvidenceId?: string,
   ): InternalToolExecution {
     const timestamp = this.now();
-    const rawPayload =
-      inputEvidenceIds.length > 0 ? { ...computed, inputEvidenceIds } : { ...computed };
+    const rawPayload = {
+      ...computed,
+      ...(inputEvidenceIds.length > 0 ? { inputEvidenceIds } : {}),
+      ...(riskPriceHistoryEvidenceId ? { riskPriceHistoryEvidenceId } : {}),
+    };
 
     const record = this.options.repository.recordEvidence({
       sessionId: run.sessionId,
@@ -1282,6 +1308,7 @@ export class AnchorMcpHttpServer {
       execution.title,
       execution.computed,
       execution.inputEvidenceIds,
+      execution.riskPriceHistoryEvidenceId,
     );
   }
 

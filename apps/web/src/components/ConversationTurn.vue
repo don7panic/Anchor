@@ -1,33 +1,28 @@
 <script setup lang="ts">
-import RawTraceDrawer from "@/components/RawTraceDrawer.vue";
+import DeepResearchProgress from "@/components/DeepResearchProgress.vue";
 import ReportReader from "@/components/ReportReader.vue";
-import SpecialistActivityCard from "@/components/SpecialistActivityCard.vue";
-import StageTimeline from "@/components/StageTimeline.vue";
 import Badge from "@/components/ui/Badge.vue";
 import Button from "@/components/ui/Button.vue";
-import Collapsible from "@/components/ui/Collapsible.vue";
 import type { SpecialistActivityState, TurnStreamState } from "@/composables/useBridgeClient";
-import { sanitizeDisplayText, sanitizeMarkdownHtml } from "@/utils/export-report";
-import type { CitationSource, EvidenceRecord, SessionTurn, WorkbenchEvent } from "@anchor/shared";
-import {
-  CheckCircle2,
-  ChevronDown,
-  ListChecks,
-  Loader2,
-  PauseCircle,
-  Play,
-  Sparkles,
-  User,
-  Users,
-  XCircle,
-  Zap,
-} from "lucide-vue-next";
-import { computed, ref, watch } from "vue";
+import { turnProgress } from "@/utils/adapters/research-progress";
+import { sanitizeDisplayText } from "@/utils/export-report";
+import { modelConfigLabel } from "@/utils/model-label";
+import type {
+  CitationSource,
+  EvidenceRecord,
+  ModelCatalog,
+  SessionTurn,
+  WorkbenchEvent,
+} from "@anchor/shared";
+import { ListChecks, Play, Sparkles, Terminal, User, Zap } from "lucide-vue-next";
+import { computed } from "vue";
 
 interface Props {
   turn: SessionTurn;
+  catalog?: ModelCatalog | null;
   stream?: TurnStreamState | undefined;
   events?: readonly WorkbenchEvent[];
+  sessionTurns?: readonly SessionTurn[];
   ticker?: string | null;
   processEvidenceCount?: number | null;
   isLatestTurn?: boolean;
@@ -37,6 +32,7 @@ interface Props {
 const props = withDefaults(defineProps<Props>(), {
   stream: undefined,
   events: () => [],
+  sessionTurns: () => [],
   ticker: null,
   processEvidenceCount: null,
   isLatestTurn: false,
@@ -51,81 +47,10 @@ const emit = defineEmits<{
   executePlan: [turn: SessionTurn];
 }>();
 
-const processOpen = ref(props.turn.status !== "COMPLETED");
-
-watch(
-  () => props.turn.status,
-  (nextStatus, prevStatus) => {
-    if (nextStatus === "COMPLETED" && prevStatus !== "COMPLETED") {
-      processOpen.value = false;
-    } else if (nextStatus !== "COMPLETED" && prevStatus === "COMPLETED") {
-      processOpen.value = true;
-    }
-  },
-);
-
-const specialistRuns = computed<SpecialistActivityState[]>(
-  () => props.stream?.specialistRuns ?? [],
-);
-
-const toolCallCount = computed(() => {
-  if (props.stream) {
-    return props.stream.toolCalls.length;
-  }
-  return props.events.filter((ev) => ev.type === "tool.called").length;
-});
-
-const turnEvidenceCount = computed(() => {
-  const ids = new Set<string>();
-  for (const ev of props.events) {
-    if (ev.type === "evidence.recorded") {
-      ids.add(ev.evidenceId);
-    } else if (ev.type === "tool.called" && ev.evidenceId) {
-      ids.add(ev.evidenceId);
-    } else if (ev.type === "specialist.status" && ev.evidenceId) {
-      ids.add(ev.evidenceId);
-    }
-  }
-  if (props.turn.report) {
-    for (const item of props.turn.report.frozenEvidence) {
-      ids.add(item.evidenceId);
-    }
-  }
-  if (ids.size === 0 && props.processEvidenceCount !== null) {
-    return props.processEvidenceCount;
-  }
-  return ids.size;
-});
-
-const processSummaryText = computed(() => {
-  const parts: string[] = [];
-  if (toolCallCount.value > 0) {
-    parts.push(`已调用 ${toolCallCount.value} 次工具`);
-  }
-  if (specialistRuns.value.length > 0) {
-    parts.push(`${specialistRuns.value.length} 位专家协作`);
-  }
-  if (turnEvidenceCount.value > 0) {
-    parts.push(`${turnEvidenceCount.value} 条证据`);
-  }
-  if (parts.length === 0) {
-    return props.turn.status === "RUNNING" ? "正在启动本地 AI 研究引擎..." : "研究过程与事件明细";
-  }
-  return parts.join(" · ");
-});
+const progress = computed(() => turnProgress(props.turn, props.events, props.sessionTurns));
+const turnEvidenceCount = computed(() => progress.value.newEvidence.length);
 
 const safePrompt = computed(() => sanitizeDisplayText(props.turn.prompt));
-
-const rawTraceText = computed(() => props.stream?.rawTrace ?? "");
-const thoughtTraceText = computed(() => props.stream?.thoughtTrace ?? "");
-
-const sanitizedFallbackHtml = computed(() => {
-  const raw = rawTraceText.value.trim();
-  if (!raw) {
-    return "";
-  }
-  return sanitizeMarkdownHtml(raw);
-});
 
 const showExecutePlanBar = computed(
   () => props.turn.mode === "plan" && props.turn.status === "COMPLETED" && props.isLatestTurn,
@@ -133,7 +58,7 @@ const showExecutePlanBar = computed(
 
 function handleSpecialistViewEvidence(
   evidenceId: string,
-  specialist: SpecialistActivityState,
+  specialist?: SpecialistActivityState,
 ): void {
   emit("selectEvidence", evidenceId, specialist);
 }
@@ -152,6 +77,9 @@ function handleSpecialistViewEvidence(
     >
       <div class="max-w-2xl space-y-2 rounded-2xl border bg-muted/40 px-4 py-3 text-sm shadow-sm">
         <div class="flex flex-wrap items-center justify-end gap-1.5">
+          <Badge v-if="turn.agentId === 'codex'" variant="outline" data-testid="turn-actual-config">
+            {{ modelConfigLabel(catalog, turn.actualConfig?.modelId, turn.actualConfig?.effortId) }}
+          </Badge>
           <Badge
             variant="outline"
             data-testid="turn-mode-badge"
@@ -183,98 +111,18 @@ function handleSpecialistViewEvidence(
       </div>
     </div>
 
-    <div
-      data-testid="turn-process-panel"
-      class="rounded-2xl border bg-card/60 px-4 py-2.5 shadow-sm"
-    >
-      <Collapsible v-model:open="processOpen">
-        <template #trigger="{ open: triggerOpen }">
-          <div
-            data-testid="turn-process-toggle"
-            class="flex w-full items-center justify-between gap-2 py-0.5 text-xs"
-          >
-            <div class="flex min-w-0 items-center gap-2">
-              <Loader2
-                v-if="turn.status === 'RUNNING'"
-                class="h-3.5 w-3.5 shrink-0 animate-spin text-primary"
-              />
-              <CheckCircle2
-                v-else-if="turn.status === 'COMPLETED'"
-                class="h-3.5 w-3.5 shrink-0 text-emerald-600"
-              />
-              <PauseCircle
-                v-else-if="turn.status === 'PAUSED_QUOTA' || turn.status === 'INTERRUPTED'"
-                class="h-3.5 w-3.5 shrink-0 text-amber-600"
-              />
-              <XCircle v-else class="h-3.5 w-3.5 shrink-0 text-destructive" />
+    <DeepResearchProgress
+      :turn="turn"
+      :events="events"
+      :session-turns="sessionTurns"
+      :stream="stream"
+      @select-evidence="handleSpecialistViewEvidence"
+    />
 
-              <span class="font-medium text-foreground">
-                {{ turn.status === "RUNNING" ? "研究进行中" : "研究过程与专家协作" }}
-              </span>
-              <span class="truncate text-muted-foreground">{{ processSummaryText }}</span>
-            </div>
-
-            <div class="flex shrink-0 items-center gap-2">
-              <Badge variant="outline" class="px-1.5 py-0 text-[10px] font-normal">
-                {{ sanitizeDisplayText(turn.agentId) }}
-              </Badge>
-              <ChevronDown
-                class="h-3.5 w-3.5 text-muted-foreground transition-transform duration-200"
-                :class="{ 'rotate-180': triggerOpen }"
-              />
-            </div>
-          </div>
-        </template>
-
-        <div v-if="processOpen" data-testid="turn-process-body" class="space-y-4 pb-2 pt-3">
-          <div
-            v-if="specialistRuns.length > 0"
-            data-testid="turn-specialists-grid"
-            class="space-y-2"
-          >
-            <div class="flex items-center justify-between px-1 text-xs font-medium text-muted-foreground">
-              <span class="flex items-center gap-1.5">
-                <Users class="h-3.5 w-3.5 text-primary" />
-                <span>多专家并行协作 ({{ specialistRuns.length }})</span>
-              </span>
-            </div>
-
-            <div class="grid gap-2.5 sm:grid-cols-2">
-              <SpecialistActivityCard
-                v-for="item in specialistRuns"
-                :key="item.subRunId"
-                :specialist="item"
-                @view-evidence="handleSpecialistViewEvidence"
-              />
-            </div>
-          </div>
-
-          <StageTimeline
-            :events="events"
-            :session-status="turn.status"
-            :run-error="stream?.runError ?? null"
-            @select-evidence="id => emit('selectEvidence', id)"
-          />
-
-          <section
-            v-if="turn.status === 'RUNNING' && rawTraceText.trim().length > 0"
-            data-testid="live-stream-preview"
-            class="space-y-2 rounded-xl border bg-muted/15 p-3.5"
-          >
-            <p class="text-xs font-medium text-muted-foreground">AI 实时研究草稿</p>
-            <div class="max-h-72 overflow-y-auto whitespace-pre-wrap text-sm leading-relaxed text-foreground/90">
-              {{ rawTraceText }}
-            </div>
-          </section>
-
-          <RawTraceDrawer
-            :raw-trace="rawTraceText"
-            :thought-trace="thoughtTraceText"
-            :events="events"
-            :default-open="false"
-          />
-        </div>
-      </Collapsible>
+    <div v-if="!turn.report && (turn.status === 'FAILED' || turn.status === 'PAUSED_QUOTA' || turn.status === 'INTERRUPTED')" class="flex justify-end print:hidden">
+      <Button variant="ghost" size="sm" data-testid="turn-trace-btn" :aria-label="'查看第 ' + turn.turnIndex + ' 轮 Trace'" class="h-8 gap-1.5 text-xs text-muted-foreground" @click="emit('openProcess', turn.id)">
+        <Terminal class="h-3.5 w-3.5" /> Trace
+      </Button>
     </div>
 
     <div
@@ -284,7 +132,10 @@ function handleSpecialistViewEvidence(
     >
       <ReportReader
         :bundle="turn.report"
+        :plan="turn.mode === 'plan'"
         :ticker="ticker"
+        :portfolio="turn.skillId === 'portfolio-review'"
+        :specialists="progress.specialists"
         :agent-id="turn.agentId"
         :process-evidence-count="turnEvidenceCount"
         :denied-count="stream?.deniedTools.length ?? 0"
@@ -292,27 +143,6 @@ function handleSpecialistViewEvidence(
         @select-unused-evidence="emit('selectUnusedEvidence', $event)"
         @open-process="emit('openProcess', turn.id)"
       />
-    </div>
-
-    <div
-      v-else-if="turn.status === 'COMPLETED' && sanitizedFallbackHtml"
-      data-testid="turn-fallback-markdown"
-      class="space-y-4 rounded-2xl border bg-background p-5 shadow-sm"
-    >
-      <article
-        class="prose prose-sm max-w-none text-sm leading-relaxed text-foreground/95"
-        v-html="sanitizedFallbackHtml"
-      />
-      <div class="flex justify-end border-t pt-3">
-        <Button
-          variant="outline"
-          size="sm"
-          data-testid="open-process-drawer-btn"
-          @click="emit('openProcess', turn.id)"
-        >
-          研究过程与证据 ({{ turnEvidenceCount }})
-        </Button>
-      </div>
     </div>
 
     <div
@@ -329,7 +159,7 @@ function handleSpecialistViewEvidence(
         data-testid="open-process-drawer-btn"
         @click="emit('openProcess', turn.id)"
       >
-        研究过程与证据 ({{ turnEvidenceCount }})
+        查看 Trace
       </Button>
     </div>
 

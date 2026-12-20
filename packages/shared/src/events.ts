@@ -74,6 +74,7 @@ export const evidenceRecordedEventSchema = workbenchEventEnvelopeSchema.extend({
   asOf: z.string().min(1),
   summary: z.string(),
   url: z.string().nullable().optional(),
+  rawPayload: z.unknown().optional(),
 });
 export type EvidenceRecordedEvent = z.infer<typeof evidenceRecordedEventSchema>;
 
@@ -114,7 +115,16 @@ export const specialistStatusEventSchema = workbenchEventEnvelopeSchema.extend({
 });
 export type SpecialistStatusEvent = z.infer<typeof specialistStatusEventSchema>;
 
+export const configConfirmedEventSchema = workbenchEventEnvelopeSchema.extend({
+  type: z.literal("config.confirmed"),
+  turnId: z.string().min(1),
+  modelId: z.string().optional(),
+  effortId: z.string().optional(),
+  mode: z.string().optional(),
+  subRunId: z.string().optional(),
+});
 export const workbenchEventSchema = z.discriminatedUnion("type", [
+  configConfirmedEventSchema,
   sessionStateEventSchema,
   toolCalledEventSchema,
   toolDeniedEventSchema,

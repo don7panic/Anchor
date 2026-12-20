@@ -49,6 +49,7 @@ describe("SQLite schema & AnchorRepository (TC-DB-01..04)", () => {
         [
           "evidence_records",
           "event_log",
+          "product_settings",
           "report_snapshots",
           "research_sessions",
           "session_turns",
@@ -548,7 +549,7 @@ describe("SQLite schema & AnchorRepository (TC-DB-01..04)", () => {
     // Open with v2 initDatabase -> triggers lossless v1 -> v2 migration
     const repo = new AnchorRepository(dbPath);
     try {
-      expect(repo.db.pragma("user_version", { simple: true })).toBe(2);
+      expect(repo.db.pragma("user_version", { simple: true })).toBe(SCHEMA_USER_VERSION);
       expect(repo.db.pragma("foreign_keys", { simple: true })).toBe(1);
       expect(repo.db.pragma("journal_mode", { simple: true })).toBe("wal");
       expect(repo.db.pragma("busy_timeout", { simple: true })).toBe(5000);
@@ -598,7 +599,7 @@ describe("SQLite schema & AnchorRepository (TC-DB-01..04)", () => {
     // Re-opening already-migrated v2 DB must be idempotent with no data loss
     const repo2 = new AnchorRepository(dbPath);
     try {
-      expect(repo2.db.pragma("user_version", { simple: true })).toBe(2);
+      expect(repo2.db.pragma("user_version", { simple: true })).toBe(SCHEMA_USER_VERSION);
       expect(repo2.listEvidence("legacy-s1")).toHaveLength(2);
       expect(repo2.listTurns("legacy-s1")).toHaveLength(1);
     } finally {

@@ -137,6 +137,9 @@ describe("AnchorHttpWsServer security & integration (TC-SEC-02, TC-SEC-04)", () 
   beforeEach(() => {
     tempDir = mkdtempSync(path.join(tmpdir(), "anchor-http-ws-test-"));
     dbPath = path.join(tempDir, "anchor.db");
+    const repo = new AnchorRepository(dbPath);
+    repo.setEngineEnabled("agy", true);
+    repo.db.close();
     credentialsPath = path.join(tempDir, "credentials.json");
     webDistDir = path.join(tempDir, "web-dist");
     mkdirSync(path.join(webDistDir, "assets"), { recursive: true });
@@ -155,6 +158,86 @@ describe("AnchorHttpWsServer security & integration (TC-SEC-02, TC-SEC-04)", () 
       bridge = undefined;
     }
     rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("A03-A04: establishes sessions only from same-origin POST and isolates two ports", async () => {
+    bridge = await startAnchorBridge({ port: 0, dbPath, credentialsPath, webDistDir });
+    const first = bridge;
+    const second = await startAnchorBridge({
+      port: 0,
+      dbPath: ":memory:",
+      credentialsPath,
+      webDistDir,
+    });
+    try {
+      const request = (headers: Record<string, string>, method = "POST") =>
+        rawHttpRequest({
+          port: first.port,
+          path: "/auth/session",
+          method,
+          headers,
+        });
+      const origin = { Origin: first.baseUrl };
+      for (const headers of [
+        {},
+        { Origin: "null" },
+        { Origin: "https://evil.example" },
+        { Origin: second.baseUrl },
+        { ...origin, Host: "evil.example" },
+        { ...origin, "Sec-Fetch-Site": "same-site" },
+        { ...origin, "Sec-Fetch-Site": "cross-site" },
+        { ...origin, "Sec-Fetch-Mode": "navigate" },
+        { ...origin, "Sec-Fetch-Dest": "document" },
+        { ...origin, "Sec-Fetch-User": "?1" },
+      ]) {
+        const rejected = await request(headers);
+        expect(rejected.statusCode).toBe(403);
+        expect(rejected.headers["set-cookie"]).toBeUndefined();
+      }
+      for (const method of ["GET", "HEAD", "OPTIONS", "PUT"]) {
+        const rejected = await request(origin, method);
+        expect(rejected.statusCode).toBe(405);
+        expect(rejected.headers["set-cookie"]).toBeUndefined();
+      }
+      const accepted = await request({
+        ...origin,
+        "Sec-Fetch-Site": "same-origin",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Dest": "empty",
+      });
+      expect(accepted.statusCode).toBe(204);
+      expect(accepted.body).toBe("");
+      expect(accepted.headers["cache-control"]).toBe("no-store");
+      expect(accepted.headers["set-cookie"]?.[0]).toContain("HttpOnly; SameSite=Strict; Path=/");
+      const firstCookie = extractCookiePair(accepted.headers["set-cookie"]);
+      expect(extractCookiePair((await request(origin)).headers["set-cookie"])).toBe(firstCookie);
+      const other = await rawHttpRequest({
+        port: second.port,
+        path: "/auth/session",
+        method: "POST",
+        headers: { Origin: second.baseUrl },
+      });
+      expect(other.statusCode).toBe(204);
+      const secondCookie = extractCookiePair(other.headers["set-cookie"]);
+      expect(firstCookie.split("=")[0]).not.toBe(secondCookie.split("=")[0]);
+      const wrong = await rawHttpRequest({
+        port: second.port,
+        path: "/api/sessions",
+        headers: { Cookie: firstCookie },
+      });
+      expect(wrong.statusCode).toBe(401);
+      expect(wrong.headers["x-anchor-auth"]).toBe("session-required");
+      for (const instance of [first, second]) {
+        const response = await rawHttpRequest({
+          port: instance.port,
+          path: "/api/sessions",
+          headers: { Cookie: [firstCookie, secondCookie].join("; ") },
+        });
+        expect(response.statusCode).toBe(200);
+      }
+    } finally {
+      await second.close();
+    }
   });
 
   it("TC-SEC-04: enforces 127.0.0.1 loopback, one-time Bootstrap Cookie, and Host/Origin anti-hijacking", async () => {
@@ -210,7 +293,7 @@ describe("AnchorHttpWsServer security & integration (TC-SEC-02, TC-SEC-04)", () 
       ? bootstrapRes.headers["set-cookie"][0]
       : bootstrapRes.headers["set-cookie"];
     expect(rawSetCookie).toBeDefined();
-    expect(rawSetCookie).toContain("anchor_sid=");
+    expect(rawSetCookie).toContain(`anchor_sid_${bridge.port}=`);
     expect(rawSetCookie).toContain("HttpOnly");
     expect(rawSetCookie).toContain("SameSite=Strict");
     expect(rawSetCookie).toContain("Path=/");
@@ -517,7 +600,23 @@ describe("AnchorHttpWsServer security & integration (TC-SEC-02, TC-SEC-04)", () 
               stream: "message",
               text: "Drafting AAPL analysis...",
             });
-            return { finalMessage: "# AAPL Snapshot\n\nSolid cash flow." };
+            const sessionId =
+              bridge.repository.listSessions().find((item) => item.status === "RUNNING")?.id ??
+              "missing-fixture-session";
+            const record = bridge.repository.recordEvidence({
+              sessionId,
+              kind: "data",
+              source: "yahoo:quote",
+              title: "Fixture quote",
+              asOf: "2026-01-01",
+              summary: "Fixture",
+              rawPayload: { price: 100 },
+              createdAt: "2026-01-01",
+            });
+            return {
+              stopReason: "end_turn",
+              finalMessage: `# AAPL Snapshot\n\nSolid cash flow. [${record.evidenceId}]`,
+            };
           }
           await new Promise<void>((resolve) => {
             releaseSecondRun = resolve;
@@ -793,7 +892,10 @@ describe("AnchorHttpWsServer security & integration (TC-SEC-02, TC-SEC-04)", () 
         async run(prompt: string): Promise<AcpRunResult> {
           capturedPrompts.push(prompt);
           if (current === 1) {
-            return { finalMessage: "# Research Plan\n\n1. Pull AAPL filings.\n2. Run DCF." };
+            return {
+              stopReason: "end_turn",
+              finalMessage: "# Research Plan\n\n1. Pull AAPL filings.\n2. Run DCF.",
+            };
           }
           await new Promise<void>((resolve) => {
             releaseTurn2 = resolve;
@@ -801,7 +903,23 @@ describe("AnchorHttpWsServer security & integration (TC-SEC-02, TC-SEC-04)", () 
           if (cancelled) {
             return { finalMessage: "" };
           }
-          return { finalMessage: "# AAPL DCF Report\n\nValuation complete." };
+          const sessionId =
+            bridge.repository.listSessions().find((item) => item.status === "RUNNING")?.id ??
+            "missing-fixture-session";
+          const record = bridge.repository.recordEvidence({
+            sessionId,
+            kind: "data",
+            source: "yahoo:quote",
+            title: "Fixture quote",
+            asOf: "2026-01-01",
+            summary: "Fixture",
+            rawPayload: { price: 100 },
+            createdAt: "2026-01-01",
+          });
+          return {
+            stopReason: "end_turn",
+            finalMessage: `# AAPL DCF Report\n\nValuation complete. [${record.evidenceId}]`,
+          };
         },
         async terminate(): Promise<void> {
           cancelled = true;

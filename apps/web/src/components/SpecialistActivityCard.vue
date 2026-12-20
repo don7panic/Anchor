@@ -2,7 +2,7 @@
 import Badge from "@/components/ui/Badge.vue";
 import Button from "@/components/ui/Button.vue";
 import type { SpecialistActivityState } from "@/composables/useBridgeClient";
-import { sanitizeDisplayText } from "@/utils/export-report";
+import { formatDuration } from "@/utils/format";
 import type { SpecialistRole, SpecialistStatus } from "@anchor/shared";
 import {
   BarChart3,
@@ -80,17 +80,8 @@ const formattedDuration = computed<string | null>(() => {
   if (ms === undefined) {
     return null;
   }
-  if (ms < 1000) {
-    return `${Math.round(ms)} ms`;
-  }
-  return `${(ms / 1000).toFixed(1)} s`;
+  return formatDuration(ms);
 });
-
-const safeLabel = computed(() => sanitizeDisplayText(props.specialist.label));
-const safeBrief = computed(() => sanitizeDisplayText(props.specialist.brief));
-const safeError = computed(() =>
-  props.specialist.error ? sanitizeDisplayText(props.specialist.error) : "",
-);
 </script>
 
 <template>
@@ -113,12 +104,6 @@ const safeError = computed(() =>
             <ShieldAlert v-else class="h-3 w-3" />
             <span>{{ roleMeta.tag }}</span>
           </span>
-          <span
-            v-if="safeLabel && safeLabel !== roleMeta.tag"
-            class="truncate text-[11px] font-medium text-foreground/80"
-          >
-            {{ safeLabel }}
-          </span>
         </div>
 
         <Badge
@@ -140,19 +125,11 @@ const safeError = computed(() =>
       </div>
 
       <p
-        v-if="safeBrief"
-        data-testid="specialist-brief"
-        class="line-clamp-3 text-[11px] leading-relaxed text-muted-foreground"
-      >
-        {{ safeBrief }}
-      </p>
-
-      <p
-        v-if="specialist.status === 'failed' && safeError"
+        v-if="specialist.status === 'failed'"
         data-testid="specialist-error"
         class="rounded-md bg-destructive/10 px-2 py-1 text-[11px] text-destructive"
       >
-        {{ safeError }}
+        专家任务未完成，详情见 Trace。
       </p>
     </div>
 
@@ -171,7 +148,6 @@ const safeError = computed(() =>
       >
         <FileText class="h-3 w-3 text-primary" />
         <span>查看专家报告</span>
-        <code class="font-mono text-[10px] text-muted-foreground">{{ specialist.evidenceId }}</code>
       </Button>
     </div>
   </article>

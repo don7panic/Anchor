@@ -6,6 +6,8 @@ import type {
   RunErrorState,
   ToolCallProgressItem,
 } from "@/composables/useBridgeClient";
+import { researchProgress } from "@/utils/adapters/research-progress";
+import { formatDuration } from "@/utils/format";
 import type { SessionStatus, WorkbenchEvent } from "@anchor/shared";
 import {
   Activity,
@@ -24,6 +26,8 @@ interface Props {
   events: readonly WorkbenchEvent[];
   sessionStatus: SessionStatus;
   runError?: RunErrorState | null;
+  newEvidenceCount?: number | undefined;
+  trace?: boolean;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -51,62 +55,17 @@ function toolDisplayLabel(toolName: string): string {
     return TOOL_DISPLAY_LABELS[toolName];
   }
   if (toolName.startsWith("longport_")) {
-    return `Longbridge 只读查询 (${toolName.slice("longport_".length)})`;
+    return "Longbridge 只读查询";
   }
   return "执行数据源或计算调用";
 }
 
-const toolCallItems = computed<ToolCallProgressItem[]>(() => {
-  const items: ToolCallProgressItem[] = [];
-  const indexByCallId = new Map<string, number>();
-
-  for (const event of props.events) {
-    if (event.type !== "tool.called") {
-      continue;
-    }
-    const nextItem: ToolCallProgressItem = {
-      seq: event.seq,
-      toolName: event.toolName,
-      status: event.status ?? "started",
-      timestamp: event.timestamp,
-      ...(event.callId !== undefined ? { callId: event.callId } : {}),
-      ...(event.source !== undefined ? { source: event.source } : {}),
-      ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
-      ...(event.evidenceId !== undefined ? { evidenceId: event.evidenceId } : {}),
-    };
-
-    if (event.callId !== undefined) {
-      const existingIdx = indexByCallId.get(event.callId);
-      if (existingIdx !== undefined) {
-        const existing = items[existingIdx];
-        if (existing) {
-          items[existingIdx] = {
-            ...existing,
-            ...nextItem,
-            ...(nextItem.source === undefined && existing.source !== undefined
-              ? { source: existing.source }
-              : {}),
-            ...(nextItem.durationMs === undefined && existing.durationMs !== undefined
-              ? { durationMs: existing.durationMs }
-              : {}),
-            ...(nextItem.evidenceId === undefined && existing.evidenceId !== undefined
-              ? { evidenceId: existing.evidenceId }
-              : {}),
-          };
-          continue;
-        }
-      }
-      indexByCallId.set(event.callId, items.length);
-    }
-    items.push(nextItem);
-  }
-
-  return items;
-});
+const progress = computed(() => researchProgress(props.events));
+const toolCallItems = computed(() => progress.value.tools);
 
 const deniedAlerts = computed<DeniedToolAlert[]>(() => {
   const alerts: DeniedToolAlert[] = [];
-  for (const event of props.events) {
+  for (const event of progress.value.events) {
     if (event.type === "tool.denied") {
       alerts.push({
         seq: event.seq,
@@ -120,19 +79,9 @@ const deniedAlerts = computed<DeniedToolAlert[]>(() => {
   return alerts;
 });
 
-const recordedEvidenceCount = computed(() => {
-  const ids = new Set<string>();
-  for (const event of props.events) {
-    if (event.type === "evidence.recorded") {
-      ids.add(event.evidenceId);
-    } else if (event.type === "run.completed" && event.bundle) {
-      for (const item of event.bundle.frozenEvidence) {
-        ids.add(item.evidenceId);
-      }
-    }
-  }
-  return ids.size;
-});
+const recordedEvidenceCount = computed(
+  () => props.newEvidenceCount ?? progress.value.evidence.length,
+);
 
 const statusLabel = computed(() => {
   switch (props.sessionStatus) {
@@ -216,8 +165,7 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
       data-testid="timeline-quota-alert"
       title="AI 引擎配额或鉴权受限，已暂停"
       :description="
-        runError?.guidance ??
-        runError?.message ??
+        trace && runError ? [runError.message, runError.guidance].filter(Boolean).join(' · ') : runError?.guidance ??
         '已采集的数据与计算证据已保留在本地账本中，可一键切换另一 AI 引擎从断点继续。'
       "
     >
@@ -227,11 +175,11 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
     </Alert>
 
     <Alert
-      v-else-if="sessionStatus === 'FAILED' && runError"
+      v-else-if="(sessionStatus === 'FAILED' || (trace && sessionStatus === 'INTERRUPTED')) && runError"
       variant="destructive"
       data-testid="timeline-error-alert"
-      :title="`运行异常 (${runError.errorCode})`"
-      :description="runError.guidance ? `${runError.message} — ${runError.guidance}` : runError.message"
+      :title="trace ? runError.errorCode : '研究未完成'"
+      :description="trace ? [runError.message, runError.guidance].filter(Boolean).join(' · ') : runError.guidance || '请稍后重试，或切换其他 AI 引擎继续研究。'"
     />
 
     <div
@@ -252,18 +200,24 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
         </template>
         <template #description>
           <p class="text-xs">
-            已拦截未授权调用
-            <code class="rounded bg-destructive/15 px-1 py-0.5 font-mono">{{ denied.toolName }}</code>
-            ：{{ denied.reason }}
+            <template v-if="trace">
+              已拦截未授权调用 <code class="rounded bg-destructive/15 px-1 py-0.5 font-mono">{{ denied.toolName }}</code>：{{ denied.reason }}
+            </template>
+            <span v-else>已拦截未授权操作，研究数据已保留。</span>
           </p>
         </template>
       </Alert>
     </div>
 
+    <div v-if="progress.evidence.length" class="flex flex-wrap gap-2" data-testid="live-evidence-sources">
+      <template v-for="event in progress.evidence" :key="event.evidenceId">
+        <button v-if="event.type === 'evidence.recorded'" type="button" class="max-w-full break-all rounded-lg border px-2 py-1 text-left text-xs hover:bg-muted" @click="emit('selectEvidence', event.evidenceId)">{{ !trace && event.kind === 'data_gap' ? '数据缺口' : event.title }} · {{ event.source }}</button>
+      </template>
+    </div>
     <div class="space-y-2.5" data-testid="timeline-tool-calls">
       <div class="flex items-center justify-between px-1 text-xs font-medium text-muted-foreground">
         <span>已执行步骤与数据源核验</span>
-        <span>{{ toolCallItems.length }} 步 · {{ recordedEvidenceCount }} 条落库证据</span>
+        <span>{{ toolCallItems.some(item => item.callId === undefined) ? '含历史工具事件，调用次数无法精确统计' : `${toolCallItems.length} 步` }} · {{ recordedEvidenceCount }} 条{{ newEvidenceCount === undefined ? '落库证据' : '新增证据' }}</span>
       </div>
 
       <div
@@ -290,13 +244,14 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
           >
             <CheckCircle2 v-if="item.status === 'succeeded'" class="h-2.5 w-2.5 text-emerald-600" />
             <XCircle v-else-if="item.status === 'failed'" class="h-2.5 w-2.5 text-destructive" />
-            <Loader2 v-else class="h-2.5 w-2.5 animate-spin text-primary" />
+            <Loader2 v-else-if="item.callId && sessionStatus === 'RUNNING'" class="h-2.5 w-2.5 animate-spin text-primary" />
+            <Clock v-else class="h-2.5 w-2.5 text-muted-foreground" />
           </span>
 
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex flex-wrap items-center gap-1.5">
               <span class="font-medium text-foreground">{{ toolDisplayLabel(item.toolName) }}</span>
-              <code class="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+              <code v-if="trace" class="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
                 {{ item.toolName }}
               </code>
               <Badge
@@ -319,13 +274,13 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
               "
               class="px-1.5 py-0 text-[10px]"
             >
-              {{ toolStatusLabel(item.status) }}
+              {{ item.callId === undefined ? `历史事件：${item.status === 'started' ? '已开始（结果未知）' : toolStatusLabel(item.status)}` : item.status === 'started' && sessionStatus !== 'RUNNING' ? '未记录结果' : toolStatusLabel(item.status) }}
             </Badge>
           </div>
 
           <div class="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-            <span v-if="item.source">{{ item.source }}</span>
-            <span v-if="item.durationMs !== undefined">· {{ item.durationMs }} ms</span>
+            <span v-if="trace && item.source">{{ item.source }}</span>
+            <span v-if="item.durationMs !== undefined">· {{ formatDuration(item.durationMs) }}</span>
             <button
               v-if="item.evidenceId"
               type="button"
@@ -333,7 +288,7 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
               class="rounded bg-primary/10 px-1.5 py-0.5 font-mono text-primary transition-colors hover:bg-primary/20"
               @click="emit('selectEvidence', item.evidenceId)"
             >
-              {{ item.evidenceId }}
+              {{ trace ? item.evidenceId : "查看证据" }}
             </button>
           </div>
         </li>

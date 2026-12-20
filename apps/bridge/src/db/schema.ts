@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import Database from "better-sqlite3";
 
-export const SCHEMA_USER_VERSION = 2;
+export const SCHEMA_USER_VERSION = 3;
 
 const SESSION_TURNS_DDL = `
 CREATE TABLE IF NOT EXISTS session_turns (
@@ -103,7 +103,7 @@ function migrateV1ToV2(db: Database.Database): void {
         ALTER TABLE evidence_records_v2 RENAME TO evidence_records;
         ${SESSION_TURNS_DDL}
       `);
-      db.pragma(`user_version = ${SCHEMA_USER_VERSION}`);
+      db.pragma("user_version = 2");
     });
     migrate();
   } finally {
@@ -126,10 +126,10 @@ export function initDatabase(dbPath: string): Database.Database {
     if (currentVersion === 0) {
       db.pragma("foreign_keys = ON");
       db.exec(SCHEMA_DDL);
-      db.pragma(`user_version = ${SCHEMA_USER_VERSION}`);
+      db.pragma("user_version = 2");
     } else if (currentVersion === 1) {
       migrateV1ToV2(db);
-    } else if (currentVersion === SCHEMA_USER_VERSION) {
+    } else if (currentVersion === 2 || currentVersion === SCHEMA_USER_VERSION) {
       db.pragma("foreign_keys = ON");
       db.exec(SCHEMA_DDL);
     } else {
@@ -138,6 +138,14 @@ export function initDatabase(dbPath: string): Database.Database {
       );
     }
 
+    if (currentVersion < 3) {
+      db.transaction(() => {
+        db.exec(`ALTER TABLE session_turns ADD COLUMN requested_config TEXT;
+          ALTER TABLE session_turns ADD COLUMN actual_config TEXT;
+          CREATE TABLE IF NOT EXISTS product_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
+        db.pragma(`user_version = ${SCHEMA_USER_VERSION}`);
+      })();
+    }
     return db;
   } catch (err) {
     db.close();

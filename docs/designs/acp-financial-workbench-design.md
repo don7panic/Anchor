@@ -6,6 +6,26 @@
 
 --------------------------------------------------------------------------------
 
+## Codex Full Access 决策更新（2026-12-20）
+
+用户明确授权项目内置 `codex-acp` 适配器的主、子会话使用 `agent-full-access`，覆盖下文所有相冲突的 Codex 原生只读/沙箱要求。每次新建会话（含断点续跑）必须显式设置并确认该 mode，失败不发 prompt。该 mode 实际为 `dangerFullAccess` + `never`，允许同 OS 用户权限范围内的命令、文件读取/写入和网络访问；0700 临时目录不是 OS 沙箱。
+
+MCP 批准与原生模式分离：仅在本次 Codex 进程的 `CODEX_CONFIG` 中配置完整的 Bridge 自有 `anchor` stdio server，设置 `required` 与 `default_tools_approval_mode=approve`；通过运行时环境传递 run URL，不发送重复 ACP descriptor，不改全局配置。确认当次 run 的工具目录被请求（最长等待 10 秒，取消或子进程退出立即停止等待），否则不发 prompt。Bridge 仍严格执行工具列表、调用白名单、委派权限、限额、证据落库与凭证环境过滤；不批准其他 server，不改变其他引擎的 ACP 默认拒绝策略。不能保证 Codex 不通过原生工具访问同用户的秘密或用户自配外部服务。真实订阅与推理 MCP 验证独立进行，不能从握手推断。
+
+开发模式同样执行回环安全边界：Vite 代理仅允许原始 Host 127.0.0.1:5173 和对应 HTTP Origin（GET/HEAD 可无 Origin，写请求与 WS 必须有 Origin），通过后才转换为配置的 Bridge Origin（环境变量 ANCHOR_BRIDGE_PORT，默认 3847）。CLI 打开 Bridge 普通首页。授权以本机回环信任为基础，原生本机程序可以构造正确请求头建立会话，外部页面仍受严格防劫持校验。
+
+## Codex 研究体验与验收决策更新（2026-12-20）
+
+本节记录 CR-01～CR-03 已实现并验收的决策，优先于下文相冲突的早期设计；上节 Full Access 决策继续有效。
+
+- **引擎与持久化**：默认仅启用 Codex，`agy` 默认关闭，保留显式启用和历史查看能力。SQLite 持久化启停策略、最近研究选择及每轮请求/实际确认的配置。新研究、追问、恢复及排队后的专家启动均由服务端执行启用门禁；运行中的引擎不能变更启停状态。无效选择不得自动降级或回退至其他引擎。
+- **真实 ACP catalog/config**：模型和强度来自实际 `session/new` 的 `configOptions`（model / thought_level 类别），不硬编码菜单或由显示名推断 ID。临时 catalog 探针不发 prompt，仅暴露空 MCP 目录，拒绝工具调用，结束清理。实测 `codex-acp 2.16.1` / CLI `0.179.0-alpha.5.1` 发现目标 `dim-oauth/gpt-6.2-sol`（6.2 Sol · DimAgent）、`medium`（选项 ID `reasoning_effort`）。每次新建主/子会话或恢复均先确认 Full Access，再按模型→刷新选项→强度顺序配置，回读实际值与 mode 后才能 prompt；选项无效、确认失败或配置漂移不得当作成功。历史与实时显示实际确认值，旧轮次缺记录则明确未记录；目标不存在时要求显式重选。
+- **最终正文与报告门禁**：ACP 中间文本不直接拼入报告。应用层 `<anchor-final>` / `</anchor-final>` 边界必须唯一、完整，允许跨 chunk，若有 messageId 则边界内 ID 必须一致；缺失、重复或不完整不能当作最终正文。Auto 必须 `end_turn`、非空最终正文、直接引用至少一条同 session 的真实 `data` 证据且零缺失引用，才生成成功快照；只有 compute、data_gap 或 agent_report 不够。Plan 允许零引用，但仍要求完整结束且不得有悬空引用，标为研究计划而非已验证研究。失败保留历史/采证，不覆盖旧成功快照。引用命中不等于事实或投资结论认证。
+- **证据与进度**：SQLite 保留原始及冻结证据供计算和审计；面向浏览器的 REST、实时/回放事件及报告冻结证据统一使用服务端安全投影，仅展示按来源/类型允许的字段、受限数值/单位/日期/输入证据 ID 和符合白名单的公共链接，未知载荷不展示，缺源以明确提示呈现。独立 MCP 调用 ID 用于实时和重放去重计数，不以工具名或证据 ID 代替调用次数；旧事件缺 ID 时明确不可精确计数。
+- **对话历史与阅读**：自然语言即可开始研究，标的/模板可选；过程由结构化事件驱动，完成后正文优先，引用打开当前轮冻结证据详情。追问复用同 session 的有界历史上下文与已采证据，每轮独立标题、快照及配置，区分本轮工具次数、新增证据、复用引用；跨引擎恢复另建轮次保留失败轮归属。刷新、历史返回、导出均按对应轮展示，旧冻结标题与报告不改写，零有效引用历史明确标记证据不足。公式采用纯文本，不引入数学渲染器。
+
+**验收事实与限制**（CR-03，2026-12-20）：隔离生产构建真实研究及追问确认目标模型、medium 与 `agent-full-access`；最新首轮 7 工具、6 引用（含 2 条 SEC 缺源），零缺失引用，续问 0 工具、4 复用引用，独立快照；SQLite 独立复算 20 根收盘价，报告中的 337.76 USD、-1.40121% 收益、-8.91672% 回撤一致。已核验刷新、历史、引用详情、桌面 1440×900 / 移动 390×844 无页面横向溢出、键盘抽屉及 HTML/Markdown 导出。任务记录显示 typecheck/build/lint/test/coverage/E2E 通过（224 单测、5 Mock E2E，配置范围行覆盖率 96.83%、分支 92.37%，核心模块分支均 ≥85%）；异常恢复、Plan/专家等由自动化覆盖，并非所有路径真实推理验收。没有实际登录竞品逐像素对照，不证明订阅归属或计费来源；SEC 未配置、Longbridge 未接入真实凭证，Full Access 不是安全沙箱。
+
 ## Overview
 
 本项目是一个独立开源的**本地单用户金融研究 Web 工作台**（与 [TradingAgents](https://github.com/TauricResearch/TradingAgents) 仓库解耦，不绑定 Tauric 商业数据服务）。它面向已持有 Coding Agent 订阅套餐（如 Google AI Ultra 对应的 Antigravity CLI `agy`、ChatGPT 套餐对应的 OpenAI `codex` CLI）的个人金融研究者，通过本地中继守护进程作为 **ACP（Agent Client Protocol）Client** 驱动本机已登录的 Coding Agent，将订阅套餐内算力用于金融研究。
@@ -118,6 +138,11 @@
   * `WorkbenchEvent`（`schemaVersion: 1`，含统一信封字段 `seq`、`sessionId`、`timestamp`）：`session.state`、`tool.called`、`tool.denied`、`evidence.recorded`、`agent.delta`、`run.completed`、`run.failed`（错误码归一化为 `ENGINE_QUOTA_OR_AUTH`、`DATA_SOURCE_ERROR`、`LOCAL_RUNTIME_ERROR`）。
   * `EvidenceRecord`（`evidenceId`、`sessionId`、`kind: "data" | "compute" | "data_gap"`、`source`、`title`、`url`、`asOf`、`summary`、`rawPayload`、`contentHash`、`createdAt`）。
   * `ReportBundle`（`schemaVersion: 1`、`markdown`、`frozenEvidence[]`、`audit: { validCitations, missingCitations, unusedEvidenceIds }`）。
+    * 向后兼容扩展（AR-03）：可选 researchOverview version:1 包含 verdict、analyses、debate、riskExecution，严格对象、有限数值、百分数使用百分点，置信度/仓位为主观情景，止损价须指定币种。AR-08 要求 Auto 主研究员在唯一完整 anchor-final 正文后同一最终消息中紧接唯一 anchor-overview JSON，按证据生成四模块，证据不足时可省略相应模块，最小合法对象为 {"version":1}；服务端 DTO 仍可选，Plan 和专家输出保持原正文协议；正文边界与可选元数据隔离，元数据内残缺或重复 anchor-final 标记不污染正文唯一性门禁；元数据外重复正文仍拒绝。原报告门禁先执行，元数据非法或引用未被正文及 frozenEvidence 同 session 审计时整体省略。可复用同 session 既往真实证据；data_gap 仅表示缺失，不能作为唯一论据或观测指标。观测指标使用受支持 provider 字段名、原值、单位、截止日校验，SEC 财报期末与市场时间分别保留。无实际专家引用不得声明专家角色。多空为综合论据，当前无独立逐字稿/轮次字段。 AR-08 支持 quant:risk 的 max_drawdown.depth_pct（label depth_pct，unit %）及 quant:indicators 的 RSI（label 为实际 rsi_周期 列名，unit pure），精确匹配计算证据原值及 asOf。RSI 公共投影仅保留校验通过的 name、periods、lines[].column、latest.value 与 latest.date，证据抽屉按指标列名展示格式化数值及原观测日期，可核对原数值精度。合法 version-only、空模块或来源过滤后无实际可展示模块的报告默认展开 Markdown，独立的可信冻结行情继续展示。
+    * 可选 marketSnapshots 为服务端从已审计冻结 evidence 派生的 discriminated union（quote/history），每条绑定 evidenceId、symbol、currency、asOf。仅 native Yahoo quote/price_history 在请求标题、响应 ticker、URL 确认一致时支持；仅显式 marketTimeKnown=true 且 marketSymbolKnown=true 的记录生成行情及结构化 Yahoo 指标，旧记录缺标记保留原 Markdown 和证据，PE/52 周区间仅使用 provider 实际有限值。历史仅日线，以截止时间向前最多一年，唯一日期、严格时间顺序、至多 367 点；独立安全投影，不受通用 rawPayload 30 项限制，不回写原证据。旧快照继续读取，未提供 DTO 不生成图；无交易日历，窗口覆盖一律标记不确定。Longbridge 薄透传当前无可靠统一时间/标的/币种契约，保留原证据。REST detail 与 WS run.completed（实时和 replay）沿用 ReportBundle，SQLite JSON 无迁移。
+    * 本轮无新增外网请求或独立 search/watchlist API。后续自选可复用已鉴权 session detail 中的历史 marketSnapshots，明确截止时间；全局标的搜索及即时刷新尚无支持。前端 DeepResearchProgress 按 WorkbenchEvent seq、callId、subRunId 去重，新增证据按全 session 首次记录和既往冻结快照去重，跨轮幂等调用保留活动事件并计为引用复用；完成折叠、失败/暂停保持可检查，旧无 ID 不统计精确次数，Trace 默认隐藏。PriceChart 使用冻结 history DTO，按真实观测日切换窗口。
+    * AR-04：同标的及币种的历史快照分别保留，周期内按观测日数量、覆盖跨度和截止时间选择独立来源，图表及引用同步切换。SEC company facts 公共投影保留格式受限的 ticker、CIK、财年与财期，逐指标匹配原值、单位与期末日期，展示真实起止及申报日；归属需与已冻结的请求标题及公共 CIK URL 一致。缺失期间或归属明确标注，量化输入标的与指标主体分别显示。
+    * AR-05：quant:risk 保存可选 riskPriceHistoryEvidenceId，服务端依据实际生效的日期及收盘价参数记录同一证据的整对象引用或配对列（含相同切片）引用。公共证据投影仅对 quant:risk 暴露格式受限的 ID。前端须与同 session 已审计冻结历史行情及计算日期范围匹配，历史标题和标的取该行情。旧记录、手填或混合价格及无法确认来源的计算保留数值并明确标注输入来源未确认，情景回撤独立展示。
   * **引用编号引擎**：从 [TradingAgents](https://github.com/TauricResearch/TradingAgents)（commit `1d94c9c3a81567987d56b14b093f98fa995b71cd`，Apache-2.0）移植 `src/contracts/citations.ts`（`citedIds`、`numberCitations`）与 `src/tools/evidence-store.ts`（`citationsOf`），将正则从 `e[1-9]\d*` 改为 `/ev_[0-9a-f]{8}/g` 并移除数字范围展开（哈希 ID 不可做整数区间展开），适配本项目的 `EvidenceRecord` 字段。
 
 #### B. Bridge 托管的单 MCP 端点与薄透传代理（`apps/bridge` 内嵌）
@@ -144,13 +169,13 @@
   * 明确选用 `better-sqlite3`（规避 Node 22 `node:sqlite` 的 `ExperimentalWarning` 污染 `stderr`），开启 `PRAGMA journal_mode = WAL`、`PRAGMA busy_timeout = 5000`、`PRAGMA foreign_keys = ON`，采用幂等 `CREATE TABLE IF NOT EXISTS` + `PRAGMA user_version` 管理 4 张表：`research_sessions`、`event_log`、`evidence_records`、`report_snapshots`。
 * **同源回环鉴权与 HTTP/WS 契约**：
   * `apps/bridge` 在 `127.0.0.1:<port>`（默认 `3847`，支持 `--port`）同时托管 `apps/web` 构建产物、REST API 与 WebSocket。
-  * 启动时 `cli.ts` 生成 256-bit 一次性启动令牌并打开 `http://127.0.0.1:<port>/auth/bootstrap?token=<once>`；服务端校验后签发 `HttpOnly; SameSite=Strict; Path=/` 会话 Cookie 并重定向至 `/`。后续所有 REST 与 WebSocket 请求统一通过 Cookie + 严格 `Host`/`Origin` 头校验，原生兼容浏览器 `WebSocket` API 与关闭标签页重开场景。
+  * 启动时 CLI 打开普通 http://127.0.0.1:<port>/。页面初始化单飞调用 POST /auth/session，服务端返回 204/no-store 和按端口命名的 HttpOnly; SameSite=Strict; Path=/ Cookie。旧一次性启动令牌兑换接口继续可用。REST 和 WebSocket 校验 Cookie、严格 Host/Origin，Bridge 重启后客户端自动恢复会话；WS 握手前确认会话并沿用 lastSeq 回放。
 
 #### D. 专属金融 Web 工作台（`apps/web`）
-* **技术栈**：Vue 3 + Vite + Tailwind CSS + shadcn-vue，状态管理直接使用 **Vue 3 Composition API 单例 Composable（`ref`/`reactive`）**，不引入 Pinia；Markdown 渲染采用 `marked` + `DOMPurify`。
+* **技术栈**：Vue 3 + Vite + Tailwind CSS + shadcn-vue，状态管理直接使用 **Vue 3 Composition API 单例 Composable（`ref`/`reactive`）**，不引入 Pinia；Markdown 交互渲染采用 markstream-vue（HTML 节点复用导出清洗白名单并转换为 Vue 文本及元素节点，链接在解析和渲染时校验，证据引用按钮与链接独立，代码块按纯文本渲染），离线 HTML 导出保留 marked + DOMPurify。
 * **产品信息架构：极简双栏 + 3 态互斥主画布（渐进式披露）**：
   * **左侧常驻侧栏（桌面端固定窄栏，移动端抽屉）**：顶部 `+ 新建研究` 主按钮、历史研报列表（标题、标的徽章、状态点）、底部紧凑**环境状态胶囊**（点击在抽屉中打开环境预检或数据源设置，平时不占用主画布）。
-  * **状态 1 — 研究启动页（Home）**：主画布仅呈现居中 Hero 标题 + 统一研究输入框（底栏内联切换研究深度、AI 引擎与可选标的）+ 3 个一键示例快捷卡片，**绝不堆叠空的报告区、空进度面板或原始日志**；若检测到 401 未鉴权（直接访问 `/` 未走 Bootstrap 链接）或无可用本地 AI 引擎，在输入框上方展示单条清晰的可操作引导卡。
+  * **状态 1 — 研究启动页（Home）**：主画布仅呈现居中 Hero 标题 + 统一研究输入框（底栏内联切换研究深度、AI 引擎与可选标的）+ 3 个一键示例快捷卡片，**绝不堆叠空的报告区、空进度面板或原始日志**；若自动建立本地会话失败、服务不可达或无可用本地 AI 引擎，在输入框上方展示单条清晰的可操作引导卡。
   * **状态 2 — 研究进行中（Researching）**：提交后切换为专注研究画布：顶部紧凑标头与停止按钮、中央动态进展流（实时展示工具调用与已核验数据条数，危险拦截提示仅在实际触发时浮现）、实时流式正文；限流暂停时直接呈现切换另一 AI 引擎续跑主操作条。
   * **状态 3 — 研报阅读与审计态（Report Reader）**：居中舒适阅读排版（`max-w-3xl`），顶部轻量工具栏包含引用核验徽章、导出（HTML / Markdown / PDF）与低调的「研究过程 (N)」抽屉入口（按需展开 `StageTimeline` 与 `RawTraceDrawer`）；点击正文 `[1][2]` 角标右侧滑出 **Citation Drawer**。
 * **双平面渲染与安全导出**：
@@ -258,8 +283,10 @@
 * `report_snapshots`: `id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE, schema_version INTEGER NOT NULL, bundle_json TEXT NOT NULL, created_at TEXT NOT NULL`
 
 #### 2. HTTP REST & WebSocket 契约（`apps/bridge/src/server/http-ws-server.ts`）
-* **鉴权**：`GET /auth/bootstrap?token=<once>` 校验一次性令牌后设置 `Set-Cookie: anchor_sid=<signed>; HttpOnly; SameSite=Strict; Path=/` 并 302 重定向至 `/`；其余 `/api/*` 与 `/ws` 均校验 Cookie + `Host: 127.0.0.1:<port>` + 同源 `Origin`，失败返回 `401` / `403`。
+* **鉴权**：POST /auth/session 必须具有精确回环 Host 和同源 Origin；若有 Fetch Metadata，仅允许 same-origin fetch（mode cors/same-origin、dest empty、无 Sec-Fetch-User）。幂等返回 204、Cache-Control: no-store、Set-Cookie: anchor_sid_<port>=<random>; HttpOnly; SameSite=Strict; Path=/。端口后缀防止同一浏览器内多实例 Cookie 覆盖。旧 GET /auth/bootstrap?token=<once> 仍校验并消费一次性令牌、签发同一 Cookie 并 302 到首页。所有 /api/* 和 /ws 请求校验 Cookie、准确的 Host 及 Origin（GET/HEAD 可无 Origin）。Cookie 拒绝返回 401，REST 在业务路由前标记 X-Anchor-Auth: session-required；其余非法来源返回 403。仅明确收到该 REST 鉴权拒绝时单飞更新会话并最多重试一次；不因网络异常、超时或业务失败重放写请求。
 * **REST API**：
+  * GET /api/market/search?q=… → MarketSearchResponse（results，最多 12 条 symbol/name?/exchange?）；GET /api/market/quote?symbol=… → MarketQuoteResponse（symbol、quote 可空；price、currency、changePercent 可空、asOf 实际行情时间及可选 name）。查询词 1–80 字符，代码 1–32 字符，严格字符白名单；8 秒截止，GET 沿用会话 Cookie、Host/Origin 校验，响应 no-store，失败 502/504 统一数据源错误。行情只读，独立于冻结报告及研究证据。
+  * 正式 Yahoo 研究取证与搜索/即时行情使用独立 CookieJar 及客户端，后者每个请求独立，避免共享 crumb 初始化 Promise 和取消信号影响其他研究/请求。Web 的 loadSession 仅应用最新导航并连接对应 WS，clearCurrentSession 取消待处理导航、断开 WS、清空当前会话；readSessionDetail 独立读取冻结历史，不切换当前会话。
   * `GET /api/preflight` → `{ agents: [{ id, available, command, authenticatedHint }], datasources: { yahoo: true, secEdgar: { configured, userAgentSet }, longport: { configured } } }`
   * `GET /api/sessions` / `POST /api/sessions`（`{ title?, ticker?, prompt, agentId, skillId }`）→ 创建并启动 `Research Session`
   * `GET /api/sessions/:id` → 返回会话详情、最新 `ReportBundle` 与全部 `evidence_records` 元数据
@@ -341,7 +368,7 @@
     * **Proposed Changes**: 基于 `@agentclientprotocol/sdk`（`>=2.0.0`）+ `ndJsonStream` 在独立 `0700` 空临时目录启动 ACP 进程（`initialize` 零 `fs`/`terminal` 能力、`session/new` 注入唯一 MCP 端点、`session/prompt`），将原始 `session/update` 映射为 `WorkbenchEvent`；`run-manager.ts` 管理单温会话、10 分钟 / 30 次调用硬上限、detached 进程组 `kill(-pid)` 回收、错误归一，以及限流后切换引擎并注入 <= 4 KB `priorEvidenceManifest` 续跑。
 18. **`apps/bridge/src/server/http-ws-server.ts`** & **`apps/bridge/src/cli.ts`** (Create)
     * **Type / Scope**: Relay HTTP/WS Server & CLI Entrypoint
-    * **Proposed Changes**: 绑定 `127.0.0.1:<port>`，实现一次性 Bootstrap Cookie 鉴权、同源托管 `apps/web/dist`、REST API 与 WebSocket `lastSeq` 回放；`cli.ts` 统一启动数据库、MCP 服务、HTTP/WS 服务并打开浏览器。
+    * **Proposed Changes**: 绑定 `127.0.0.1:<port>`，实现同源自动会话 Cookie 鉴权（兼容一次性 Bootstrap）、同源托管 `apps/web/dist`、REST API 与 WebSocket `lastSeq` 回放；`cli.ts` 统一启动数据库、MCP 服务、HTTP/WS 服务并打开浏览器。
 19. **`apps/bridge/test/mock-acp-agent.ts`**, **`apps/bridge/test/run-manager.test.ts`**, **`apps/bridge/test/http-ws-security.test.ts`** (Create)
     * **Type / Scope**: Bridge Integration & Security Tests
     * **Proposed Changes**: Mock ACP 进程覆盖正常出报告、模拟限流后切换引擎续跑、权限回调拒绝 `bash`/文件写、跨站 `Origin` 与未鉴权 Cookie/MCP 请求返回 401/403。

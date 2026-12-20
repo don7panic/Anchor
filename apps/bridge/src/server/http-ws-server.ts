@@ -12,14 +12,19 @@ import {
   type PreflightAgent,
   type WorkbenchEvent,
   cancelSessionResponseSchema,
+  catalogRequestSchema,
   createSessionRequestSchema,
   createSessionResponseSchema,
   createTurnRequestSchema,
   createTurnResponseSchema,
   datasourceConfigSchema,
+  enginePolicySchema,
   listSessionsResponseSchema,
   listSkillsResponseSchema,
+  marketSearchQuerySchema,
+  marketSymbolSchema,
   preflightResponseSchema,
+  researchPreferenceSchema,
   resumeSessionRequestSchema,
   resumeSessionResponseSchema,
   sessionDetailResponseSchema,
@@ -39,6 +44,13 @@ import type { AnchorRepository } from "../db/repository.js";
 import type { AnchorMcpHttpServer } from "../mcp/server.js";
 import type { RunManager } from "../orchestrator/run-manager.js";
 import { listSkillSummaries } from "../skills/loader.js";
+import { eventView, evidenceView, reportView } from "./evidence-view.js";
+import {
+  MarketTimeoutError,
+  getMarketQuote,
+  searchMarket,
+  withMarketDeadline,
+} from "./market-view.js";
 
 export const DEFAULT_BRIDGE_PORT = 3847;
 export const SESSION_COOKIE_NAME = "anchor_sid";
@@ -221,7 +233,8 @@ function deriveSessionTitle(input: {
     return `${input.ticker.trim().toUpperCase()} 研究分析`;
   }
   const singleLine = input.prompt.replace(/\s+/g, " ").trim();
-  return singleLine.length > 60 ? `${singleLine.slice(0, 57)}...` : singleLine;
+  const chars = Array.from(singleLine);
+  return chars.length > 32 ? `${chars.slice(0, 31).join("")}…` : singleLine;
 }
 
 /**
@@ -229,11 +242,11 @@ function deriveSessionTitle(input: {
  *
  * Security invariants:
  * - Strictly binds to `127.0.0.1` (never `0.0.0.0`).
- * - One-time 256-bit Bootstrap token (`GET /auth/bootstrap?token=<once>`) issues
- *   `anchor_sid=<val>; HttpOnly; SameSite=Strict; Path=/` and immediately invalidates the token.
+ * - Same-origin POST /auth/session and legacy one-time bootstrap issue a port-scoped
+ *   HttpOnly; SameSite=Strict; Path=/ session cookie.
  * - All `/api/*` and `/ws` endpoints require valid `Host === 127.0.0.1:<port>`,
  *   same-origin `Origin === http://127.0.0.1:<port>` (always on non-GET / WS or whenever `Origin`
- *   is present), and valid `anchor_sid` cookie compared with `timingSafeEqual`.
+ *   is present), and valid session cookie compared with `timingSafeEqual`.
  * - Embeds `AnchorMcpHttpServer.handleHttpRequest` for `/mcp/:runId` and `.well-known` probes.
  */
 export class AnchorHttpWsServer {
@@ -287,9 +300,18 @@ export class AnchorHttpWsServer {
     return `${this.getBaseUrl()}/auth/bootstrap?token=${this.bootstrapToken}`;
   }
 
+  private publicEvent(event: WorkbenchEvent): WorkbenchEvent {
+    return eventView(
+      event,
+      event.type === "evidence.recorded"
+        ? this.repository.getEvidence(event.sessionId, event.evidenceId)
+        : null,
+    );
+  }
+
   /** Broadcasts a persisted `WorkbenchEvent` to all WebSocket clients subscribed to its session. */
   broadcastEvent(event: WorkbenchEvent): void {
-    const frame = wsEventFrameSchema.parse({ type: "event", event });
+    const frame = wsEventFrameSchema.parse({ type: "event", event: this.publicEvent(event) });
     const serialized = JSON.stringify(frame);
 
     for (const [socket, sessionIds] of this.wsSubscriptions.entries()) {
@@ -416,9 +438,17 @@ export class AnchorHttpWsServer {
     return originHeader === expectedOrigin;
   }
 
+  private getSessionCookieName(): string {
+    return `${SESSION_COOKIE_NAME}_${this.boundPort}`;
+  }
+
+  private sessionCookieHeader(): string {
+    return `${this.getSessionCookieName()}=${this.sessionCookieValue}; HttpOnly; SameSite=Strict; Path=/`;
+  }
+
   private hasValidSessionCookie(req: IncomingMessage): boolean {
     const cookies = parseCookies(req.headers.cookie);
-    const sid = cookies.get(SESSION_COOKIE_NAME);
+    const sid = cookies.get(this.getSessionCookieName());
     if (sid === undefined) {
       return false;
     }
@@ -497,7 +527,10 @@ export class AnchorHttpWsServer {
         if (ws.readyState !== WebSocket.OPEN) {
           return;
         }
-        const eventFrame = wsEventFrameSchema.parse({ type: "event", event });
+        const eventFrame = wsEventFrameSchema.parse({
+          type: "event",
+          event: this.publicEvent(event),
+        });
         ws.send(JSON.stringify(eventFrame));
       }
       subscribedSessions.add(frame.sessionId);
@@ -537,7 +570,11 @@ export class AnchorHttpWsServer {
       return;
     }
 
-    // 3. One-time Bootstrap Cookie exchange
+    // 3. Local session and legacy one-time Bootstrap Cookie exchange
+    if (pathname === "/auth/session") {
+      this.handleLocalSession(req, res, method);
+      return;
+    }
     if (pathname === "/auth/bootstrap") {
       this.handleBootstrap(method, parsedUrl, res);
       return;
@@ -545,12 +582,38 @@ export class AnchorHttpWsServer {
 
     // 4. Protected REST API
     if (pathname === "/api" || pathname.startsWith("/api/")) {
-      await this.handleApiRequest(req, res, method, pathname);
+      await this.handleApiRequest(req, res, method, parsedUrl);
       return;
     }
 
     // 5. Same-origin static SPA assets
     this.handleStaticRequest(res, method, rawUrl, pathname);
+  }
+
+  private handleLocalSession(req: IncomingMessage, res: ServerResponse, method: string): void {
+    if (method !== "POST") {
+      res.setHeader("Allow", "POST");
+      sendJson(res, 405, { error: "Method Not Allowed" });
+      return;
+    }
+    const site = req.headers["sec-fetch-site"];
+    const mode = req.headers["sec-fetch-mode"];
+    const dest = req.headers["sec-fetch-dest"];
+    if (
+      !this.isValidOrigin(req, true) ||
+      (site !== undefined && site !== "same-origin") ||
+      (mode !== undefined && mode !== "cors" && mode !== "same-origin") ||
+      (dest !== undefined && dest !== "empty") ||
+      req.headers["sec-fetch-user"] !== undefined
+    ) {
+      sendJson(res, 403, { error: "Forbidden: invalid session request origin or context" });
+      return;
+    }
+    res.writeHead(204, {
+      "Set-Cookie": this.sessionCookieHeader(),
+      "Cache-Control": "no-store",
+    });
+    res.end();
   }
 
   private handleBootstrap(method: string, parsedUrl: URL, res: ServerResponse): void {
@@ -568,7 +631,7 @@ export class AnchorHttpWsServer {
     this.bootstrapConsumed = true;
     res.writeHead(302, {
       Location: "/",
-      "Set-Cookie": `${SESSION_COOKIE_NAME}=${this.sessionCookieValue}; HttpOnly; SameSite=Strict; Path=/`,
+      "Set-Cookie": this.sessionCookieHeader(),
       "Cache-Control": "no-store",
     });
     res.end();
@@ -578,8 +641,9 @@ export class AnchorHttpWsServer {
     req: IncomingMessage,
     res: ServerResponse,
     method: string,
-    pathname: string,
+    url: URL,
   ): Promise<void> {
+    const pathname = url.pathname;
     const requireOrigin = method !== "GET" && method !== "HEAD";
     if (!this.isValidOrigin(req, requireOrigin)) {
       sendJson(res, 403, { error: "Forbidden: invalid Origin header" });
@@ -587,13 +651,76 @@ export class AnchorHttpWsServer {
     }
 
     if (!this.hasValidSessionCookie(req)) {
+      res.setHeader("X-Anchor-Auth", "session-required");
+      res.setHeader("Cache-Control", "no-store");
       sendJson(res, 401, { error: "Unauthorized" });
+      return;
+    }
+
+    if (pathname === "/api/market/search" || pathname === "/api/market/quote") {
+      if (method !== "GET") {
+        res.setHeader("Allow", "GET");
+        sendJson(res, 405, { error: "Method Not Allowed" });
+        return;
+      }
+      const search = pathname === "/api/market/search";
+      const key = search ? "q" : "symbol";
+      const params = url.searchParams;
+      const input = (search ? marketSearchQuerySchema : marketSymbolSchema).safeParse(
+        params.get(key),
+      );
+      if (!input.success || [...params].length !== 1) {
+        sendJson(res, 400, { error: "请输入有效的标的检索词或代码。" });
+        return;
+      }
+      try {
+        const body = await withMarketDeadline(async (signal) =>
+          search ? searchMarket(input.data, signal) : getMarketQuote(input.data, signal),
+        );
+        sendJson(res, 200, body);
+      } catch (error) {
+        sendJson(res, error instanceof MarketTimeoutError ? 504 : 502, {
+          error: "Yahoo Finance 行情查询失败，请稍后重试。",
+          errorCode: "DATA_SOURCE_ERROR",
+          guidance: "请确认网络连接或稍后重试。",
+        });
+      }
       return;
     }
 
     // GET /api/preflight
     if (pathname === "/api/preflight" && method === "GET") {
       this.handlePreflight(res);
+      return;
+    }
+
+    if (
+      method === "POST" &&
+      ["/api/engine-policy", "/api/model-catalog", "/api/research-preference"].includes(pathname)
+    ) {
+      const body = await readJsonBody(req);
+      if (!body.ok) {
+        sendJson(res, body.statusCode, { error: body.message });
+        return;
+      }
+      try {
+        if (pathname === "/api/engine-policy") {
+          const input = enginePolicySchema.parse(body.value);
+          this.runManager.setEngineEnabled(input.agentId, input.enabled);
+          this.handlePreflight(res);
+        } else if (pathname === "/api/model-catalog") {
+          const input = catalogRequestSchema.parse(body.value);
+          sendJson(res, 200, await this.runManager.probeCatalog(input.modelId));
+        } else {
+          const input = researchPreferenceSchema.strict().parse(body.value);
+          this.runManager.assertEngineEnabled(input.agentId);
+          this.repository.setPreference(input);
+          sendJson(res, 200, input);
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Request failed";
+        sendJson(res, message.startsWith("ENGINE_ACTIVE") ? 409 : 400, { error: message });
+      }
       return;
     }
 
@@ -725,6 +852,7 @@ export class AnchorHttpWsServer {
       id: agent.id,
       ...(agent.name !== undefined ? { name: agent.name } : {}),
       available: agent.available,
+      enabled: this.repository.isEngineEnabled(agent.id),
       command: agent.command,
       ...(agent.authenticatedHint !== undefined
         ? { authenticatedHint: agent.authenticatedHint }
@@ -734,6 +862,7 @@ export class AnchorHttpWsServer {
     const ds = this.credentialsStore.getMaskedDatasourceConfig();
     const payload = preflightResponseSchema.parse({
       agents,
+      preference: this.repository.getPreference(),
       datasources: {
         yahoo: ds.yahoo.enabled,
         secEdgar: {
@@ -807,8 +936,11 @@ export class AnchorHttpWsServer {
       status: "IDLE",
     });
 
+    let handle: ReturnType<RunManager["startRun"]>;
     try {
-      const handle = this.runManager.startRun(created.id, {
+      handle = this.runManager.startRun(created.id, {
+        modelId: input.modelId,
+        effortId: input.effortId,
         prompt: input.prompt,
         agentId: input.agentId,
         ...(input.mode !== undefined ? { mode: input.mode } : {}),
@@ -823,7 +955,7 @@ export class AnchorHttpWsServer {
     }
 
     const session = this.repository.getSession(created.id) ?? created;
-    const payload = createSessionResponseSchema.parse({ session });
+    const payload = createSessionResponseSchema.parse({ session, turn: handle.turn });
     sendJson(res, 201, payload);
   }
 
@@ -841,10 +973,13 @@ export class AnchorHttpWsServer {
 
     const payload = sessionDetailResponseSchema.parse({
       session,
-      turns,
-      report: latestSnapshot?.bundle ?? null,
-      evidence,
-      events,
+      turns: turns.map((turn) => ({
+        ...turn,
+        report: turn.report ? reportView(turn.report) : null,
+      })),
+      report: latestSnapshot ? reportView(latestSnapshot.bundle) : null,
+      evidence: evidence.map(evidenceView),
+      events: events.map((event) => this.publicEvent(event)),
     });
     sendJson(res, 200, payload);
   }
@@ -879,6 +1014,8 @@ export class AnchorHttpWsServer {
     let handle: ReturnType<RunManager["startTurn"]>;
     try {
       handle = this.runManager.startTurn(sessionId, {
+        modelId: input.modelId,
+        effortId: input.effortId,
         prompt: input.prompt,
         ...(input.mode !== undefined ? { mode: input.mode } : {}),
         ...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
@@ -926,11 +1063,13 @@ export class AnchorHttpWsServer {
       return;
     }
 
+    let handle: ReturnType<RunManager["resumeRun"]>;
     try {
-      const handle = this.runManager.resumeRun(
-        sessionId,
-        parsed.data.agentId !== undefined ? { agentId: parsed.data.agentId } : {},
-      );
+      handle = this.runManager.resumeRun(sessionId, {
+        modelId: parsed.data.modelId,
+        effortId: parsed.data.effortId,
+        ...(parsed.data.agentId !== undefined ? { agentId: parsed.data.agentId } : {}),
+      });
       void handle.done.catch(() => {});
     } catch (error) {
       const message = error instanceof Error ? error.message : "Failed to resume session";
@@ -940,7 +1079,7 @@ export class AnchorHttpWsServer {
     }
 
     const updated = this.repository.getSession(sessionId) ?? existing;
-    const payload = resumeSessionResponseSchema.parse({ session: updated });
+    const payload = resumeSessionResponseSchema.parse({ session: updated, turn: handle.turn });
     sendJson(res, 200, payload);
   }
 

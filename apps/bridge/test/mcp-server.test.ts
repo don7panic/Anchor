@@ -176,6 +176,9 @@ describe("AnchorMcpHttpServer & stdio-shim", () => {
 
     try {
       expect(runId).toMatch(/^[0-9a-f]{32}$/);
+      const otherRun = server.registerRun(sessionId, { allowDelegation: false });
+      expect(server.hasListedTools(runId)).toBe(false);
+      expect(server.hasListedTools(otherRun)).toBe(false);
 
       const listRes = await callMcpJsonRpc(port, runId, {
         jsonrpc: "2.0",
@@ -184,6 +187,8 @@ describe("AnchorMcpHttpServer & stdio-shim", () => {
         params: {},
       });
       expect(listRes.statusCode).toBe(200);
+      expect(server.hasListedTools(runId)).toBe(true);
+      expect(server.hasListedTools(otherRun)).toBe(false);
       const tools = (
         (listRes.json?.result as { tools?: Array<{ name: string }> })?.tools ?? []
       ).map((t) => t.name);
@@ -227,6 +232,9 @@ describe("AnchorMcpHttpServer & stdio-shim", () => {
       expect(orderParsed.isError).toBe(true);
       expect(orderParsed.parsed.code).toBe("TOOL_NOT_ALLOWED");
       expect(upstreamCalls).toHaveLength(1);
+      expect(server.unregisterRun(runId)).toBe(true);
+      expect(server.hasListedTools(runId)).toBe(false);
+      expect(server.hasListedTools(otherRun)).toBe(false);
     } finally {
       await server.close();
     }
@@ -303,6 +311,9 @@ describe("AnchorMcpHttpServer & stdio-shim", () => {
       );
       expect(persistedRisk?.kind).toBe("compute");
       expect(persistedRisk?.source).toBe("quant:risk");
+      expect(persistedRisk?.rawPayload).toMatchObject({
+        riskPriceHistoryEvidenceId: priceRecord.evidenceId,
+      });
 
       // quant_dcf with Pre-Zod references
       const dcfRes = await callMcpJsonRpc(port, runId, {
@@ -544,8 +555,17 @@ describe("AnchorMcpHttpServer & stdio-shim", () => {
       expect(overLimitParsed.isError).toBe(true);
       expect(overLimitParsed.parsed.errorCode).toBe("LOCAL_RUNTIME_ERROR");
       expect(server.getToolCallCount(runId)).toBe(2);
-      expect(toolEvents.some((e) => e.status === "started")).toBe(true);
-      expect(toolEvents.some((e) => e.status === "failed")).toBe(true);
+      expect(toolEvents.map((e) => e.status)).toEqual([
+        "started",
+        "failed",
+        "started",
+        "failed",
+        "failed",
+      ]);
+      expect(toolEvents[0]?.callId).toBe(toolEvents[1]?.callId);
+      expect(toolEvents[2]?.callId).toBe(toolEvents[3]?.callId);
+      expect(new Set(toolEvents.map((e) => e.callId)).size).toBe(3);
+      expect(toolEvents[3]?.callCount).toBe(toolEvents[4]?.callCount);
     } finally {
       await server.close();
     }
@@ -1235,6 +1255,36 @@ describe("AnchorMcpHttpServer & stdio-shim", () => {
       const callParsed = parseToolResultText(callRes.json);
       expect(callParsed.isError).toBe(true);
       expect(callParsed.parsed.code).toBe("DELEGATION_DISABLED");
+      const catalogRun = server.registerRun("catalog", {
+        catalogOnly: true,
+        allowDelegation: false,
+        maxToolCalls: 0,
+      });
+      try {
+        const listed = await callMcpJsonRpc(port, catalogRun, {
+          jsonrpc: "2.0",
+          id: 402,
+          method: "tools/list",
+          params: {},
+        });
+        expect(listed.json?.result).toEqual({ tools: [] });
+        expect(server.hasListedTools(catalogRun)).toBe(true);
+        for (const name of ["run_agent", "quant_calc"]) {
+          const response = await callMcpJsonRpc(port, catalogRun, {
+            jsonrpc: "2.0",
+            id: 403,
+            method: "tools/call",
+            params: { name, arguments: {} },
+          });
+          expect(parseToolResultText(response.json).isError).toBe(true);
+          expect(parseToolResultText(response.json).parsed.error).toContain(
+            "Catalog probe forbids",
+          );
+        }
+      } finally {
+        expect(server.unregisterRun(catalogRun)).toBe(true);
+      }
+      expect(server.hasListedTools(catalogRun)).toBe(false);
       expect(delegationCalls).toBe(0);
     } finally {
       await server.close();

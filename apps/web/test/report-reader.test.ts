@@ -96,6 +96,138 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
     vi.restoreAllMocks();
   });
 
+  it("opens the audited RSI metric citation with its formatted value and original observation date", async () => {
+    const data = makeEvidence({});
+    const rsi = makeEvidence({
+      evidenceId: "ev_22222222",
+      kind: "compute",
+      source: "quant:indicators",
+      title: "Technical Indicators (AAPL)",
+      asOf: "2026-12-20T17:30:21.490Z",
+      rawPayload: {
+        from: "2026-10-01",
+        to: "2026-12-18",
+        results: [
+          {
+            name: "rsi",
+            periods: [14],
+            lines: [{ column: "rsi_14", latest: { value: 45.17463878739888, date: "2026-12-18" } }],
+          },
+        ],
+      },
+    });
+    const bundle: ReportBundle = {
+      schemaVersion: 1,
+      sessionId: data.sessionId,
+      markdown: "Technical analysis [ev_11111111] [ev_22222222]",
+      frozenEvidence: [data, rsi],
+      audit: {
+        validCitations: [data.evidenceId, rsi.evidenceId],
+        missingCitations: [],
+        unusedEvidenceIds: [],
+      },
+      researchOverview: {
+        version: 1,
+        analyses: [
+          {
+            dimension: "technical",
+            summary: "RSI observation",
+            evidenceIds: [rsi.evidenceId],
+            metrics: [
+              {
+                label: "rsi_14",
+                value: 45.17463878739888,
+                unit: "pure",
+                asOf: rsi.asOf,
+                evidenceId: rsi.evidenceId,
+              },
+            ],
+          },
+        ],
+      },
+    };
+    const wrapper = mountReportWithDrawer(bundle);
+    mountedWrappers.push(wrapper);
+    const analysis = wrapper.get('[data-testid="analysis-technical"]');
+    await analysis.get("button").trigger("click");
+    const metric = analysis.get('[data-testid="analysis-metric"]');
+    expect(metric.text()).toContain("rsi_14");
+    expect(metric.text()).toContain("45.17");
+    await metric.get('[data-testid="overview-reference-2"]').trigger("click");
+    await nextTick();
+    const drawer = document.body.querySelector('[data-testid="citation-drawer"]');
+    expect(drawer?.querySelector('[data-testid="citation-evidence-id"]')?.textContent).toContain(
+      rsi.evidenceId,
+    );
+    expect(drawer?.querySelector('[data-testid="citation-as-of"]')?.textContent).toContain(
+      rsi.asOf,
+    );
+    const values = drawer?.querySelector('[data-testid="citation-values"]');
+    expect(values?.textContent).toContain("rsi_1445.17");
+    expect(values?.textContent).toContain("rsi_14 观测日期2026-12-18");
+    expect(values?.querySelector('dd[title="45.17463878739888"]')?.textContent).toBe("45.17");
+  });
+
+  it("does not present empty historical evidence as a valid report", () => {
+    const wrapper = mount(ReportReader, {
+      props: {
+        bundle: {
+          schemaVersion: 1,
+          sessionId: "legacy",
+          title: "Legacy",
+          markdown: "Historical answer",
+          frozenEvidence: [],
+          audit: { validCitations: [], missingCitations: [], unusedEvidenceIds: [] },
+          generatedAt: "2026-12-19T10:00:00Z",
+        },
+      },
+    });
+    mountedWrappers.push(wrapper);
+    expect(wrapper.text()).toContain("历史证据不足 · 非有效研究");
+    expect(wrapper.text()).toContain("暂无已收集证据");
+    expect(wrapper.text()).not.toContain("全部已收集证据均已在正文中引用");
+  });
+
+  it("R05 groups frozen evidence by kind without renumbering or adding unused records", async () => {
+    const evidence = [
+      makeEvidence({ evidenceId: "ev_11111111", kind: "data" }),
+      makeEvidence({ evidenceId: "ev_22222222", kind: "compute", source: "quant:risk" }),
+      makeEvidence({ evidenceId: "ev_33333333", kind: "agent_report", source: "specialist:risk" }),
+      makeEvidence({ evidenceId: "ev_44444444", kind: "data_gap", source: "SEC EDGAR" }),
+      makeEvidence({ evidenceId: "ev_55555555", kind: "data" }),
+    ];
+    const wrapper = mountReportWithDrawer({
+      schemaVersion: 1,
+      sessionId: "sess_web_1",
+      title: "Sources",
+      markdown: "[ev_44444444] [ev_22222222] [ev_11111111] [ev_33333333] [ev_22222222]",
+      frozenEvidence: evidence,
+      audit: {
+        validCitations: ["ev_44444444", "ev_22222222", "ev_11111111", "ev_33333333"],
+        missingCitations: [],
+        unusedEvidenceIds: ["ev_55555555"],
+      },
+      generatedAt: "2026-12-19T10:00:00Z",
+    });
+    mountedWrappers.push(wrapper);
+    for (const [kind, number] of [
+      ["data", 3],
+      ["compute", 2],
+      ["agent_report", 4],
+      ["data_gap", 1],
+    ]) {
+      const group = wrapper.get(`[data-testid="source-group-${kind}"]`);
+      expect(group.findAll("button")).toHaveLength(1);
+      expect(group.get("button").text()).toContain(`[${number}]`);
+    }
+    expect(document.body.querySelector('[data-testid="citation-drawer"]')).toBeNull();
+    await wrapper.get('[data-testid="cited-source-item-4"] button').trigger("click");
+    const drawer = document.body.querySelector('[data-testid="citation-drawer"]');
+    expect(drawer?.textContent).toContain("ev_33333333");
+    expect(drawer?.textContent).toContain("专家报告");
+    expect(drawer?.textContent).toContain("specialist:risk");
+  });
+
   it("TC-WEB-02: renders clickable [1] citation badge, opens CitationDrawer, shows dangling alert and unused evidence", async () => {
     const citedEv = makeEvidence({
       evidenceId: "ev_11111111",
@@ -147,7 +279,7 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
     expect(unusedSection.text()).toContain("已收集未引用");
     const unusedItem = wrapper.find('[data-testid="unused-evidence-item-ev_22222222"]');
     expect(unusedItem.exists()).toBe(true);
-    expect(unusedItem.text()).toContain("ev_22222222");
+    expect(unusedItem.text()).toContain("AAPL Peer Multiples");
 
     // Click [1] badge inside report body -> opens CitationDrawer with metadata & safe link
     const badgeBtn = wrapper.find('[data-testid="citation-badge-1"]');
@@ -181,7 +313,8 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
     const ev2 = makeEvidence({ evidenceId: "ev_bbbb2222", title: "Evidence B" });
     const bundle: ReportBundle = {
       schemaVersion: 1,
-      markdown: "Combined valuation [ev_aaaa1111, ev_bbbb2222].",
+      markdown:
+        "Combined valuation [ev_aaaa1111, ev_bbbb2222; ev_aaaa1111, ev_bbbb2222]. Repeated separately [ev_aaaa1111].",
       frozenEvidence: [ev1, ev2],
       audit: {
         validCitations: ["ev_aaaa1111", "ev_bbbb2222"],
@@ -193,8 +326,10 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
     const wrapper = mount(ReportReader, { props: { bundle } });
     mountedWrappers.push(wrapper);
 
-    expect(wrapper.find('[data-testid="citation-badge-1"]').text()).toBe("[1]");
-    expect(wrapper.find('[data-testid="citation-badge-2"]').text()).toBe("[2]");
+    const first = wrapper.findAll('[data-testid="citation-badge-1"]');
+    const second = wrapper.findAll('[data-testid="citation-badge-2"]');
+    expect(first.map((badge) => badge.text())).toEqual(["[1]", "[1]"]);
+    expect(second.map((badge) => badge.text())).toEqual(["[2]"]);
   });
 
   it("TC-SEC-06: blocks XSS payloads in Markdown & frozenEvidence and downgrades javascript: URLs", async () => {
@@ -239,15 +374,10 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
     expect(reportHtmlLower).not.toContain("onerror=");
     expect(reportHtmlLower).not.toContain("onload=");
     expect(reportHtmlLower).not.toContain("<iframe");
-    expect(reportHtmlLower).not.toContain("javascript:");
-
-    // Markdown malicious link is rendered without href
+    // Rejected Markdown destinations remain inert text under the strict parser policy.
     const reportBody = wrapper.find('[data-testid="report-body"]');
-    const inlineAnchor = Array.from(reportBody.element.querySelectorAll("a")).find(
-      (a) => a.textContent === "点击",
-    );
-    expect(inlineAnchor).toBeDefined();
-    expect(inlineAnchor?.getAttribute("href")).toBeNull();
+    expect(reportBody.text()).toContain("点击");
+    expect(reportBody.find("a[href], img[src]").exists()).toBe(false);
 
     // Click [1] -> evilEv in CitationDrawer: no XSS & no clickable javascript: link
     await wrapper.find('[data-testid="citation-badge-1"]').trigger("click");
@@ -354,6 +484,8 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
     mountedWrappers.push(timeline);
 
     expect(timeline.find('[data-testid="verified-tool-badge"]').exists()).toBe(true);
+    expect(timeline.find('[data-testid="tool-denied-alert-2"]').text()).not.toContain("bash");
+    await timeline.setProps({ trace: true });
     expect(timeline.find('[data-testid="tool-denied-alert-2"]').text()).toContain("bash");
     expect(timeline.find('[data-testid="timeline-quota-alert"]').exists()).toBe(true);
     expect(timeline.text()).not.toMatch(/\bACP\b|\bMCP\b/i);
@@ -431,13 +563,16 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
     const requests: Array<{ url: string; method: string; body?: string }> = [];
     const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (url === "/auth/session") return new Response(null, { status: 204 });
       const method = init?.method ?? "GET";
       const bodyText = typeof init?.body === "string" ? init.body : undefined;
       requests.push({ url, method, ...(bodyText !== undefined ? { body: bodyText } : {}) });
 
+      if (url.endsWith("/api/research-preference")) return new Response(bodyText, { status: 200 });
       if (url.endsWith("/api/preflight")) {
         return new Response(
           JSON.stringify({
+            preference: { agentId: "agy" },
             agents: [
               { id: "agy", name: "agy", available: true, command: "agy" },
               { id: "codex", name: "codex", available: true, command: "codex" },
@@ -555,7 +690,7 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
     expect(wrapper.find('[data-testid="researching-view"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="research-home"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="stage-timeline"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="raw-trace-drawer"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="raw-trace-drawer"]').exists()).toBe(false);
 
     // Simulate tool.denied + quota pause event
     client.ingestEvents([
@@ -628,9 +763,7 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
 
     expect(wrapper.find('[data-testid="report-view"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="report-reader"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="citation-audit-badge"]').text()).toContain(
-      "全部 1 处引用已核验",
-    );
+    expect(wrapper.find('[data-testid="citation-audit-badge"]').text()).toContain("1 条引用已匹配");
     expect(wrapper.find('[data-testid="report-denied-badge"]').text()).toContain("已拦截 1 次");
 
     // Click process drawer button -> opens Process & Evidence Sheet
@@ -647,7 +780,7 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
     expect(wrapper.find('[data-testid="report-view"]').exists()).toBe(false);
   });
 
-  it("App.vue displays clear 401 bootstrap guidance on Home when unauthenticated", async () => {
+  it("App.vue displays offline retry on Home when the local service is unavailable", async () => {
     class StubSocket implements BridgeWebSocket {
       readyState = 1;
       send(): void {}
@@ -655,7 +788,7 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
     }
 
     const fetchImpl = vi.fn(async () => {
-      return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
+      throw new TypeError("Failed to fetch");
     });
 
     useBridgeClient({
@@ -672,12 +805,12 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
     await nextTick();
 
     expect(wrapper.find('[data-testid="research-home"]').exists()).toBe(true);
-    const authBanner = wrapper.find('[data-testid="auth-required-banner"]');
+    const authBanner = wrapper.find('[data-testid="connection-error-banner"]');
     expect(authBanner.exists()).toBe(true);
-    expect(authBanner.text()).toContain("专属链接");
-    expect(wrapper.find('[data-testid="retry-auth-btn"]').exists()).toBe(true);
+    expect(authBanner.text()).toContain("确认 Anchor 正在运行");
+    expect(wrapper.find('[data-testid="retry-connection-btn"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="api-error-alert"]').exists()).toBe(false);
-    expect(wrapper.find('[data-testid="env-status-pill"]').text()).toContain("未安全连接");
+    expect(wrapper.find('[data-testid="env-status-pill"]').text()).toContain("本地连接异常");
     expect(wrapper.text()).not.toMatch(/\bACP\b|\bMCP\b/i);
   });
 });

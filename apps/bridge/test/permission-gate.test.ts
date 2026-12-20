@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RequestPermissionRequest } from "@agentclientprotocol/sdk";
 import { WORKBENCH_SCHEMA_VERSION, toolDeniedEventSchema } from "@anchor/shared";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_AGENT_PROFILES,
   classifyAgentError,
@@ -35,6 +35,7 @@ function createTempDir(): string {
 }
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir !== undefined) {
@@ -526,7 +527,7 @@ describe("agent-profiles", () => {
 
     const codex = getAgentProfile("codex", { configPath: missingConfig });
     expect(codex?.command).toBe("codex-acp");
-    expect(codex?.fallbackCommands).toEqual(["codex"]);
+    expect(codex?.fallbackCommands).toBeUndefined();
     expect(codex?.mcpTransport).toBe("stdio");
 
     // Ensure DEFAULT_AGENT_PROFILES are not mutated by caller edits
@@ -622,6 +623,7 @@ describe("agent-profiles", () => {
   });
 
   it("detects available agents in PATH including fallbackCommands and direct executable paths", () => {
+    vi.stubEnv("CODEX_PATH", undefined);
     const dir = createTempDir();
     const binDir = join(dir, "bin");
     const agyBin = join(binDir, "agy");
@@ -639,6 +641,7 @@ describe("agent-profiles", () => {
     const detected = detectAvailableAgents({
       configPath: join(dir, "nonexistent.json"),
       pathEnv: tempBin,
+      isExecutable: (p) => p === realAgy || p === realCodex,
     });
 
     const agy = detected.find((a) => a.id === "agy");
@@ -649,8 +652,8 @@ describe("agent-profiles", () => {
 
     const codex = detected.find((a) => a.id === "codex");
     expect(codex?.available).toBe(true);
-    expect(codex?.command).toBe("codex");
-    expect(codex?.resolvedCommand).toBe(realCodex);
+    expect(codex?.command).toBe("codex-acp");
+    expect(codex?.resolvedCommand).toMatch(/codex-acp/);
     expect(codex?.mcpTransport).toBe("stdio");
 
     // Also test with injected isExecutable and missing binaries
@@ -659,7 +662,8 @@ describe("agent-profiles", () => {
       pathEnv: binDir,
       isExecutable: (p) => p === agyBin || p === codexFallbackBin,
     });
-    expect(noneDetected.every((a) => a.available)).toBe(true);
+    expect(noneDetected.find((a) => a.id === "agy")?.available).toBe(true);
+    expect(noneDetected.find((a) => a.id === "codex")?.available).toBe(true);
 
     const unavailable = detectAvailableAgents({
       configPath: join(dir, "nonexistent.json"),

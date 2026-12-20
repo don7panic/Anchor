@@ -1,16 +1,24 @@
 <script setup lang="ts">
+import AnalystsOverview from "@/components/AnalystsOverview.vue";
+import BullBearDebate from "@/components/BullBearDebate.vue";
+import ExecutiveVerdictCard from "@/components/ExecutiveVerdictCard.vue";
+import ResearchMarkdown from "@/components/ResearchMarkdown.vue";
+import RiskExecutionPanel from "@/components/RiskExecutionPanel.vue";
+import TickerHeader from "@/components/TickerHeader.vue";
 import Alert from "@/components/ui/Alert.vue";
 import Badge from "@/components/ui/Badge.vue";
 import Button from "@/components/ui/Button.vue";
+import type { SpecialistActivityState } from "@/composables/useBridgeClient";
+import { researchReportView } from "@/utils/adapters/research-report";
 import {
   type ReportExportMeta,
   buildOfflineReportHtml,
   buildReportMarkdown,
   downloadTextFile,
   sanitizeDisplayText,
-  sanitizeMarkdownHtml,
   triggerPrintPdf,
 } from "@/utils/export-report";
+import { formatDateTime } from "@/utils/format";
 import {
   type CitationAuditResult,
   type CitationSource,
@@ -21,21 +29,25 @@ import {
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   Download,
   FileCode2,
   FileText,
-  ListChecks,
   Printer,
   ShieldAlert,
+  Terminal,
 } from "lucide-vue-next";
-import { computed } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 
 interface Props {
   bundle: ReportBundle;
+  plan?: boolean;
   ticker?: string | null;
   agentId?: string | null;
   processEvidenceCount?: number | null;
   deniedCount?: number;
+  specialists?: readonly SpecialistActivityState[];
+  portfolio?: boolean;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -65,18 +77,27 @@ const evidenceById = computed(() => {
   return map;
 });
 
-const sourceByNumber = computed(() => {
-  const map = new Map<number, CitationSource>();
-  for (const src of audit.value.sources) {
-    map.set(src.n, src);
-  }
-  return map;
-});
-
 const unusedRecords = computed<EvidenceRecord[]>(() =>
   audit.value.unusedEvidenceIds
     .map((id) => evidenceById.value.get(id))
     .filter((item): item is EvidenceRecord => item !== undefined),
+);
+
+const sourceGroups = computed(() =>
+  (
+    [
+      ["data", "原始数据"],
+      ["compute", "量化计算"],
+      ["agent_report", "专家报告"],
+      ["data_gap", "数据缺口"],
+    ] as const
+  )
+    .map(([kind, label]) => ({
+      kind,
+      label,
+      sources: audit.value.sources.filter((source) => source.kind === kind),
+    }))
+    .filter((group) => group.sources.length > 0),
 );
 
 const safeReportTitle = computed(() => {
@@ -85,159 +106,37 @@ const safeReportTitle = computed(() => {
 });
 
 const safeGeneratedAt = computed(() =>
-  props.bundle.generatedAt ? sanitizeDisplayText(props.bundle.generatedAt) : "",
+  props.bundle.generatedAt ? formatDateTime(props.bundle.generatedAt) : "",
 );
+
+const view = computed(() =>
+  researchReportView(
+    props.bundle,
+    {
+      plan: props.plan ?? false,
+      ticker: props.ticker,
+      portfolio: props.portfolio ?? false,
+      specialists: props.specialists ?? [],
+    },
+    audit.value,
+  ),
+);
+const reportOpen = ref(!view.value.structured);
+const reportToggle = ref<HTMLButtonElement | null>(null);
+watch(
+  () => view.value.structured,
+  (structured) => {
+    reportOpen.value = !structured;
+  },
+);
+async function openReport() {
+  reportOpen.value = true;
+  await nextTick();
+  reportToggle.value?.focus();
+  reportToggle.value?.scrollIntoView?.({ block: "start" });
+}
 
 const safeTicker = computed(() => (props.ticker ? sanitizeDisplayText(props.ticker) : ""));
-
-const totalEvidenceBadgeCount = computed(
-  () => props.processEvidenceCount ?? props.bundle.frozenEvidence.length,
-);
-
-const BRACKET_GROUP_REGEX = /\[([^\]]+)\]/g;
-
-function enhanceCitationsInHtml(
-  sanitizedHtml: string,
-  sourcesMap: ReadonlyMap<number, CitationSource>,
-  missingIds: readonly string[],
-): string {
-  if (typeof document === "undefined") {
-    return sanitizedHtml;
-  }
-
-  const missingSet = new Set(missingIds);
-  const template = document.createElement("template");
-  template.innerHTML = sanitizedHtml;
-
-  const walker = document.createTreeWalker(template.content, NodeFilter.SHOW_TEXT);
-  const textNodes: Text[] = [];
-  let current = walker.nextNode();
-  while (current !== null) {
-    if (current.nodeType === Node.TEXT_NODE) {
-      const parentTag = current.parentElement?.tagName.toLowerCase();
-      if (parentTag !== "code" && parentTag !== "pre") {
-        textNodes.push(current as Text);
-      }
-    }
-    current = walker.nextNode();
-  }
-
-  for (const textNode of textNodes) {
-    const rawText = textNode.nodeValue ?? "";
-    if (!rawText.includes("[")) {
-      continue;
-    }
-
-    BRACKET_GROUP_REGEX.lastIndex = 0;
-    let lastIndex = 0;
-    let replaced = false;
-    const fragment = document.createDocumentFragment();
-
-    for (const match of rawText.matchAll(BRACKET_GROUP_REGEX)) {
-      const whole = match[0];
-      const inner = match[1];
-      const matchIndex = match.index ?? 0;
-      if (inner === undefined) {
-        continue;
-      }
-
-      const tokens = inner
-        .split(/[,;]/)
-        .map((part) => part.trim())
-        .filter((part) => part.length > 0);
-
-      const allValidCitationTokens =
-        tokens.length > 0 &&
-        tokens.every((token) => {
-          if (/^\d+$/.test(token)) {
-            return sourcesMap.has(Number(token));
-          }
-          return missingSet.has(token);
-        });
-
-      if (!allValidCitationTokens) {
-        continue;
-      }
-
-      if (matchIndex > lastIndex) {
-        fragment.appendChild(document.createTextNode(rawText.slice(lastIndex, matchIndex)));
-      }
-
-      for (const token of tokens) {
-        if (/^\d+$/.test(token)) {
-          const n = Number(token);
-          const src = sourcesMap.get(n);
-          if (src) {
-            const sup = document.createElement("sup");
-            sup.className = "mx-0.5 inline-flex align-baseline";
-
-            const btn = document.createElement("button");
-            btn.type = "button";
-            btn.setAttribute("data-citation-n", String(n));
-            btn.setAttribute("data-evidence-id", src.evidenceId);
-            btn.setAttribute("data-testid", `citation-badge-${n}`);
-            btn.className =
-              "inline-flex cursor-pointer items-center rounded bg-primary/10 px-1.5 py-0.5 text-[11px] font-semibold leading-none text-primary transition-colors hover:bg-primary/20 focus:outline-none focus:ring-2 focus:ring-ring";
-            btn.textContent = `[${n}]`;
-
-            sup.appendChild(btn);
-            fragment.appendChild(sup);
-          }
-        } else if (missingSet.has(token)) {
-          const span = document.createElement("span");
-          span.setAttribute("role", "alert");
-          span.setAttribute("data-missing-citation", token);
-          span.setAttribute("data-testid", `inline-missing-citation-${token}`);
-          span.className =
-            "mx-0.5 inline-flex items-center rounded border border-destructive/50 bg-destructive/10 px-1.5 py-0.5 font-mono text-xs font-medium text-destructive";
-          span.textContent = `[未核验引用: ${token}]`;
-          fragment.appendChild(span);
-        }
-      }
-
-      lastIndex = matchIndex + whole.length;
-      replaced = true;
-    }
-
-    if (!replaced) {
-      continue;
-    }
-
-    if (lastIndex < rawText.length) {
-      fragment.appendChild(document.createTextNode(rawText.slice(lastIndex)));
-    }
-    textNode.parentNode?.replaceChild(fragment, textNode);
-  }
-
-  const container = document.createElement("div");
-  container.appendChild(template.content);
-  return container.innerHTML;
-}
-
-const renderedBodyHtml = computed(() => {
-  const cleanHtml = sanitizeMarkdownHtml(audit.value.numberedMarkdown);
-  return enhanceCitationsInHtml(cleanHtml, sourceByNumber.value, audit.value.missingCitations);
-});
-
-function handleBodyClick(event: MouseEvent): void {
-  const target = event.target as HTMLElement | null;
-  const trigger = target?.closest<HTMLElement>("[data-citation-n]");
-  if (!trigger) {
-    return;
-  }
-  const n = Number(trigger.getAttribute("data-citation-n"));
-  if (!Number.isInteger(n)) {
-    return;
-  }
-  const source = sourceByNumber.value.get(n);
-  if (!source) {
-    return;
-  }
-  emit("selectCitation", {
-    source,
-    evidence: evidenceById.value.get(source.evidenceId) ?? null,
-  });
-}
 
 function handleSourceClick(source: CitationSource): void {
   emit("selectCitation", {
@@ -268,7 +167,11 @@ function exportMarkdown(): void {
   downloadTextFile(`${baseName}.md`, md, "text/markdown;charset=utf-8");
 }
 
-function exportPdf(): void {
+async function exportPdf(): Promise<void> {
+  if (!reportOpen.value) {
+    reportOpen.value = true;
+    await nextTick();
+  }
   triggerPrintPdf();
 }
 
@@ -287,12 +190,14 @@ function safeItemTitle(
     >
       <div class="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-2.5 px-4 py-2.5 sm:px-6">
         <div class="flex flex-wrap items-center gap-2">
-          <Badge v-if="safeTicker" variant="secondary" class="font-mono font-semibold">
+          <Badge v-if="safeTicker && !portfolio && !view.structured" variant="secondary" class="font-mono font-semibold">
             {{ safeTicker }}
           </Badge>
 
+          <Badge v-if="plan" variant="outline">研究计划 · 非研究报告</Badge>
+          <Badge v-else-if="audit.sources.length === 0" variant="outline" data-testid="citation-audit-badge">历史证据不足 · 非有效研究</Badge>
           <Badge
-            v-if="audit.missingCitations.length > 0"
+            v-else-if="audit.missingCitations.length > 0"
             variant="destructive"
             data-testid="citation-audit-badge"
             class="gap-1"
@@ -307,7 +212,7 @@ function safeItemTitle(
             class="gap-1 border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
           >
             <CheckCircle2 class="h-3 w-3" />
-            全部 {{ audit.sources.length }} 处引用已核验
+            {{ audit.sources.length }} 条引用已匹配（非事实认证）
           </Badge>
 
           <button
@@ -363,30 +268,31 @@ function safeItemTitle(
 
           <Button
             v-if="processEvidenceCount !== null"
-            variant="outline"
+            variant="ghost"
             size="sm"
             data-testid="open-process-drawer-btn"
             class="h-8 gap-1.5 text-xs"
             @click="emit('openProcess')"
           >
-            <ListChecks class="h-3.5 w-3.5" />
-            研究过程与证据 ({{ totalEvidenceBadgeCount }})
+            <Terminal class="h-3.5 w-3.5" />
+            Trace
           </Button>
         </div>
       </div>
     </div>
 
-    <div class="mx-auto max-w-3xl space-y-8 px-4 py-8 sm:px-6">
-      <header class="space-y-2 border-b pb-5">
+    <div class="mx-auto" :class="view.structured ? 'max-w-4xl space-y-4 px-3 py-4 sm:px-5' : 'max-w-3xl space-y-8 px-4 py-8 sm:px-6'">
+      <header class="space-y-1.5 pb-1">
         <div class="flex flex-wrap items-center gap-2">
-          <h1 data-testid="report-title" class="text-2xl font-semibold tracking-tight sm:text-3xl">
+          <h1 data-testid="report-title" class="research-heading text-xl font-semibold tracking-tight sm:text-2xl">
             {{ safeReportTitle }}
           </h1>
         </div>
         <p class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
           <span v-if="safeGeneratedAt">生成时间：{{ safeGeneratedAt }}</span>
           <span v-if="agentId">分析引擎：{{ sanitizeDisplayText(agentId) }}</span>
-          <span>已引用 {{ audit.sources.length }} 条核验证据</span>
+          <span>已引用 {{ audit.sources.length }} 条证据</span>
+          <span v-if="processEvidenceCount !== null">本轮新增 {{ processEvidenceCount }} 条 · 冻结账本 {{ bundle.frozenEvidence.length }} 条</span>
           <span v-if="unusedRecords.length > 0">已收集未引用 {{ unusedRecords.length }} 条</span>
         </p>
       </header>
@@ -416,47 +322,61 @@ function safeItemTitle(
         </template>
       </Alert>
 
-      <article
-        data-testid="report-body"
-        class="prose prose-sm max-w-none space-y-4 text-[15px] leading-7 text-foreground/95 [&_a]:text-primary [&_a]:underline [&_blockquote]:rounded-r-lg [&_blockquote]:border-l-4 [&_blockquote]:border-primary/30 [&_blockquote]:bg-muted/20 [&_blockquote]:px-4 [&_blockquote]:py-1.5 [&_blockquote]:text-muted-foreground [&_code]:rounded [&_code]:bg-muted [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-xs [&_h1]:mt-6 [&_h1]:text-xl [&_h1]:font-bold [&_h2]:mt-8 [&_h2]:border-b [&_h2]:pb-1.5 [&_h2]:text-lg [&_h2]:font-semibold [&_h3]:mt-5 [&_h3]:text-base [&_h3]:font-semibold [&_li]:my-1 [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:my-2.5 [&_pre]:overflow-x-auto [&_pre]:rounded-lg [&_pre]:border [&_pre]:bg-muted/40 [&_pre]:p-3.5 [&_table]:my-4 [&_table]:w-full [&_table]:border-collapse [&_table]:text-sm [&_td]:border [&_td]:border-border [&_td]:px-3 [&_td]:py-2 [&_th]:border [&_th]:border-border [&_th]:bg-muted/40 [&_th]:px-3 [&_th]:py-2 [&_th]:text-left [&_th]:font-semibold [&_tr:nth-child(even)]:bg-muted/15 [&_ul]:list-disc [&_ul]:pl-5"
-        v-html="renderedBodyHtml"
-        @click="handleBodyClick"
-      />
-
+      <ExecutiveVerdictCard v-if="view.structured" :verdict="view.verdict" :sources="view.sources" @select-citation="handleSourceClick" />
+      <TickerHeader v-if="!plan && (view.structured || view.markets.length)" :markets="view.markets" :single-symbol="view.singleSymbol" :requested-ticker="view.requestedTicker" :sources="view.sources" @select-citation="handleSourceClick" />
+      <AnalystsOverview v-if="view.structured" :dimensions="view.dimensions" :specialists="view.specialists" :sources="view.sources" @select-citation="handleSourceClick" @open-report="openReport" />
+      <BullBearDebate v-if="view.structured" :debate="view.debate" :sources="view.sources" @select-citation="handleSourceClick" />
+      <RiskExecutionPanel v-if="view.structured" :risk="view.riskExecution" :risk-calculations="view.riskCalculations" :sources="view.sources" @select-citation="handleSourceClick" />
+      <button v-if="view.structured" ref="reportToggle" type="button" data-testid="full-report-toggle" :aria-expanded="reportOpen" class="flex w-full items-center justify-between rounded-lg border bg-card px-4 py-3 text-sm font-semibold hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="reportOpen = !reportOpen">
+        <span class="flex items-center gap-2"><FileText class="h-4 w-4 text-primary" />完整研报</span>
+        <ChevronDown class="h-4 w-4 text-muted-foreground" :class="{ 'rotate-180': reportOpen }" />
+      </button>
+      <div v-if="reportOpen" class="space-y-6">
+        <ResearchMarkdown
+          :content="bundle.markdown"
+          :sources="audit.sources"
+          :missing-citations="audit.missingCitations"
+          @select-citation="handleSourceClick"
+        />
+      </div>
       <section
         data-testid="cited-sources-section"
         class="space-y-3 border-t pt-6"
       >
         <h3 class="flex items-center gap-1.5 text-sm font-semibold">
           <FileText class="h-4 w-4 text-primary" />
-          <span>已引用证据来源 ({{ audit.sources.length }})</span>
+          <span>来源 · {{ audit.sources.length }} 条引用</span>
         </h3>
 
         <p v-if="audit.sources.length === 0" class="text-xs text-muted-foreground">
           报告正文中暂无可点击引用来源。
         </p>
 
-        <ol v-else class="grid gap-2.5 sm:grid-cols-2">
-          <li
-            v-for="src in audit.sources"
-            :key="src.evidenceId"
-            :data-testid="`cited-source-item-${src.n}`"
-          >
-            <button
-              type="button"
-              class="flex w-full items-start gap-2.5 rounded-xl border bg-muted/20 p-3 text-left text-xs transition-colors hover:bg-muted/45"
-              @click="handleSourceClick(src)"
+        <div v-for="group in sourceGroups" :key="group.kind" :data-testid="'source-group-' + group.kind" class="space-y-1.5">
+          <h4 class="text-xs font-medium text-muted-foreground">{{ group.label }} · {{ group.sources.length }}</h4>
+          <ol class="flex flex-wrap gap-2">
+            <li
+              v-for="src in group.sources"
+              :key="src.evidenceId"
+              :data-testid="`cited-source-item-${src.n}`"
+              class="min-w-0 max-w-full"
             >
-              <Badge class="shrink-0">[{{ src.n }}]</Badge>
-              <div class="min-w-0 space-y-0.5">
-                <p class="truncate font-medium text-foreground">{{ safeItemTitle(src) }}</p>
-                <p class="truncate text-muted-foreground">
-                  {{ sanitizeDisplayText(src.source) }} · {{ sanitizeDisplayText(src.asOf) }}
-                </p>
-              </div>
-            </button>
-          </li>
-        </ol>
+              <button
+                type="button"
+                class="flex max-w-full items-start gap-2 rounded-md border bg-card px-2.5 py-2 text-left text-xs hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                @click="handleSourceClick(src)"
+              >
+                <Badge class="shrink-0">[{{ src.n }}]</Badge>
+                <div class="min-w-0 space-y-0.5 [overflow-wrap:anywhere]">
+                  <p class="font-medium text-foreground">{{ safeItemTitle(src) }}</p>
+                  <p class="text-muted-foreground">
+                    {{ sanitizeDisplayText(src.source) }} · {{ sanitizeDisplayText(src.asOf) }}
+                  </p>
+                </div>
+              </button>
+            </li>
+          </ol>
+        </div>
       </section>
 
       <section
@@ -469,7 +389,7 @@ function safeItemTitle(
         </div>
 
         <p v-if="unusedRecords.length === 0" class="text-xs text-muted-foreground">
-          全部已收集证据均已在正文中引用。
+          {{ bundle.frozenEvidence.length === 0 ? '暂无已收集证据。' : '全部已收集证据均已在正文中引用。' }}
         </p>
 
         <ul v-else class="grid gap-2.5 sm:grid-cols-2">
@@ -486,7 +406,7 @@ function safeItemTitle(
               <div class="min-w-0 space-y-0.5">
                 <p class="truncate font-medium text-foreground">{{ safeItemTitle(item) }}</p>
                 <p class="truncate font-mono text-[11px] text-muted-foreground">
-                  {{ item.evidenceId }} · {{ sanitizeDisplayText(item.source) }}
+                  {{ sanitizeDisplayText(item.source) }}
                 </p>
               </div>
               <Badge variant="secondary" class="shrink-0 text-[10px]">已收集未引用</Badge>

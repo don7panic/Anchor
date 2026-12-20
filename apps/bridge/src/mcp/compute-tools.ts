@@ -55,6 +55,7 @@ export interface QuantToolExecutionSuccess {
   title: string;
   computed: Record<string, unknown>;
   inputEvidenceIds: string[];
+  riskPriceHistoryEvidenceId?: string;
 }
 
 export interface QuantToolExecutionFailure {
@@ -628,6 +629,7 @@ function executeQuantDcf(
 function executeQuantRisk(
   args: Record<string, unknown>,
   inputs: string[],
+  rawArgs: Record<string, unknown>,
 ): QuantToolExecutionResult {
   const rawRiskFree = args.riskFreePct ?? args.risk_free_pct ?? 0;
   if (!isFiniteNumber(rawRiskFree)) {
@@ -670,13 +672,49 @@ function executeQuantRisk(
 
   const risk = riskOf(series, rawRiskFree);
   if ("error" in risk) return failCompute(risk.error);
+  const historyId = riskPriceHistoryReference(
+    args.series == null ? rawArgs : rawArgs.series,
+    args.series ?? args,
+  );
   return {
     ok: true,
     source: "quant:risk",
     title: `Risk Metrics (${series.label})`,
     computed: risk,
     inputEvidenceIds: inputs,
+    ...(historyId ? { riskPriceHistoryEvidenceId: historyId } : {}),
   };
+}
+
+/** Record a source only when both effective columns come from the same evidence.
+ * Market identity is checked against the frozen history snapshot when rendering. */
+function riskPriceHistoryReference(raw: unknown, resolved: unknown): string | undefined {
+  if (!isPlainRecord(raw) || !isPlainRecord(resolved)) return undefined;
+  if (
+    typeof raw.ref === "string" &&
+    (raw.path === undefined || raw.path === "") &&
+    resolved.values == null &&
+    resolved.prices == null
+  ) {
+    return raw.ref;
+  }
+  const dates = raw.dates;
+  // Match parsePriceSeriesObject's precedence after reference resolution.
+  const prices =
+    resolved.values != null ? raw.values : resolved.prices != null ? raw.prices : raw.closes;
+  if (
+    !isPlainRecord(dates) ||
+    !isPlainRecord(prices) ||
+    typeof dates.ref !== "string" ||
+    dates.ref !== prices.ref ||
+    typeof dates.path !== "string" ||
+    typeof prices.path !== "string"
+  )
+    return undefined;
+  // Direct dates/closes columns or matching slices. Other paths are unconfirmed.
+  const dateSlice = /^\.?dates(\[(?:-?\d+)?:(?:-?\d+)?\])?$/.exec(dates.path);
+  const priceSlice = /^\.?closes(\[(?:-?\d+)?:(?:-?\d+)?\])?$/.exec(prices.path);
+  return dateSlice && priceSlice && dateSlice[1] === priceSlice[1] ? dates.ref : undefined;
 }
 
 function executeQuantSeries(
@@ -1325,7 +1363,7 @@ export async function executeQuantTool(
     case "quant_dcf":
       return executeQuantDcf(resolvedValue, inputEvidenceIds);
     case "quant_risk":
-      return executeQuantRisk(resolvedValue, inputEvidenceIds);
+      return executeQuantRisk(resolvedValue, inputEvidenceIds, normalizedArgs);
     case "quant_series":
       return executeQuantSeries(resolvedValue, inputEvidenceIds);
     case "quant_correlation":

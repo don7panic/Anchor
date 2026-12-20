@@ -247,7 +247,7 @@ function sanitizeElementTree(root: ParentNode): void {
   }
 }
 
-function sanitizeHtmlFragment(rawHtml: string): string {
+export function sanitizeHtmlFragment(rawHtml: string): string {
   let html = rawHtml;
 
   const fragment = parseInertFragment(html);

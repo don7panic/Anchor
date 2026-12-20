@@ -1,5 +1,8 @@
 import {
+  DEFAULT_RESEARCH_PREFERENCE,
   type EvidenceRecord,
+  type ModelCatalog,
+  type ModelSelection,
   type NormalizedErrorCode,
   type ReportBundle,
   type ResearchMode,
@@ -8,12 +11,16 @@ import {
   WORKBENCH_SCHEMA_VERSION,
   type WorkbenchEvent,
   citationsOf,
+  modelSelectionSchema,
 } from "@anchor/shared";
 import {
   type LocalAgentProfile,
   classifyAgentError,
   loadAgentProfiles,
+  resolveCodexAcpExecutable,
+  resolveCodexExecutable,
 } from "../acp/agent-profiles.js";
+import { AUTO_OVERVIEW_REQUIREMENT } from "../acp/final-report.js";
 import {
   type AcpRunResult,
   AcpRunnerError,
@@ -36,6 +43,8 @@ import type {
   RunAgentRequest,
   RunAgentResult,
 } from "../mcp/server.js";
+import { frozenMarketSnapshots } from "../server/market-snapshot.js";
+import { validatedOverview } from "../server/research-overview.js";
 import { listSkillSummaries, loadCatalogSkill } from "../skills/loader.js";
 
 export const DEFAULT_RUN_TIMEOUT_MS = 10 * 60 * 1000;
@@ -75,7 +84,7 @@ export interface RunManagerOptions {
   now?: () => string;
 }
 
-export interface StartRunOptions {
+export interface StartRunOptions extends ModelSelection {
   prompt: string;
   agentId?: string;
   mode?: ResearchMode;
@@ -86,7 +95,7 @@ export interface StartRunOptions {
   extraEnv?: Record<string, string>;
 }
 
-export interface StartTurnOptions {
+export interface StartTurnOptions extends ModelSelection {
   prompt: string;
   mode?: ResearchMode;
   skillId?: string;
@@ -97,7 +106,7 @@ export interface StartTurnOptions {
   extraEnv?: Record<string, string>;
 }
 
-export interface ResumeRunOptions {
+export interface ResumeRunOptions extends ModelSelection {
   agentId?: string;
   prompt?: string;
   mode?: ResearchMode;
@@ -346,6 +355,28 @@ export function buildPriorTurnsContext(
   return Buffer.byteLength(result, "utf8") <= maxBytes ? result : truncateUtf8(result, maxBytes);
 }
 
+class IncompleteReportError extends Error {}
+
+export function requireReport(
+  result: Pick<AcpRunResult, "stopReason" | "finalMessage">,
+  evidence: EvidenceRecord[],
+  plan = false,
+): void {
+  if (result.stopReason !== "end_turn" || !result.finalMessage.trim()) {
+    throw new IncompleteReportError("报告未完成：缺少完整最终答复或正常结束信号。");
+  }
+  const audit = citationsOf(result.finalMessage, evidence);
+  if (
+    audit.missingCitations.length ||
+    (!plan &&
+      !evidence.some(
+        (record) => record.kind === "data" && audit.validCitations.includes(record.evidenceId),
+      ))
+  ) {
+    throw new IncompleteReportError("证据不足：报告必须引用真实数据且无缺失引用。");
+  }
+}
+
 function userFacingFailureCopy(
   errorCode: NormalizedErrorCode,
   abortReason?: AbortReason,
@@ -417,6 +448,56 @@ export class RunManager {
     this.now = options.now ?? (() => new Date().toISOString());
   }
 
+  private catalogRunner: AcpSessionRunner | undefined;
+
+  assertEngineEnabled(agentId: string): void {
+    if (!this.repository.isEngineEnabled(agentId)) throw new Error(`ENGINE_DISABLED: ${agentId}`);
+  }
+
+  setEngineEnabled(agentId: string, enabled: boolean): void {
+    if (
+      [...this.activeRuns.values()].some((run) => run.agentId === agentId) ||
+      (agentId === "codex" && this.catalogRunner)
+    )
+      throw new Error("ENGINE_ACTIVE: stop the active run first");
+    this.repository.setEngineEnabled(agentId, enabled);
+  }
+
+  async probeCatalog(modelId?: string, effortId?: string): Promise<ModelCatalog> {
+    this.assertEngineEnabled("codex");
+    if (this.catalogRunner) throw new Error("Catalog probe already running");
+    const profile = this.resolveProfiles().find((p) => p.id === "codex");
+    if (!profile) throw new Error("Codex profile unavailable");
+    const command = profile.command === "codex-acp" ? resolveCodexAcpExecutable() : profile.command;
+    const executable = profile.command === "codex-acp" ? resolveCodexExecutable() : undefined;
+    if (!command || (profile.command === "codex-acp" && !executable))
+      throw new Error("Codex unavailable");
+    const runId = this.mcpServer.registerRun("catalog", {
+      allowDelegation: false,
+      maxToolCalls: 0,
+      catalogOnly: true,
+    });
+    try {
+      const runner = new AcpSessionRunner({
+        command,
+        args: profile.args,
+        mcpTransport: profile.mcpTransport,
+        codexFullAccess: profile.command === "codex-acp",
+        mcpUrl: this.mcpServer.getEndpointUrl(runId),
+        hasListedMcpTools: () => this.mcpServer.hasListedTools(runId),
+        selection: { modelId, effortId },
+        ...(executable ? { extraEnv: { CODEX_PATH: executable } } : {}),
+      });
+      this.catalogRunner = runner;
+      return await runner.probe();
+    } catch {
+      throw new Error("Codex catalog unavailable or requested model not supported");
+    } finally {
+      this.catalogRunner = undefined;
+      this.mcpServer.unregisterRun(runId);
+    }
+  }
+
   isRunning(sessionId: string): boolean {
     return this.activeRuns.has(sessionId);
   }
@@ -452,6 +533,7 @@ export class RunManager {
       sessionId: event.sessionId,
       ...(turnId !== undefined ? { turnId } : {}),
       toolName: event.toolName,
+      callId: event.callId,
       source: "anchor-data",
       status: event.status,
       ...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
@@ -506,6 +588,7 @@ export class RunManager {
       agentId,
       mode,
       prompt: options.prompt,
+      selection: modelSelectionSchema.parse(options),
       ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
       ...(skillId !== undefined ? { skillId } : {}),
       runTimeoutMs: options.runTimeoutMs ?? this.defaultRunTimeoutMs,
@@ -535,6 +618,7 @@ export class RunManager {
       agentId,
       mode,
       prompt: input.prompt,
+      selection: modelSelectionSchema.parse(input),
       ...(skillId !== undefined ? { skillId } : {}),
       runTimeoutMs: input.runTimeoutMs ?? this.defaultRunTimeoutMs,
       maxToolCalls: input.maxToolCalls ?? this.defaultMaxToolCalls,
@@ -567,7 +651,16 @@ export class RunManager {
       agentId,
       mode,
       prompt,
-      ...(resumeTurnId !== undefined ? { turnId: resumeTurnId } : {}),
+      selection: modelSelectionSchema.parse({
+        ...(agentId === latestTurn?.agentId && options.modelId === undefined
+          ? latestTurn.requestedConfig
+          : {}),
+        ...(options.modelId !== undefined ? { modelId: options.modelId } : {}),
+        ...(options.effortId !== undefined ? { effortId: options.effortId } : {}),
+      }),
+      ...(resumeTurnId !== undefined && agentId === latestTurn?.agentId
+        ? { turnId: resumeTurnId }
+        : {}),
       ...(skillId !== undefined ? { skillId } : {}),
       runTimeoutMs: options.runTimeoutMs ?? this.defaultRunTimeoutMs,
       maxToolCalls: options.maxToolCalls ?? this.defaultMaxToolCalls,
@@ -589,6 +682,7 @@ export class RunManager {
       throw new Error("Parent research run is no longer active or has been cancelled");
     }
 
+    this.assertEngineEnabled(parent.agentId);
     if (parent.mode === "plan") {
       throw new Error("Specialist delegation is disabled in Plan mode");
     }
@@ -644,6 +738,7 @@ export class RunManager {
     let activeSpecialist: ActiveSpecialist | undefined;
 
     try {
+      this.assertEngineEnabled(parent.agentId);
       const parentAbortBeforeStart = getAbortReason(parent);
       if (parentAbortBeforeStart !== undefined) {
         throw new Error(parentAbortBeforeStart.message);
@@ -685,14 +780,55 @@ export class RunManager {
       const remainingParentMs = Math.max(1_000, parent.runTimeoutMs - elapsedParentMs);
       const timeoutMs = Math.min(this.specialistTimeoutMs, remainingParentMs);
 
+      const codexAcpCommand =
+        parent.profile.id === "codex" && parent.profile.command === "codex-acp"
+          ? resolveCodexAcpExecutable()
+          : undefined;
+      if (
+        parent.profile.id === "codex" &&
+        parent.profile.command === "codex-acp" &&
+        !codexAcpCommand
+      ) {
+        throw new Error("Codex ACP adapter is unavailable");
+      }
+      const codexExecutable = codexAcpCommand
+        ? resolveCodexExecutable({
+            ...(parent.extraEnv?.CODEX_PATH !== undefined
+              ? { explicitPath: parent.extraEnv.CODEX_PATH }
+              : {}),
+            ...(parent.extraEnv?.PATH !== undefined ? { pathEnv: parent.extraEnv.PATH } : {}),
+          })
+        : undefined;
+      if (codexAcpCommand && !codexExecutable) {
+        throw new Error("Codex executable is unavailable");
+      }
       const childEnv: Record<string, string> = {
         ...(parent.extraEnv ?? {}),
         ANCHOR_SPECIALIST_ROLE: specialist.name,
         ANCHOR_SUB_RUN_ID: subRunId,
+        ...(codexExecutable !== undefined ? { CODEX_PATH: codexExecutable } : {}),
       };
-
       const runnerOptions: AcpSessionRunnerOptions = {
-        command: parent.profile.command,
+        selection: modelSelectionSchema.parse(
+          this.repository.getTurn(parent.turnId)?.actualConfig ??
+            this.repository.getTurn(parent.turnId)?.requestedConfig ??
+            {},
+        ),
+        onConfigConfirmed: (actual) =>
+          this.emitEvent({
+            type: "config.confirmed",
+            sessionId: parent.sessionId,
+            turnId: parent.turnId,
+            subRunId,
+            ...actual,
+          }),
+        command: codexAcpCommand ?? parent.profile.command,
+        ...(codexAcpCommand !== undefined
+          ? {
+              codexFullAccess: true,
+              hasListedMcpTools: () => this.mcpServer.hasListedTools(subRunId),
+            }
+          : {}),
         args: parent.profile.args,
         mcpTransport: parent.profile.mcpTransport,
         mcpUrl: this.mcpServer.getEndpointUrl(subRunId),
@@ -752,6 +888,7 @@ export class RunManager {
       }
 
       const durationMs = Math.max(0, Date.now() - startMs);
+      requireReport(childResult, this.repository.listEvidence(parent.sessionId));
       const citedEvidenceIds = extractCitedEvidenceIds(childResult.finalMessage);
       const summary =
         sanitizeSingleLine(childResult.finalMessage, MAX_SPECIALIST_BRIEF_CHARS) ||
@@ -863,6 +1000,7 @@ export class RunManager {
   }
 
   async shutdown(): Promise<void> {
+    await this.catalogRunner?.terminate();
     const sessionIds = Array.from(this.activeRuns.keys());
     await Promise.allSettled(sessionIds.map((id) => this.cancelRun(id)));
   }
@@ -925,6 +1063,7 @@ export class RunManager {
   }
 
   private launchTurn(params: {
+    selection: ModelSelection;
     sessionId: string;
     sessionTitle: string;
     ticker?: string | undefined;
@@ -946,7 +1085,38 @@ export class RunManager {
     if (profile === undefined) {
       throw new Error(`Unknown AI engine profile "${params.agentId}"`);
     }
+    this.assertEngineEnabled(params.agentId);
 
+    const codexAcpCommand =
+      profile.id === "codex" && profile.command === "codex-acp"
+        ? resolveCodexAcpExecutable()
+        : undefined;
+    if (profile.id === "codex" && profile.command === "codex-acp" && !codexAcpCommand) {
+      throw new Error("Codex ACP adapter is unavailable");
+    }
+
+    const codexExecutable = codexAcpCommand
+      ? resolveCodexExecutable({
+          ...(params.extraEnv?.CODEX_PATH !== undefined
+            ? { explicitPath: params.extraEnv.CODEX_PATH }
+            : {}),
+          ...(params.extraEnv?.PATH !== undefined ? { pathEnv: params.extraEnv.PATH } : {}),
+        })
+      : undefined;
+    if (codexAcpCommand && !codexExecutable) {
+      throw new Error("Codex executable is unavailable");
+    }
+
+    const preference = this.repository.getPreference();
+    const selection =
+      params.agentId === "codex" &&
+      codexAcpCommand &&
+      params.selection.modelId === undefined &&
+      params.selection.effortId === undefined
+        ? modelSelectionSchema.parse(
+            preference.agentId === "codex" ? preference : DEFAULT_RESEARCH_PREFERENCE,
+          )
+        : params.selection;
     let selectedSkill: MainPromptSkill | undefined;
     let resolvedSkillId: string | undefined;
     if (params.skillId !== undefined && params.skillId.trim().length > 0) {
@@ -992,6 +1162,9 @@ export class RunManager {
       });
     }
 
+    this.repository.setTurnConfig(turn.id, selection);
+    const { actualConfig: _previousActual, ...unconfirmedTurn } = turn;
+    turn = { ...unconfirmedTurn, requestedConfig: selection };
     this.sessionConfigs.set(params.sessionId, {
       prompt: params.prompt,
       mode: params.mode,
@@ -1022,7 +1195,11 @@ export class RunManager {
       params.ticker !== undefined && params.ticker.trim().length > 0
         ? `\n- **Target Ticker**: ${params.ticker.trim()}`
         : "";
-    const renderedPrompt = `${systemPrompt}\n\n## User Request\n${params.prompt.trim()}${tickerLine}`;
+    const renderedPrompt = [
+      systemPrompt,
+      `## User Request\n${params.prompt.trim()}${tickerLine}`,
+      ...(params.mode === "auto" ? [`## Required Final Output\n${AUTO_OVERVIEW_REQUIREMENT}`] : []),
+    ].join("\n\n");
 
     const runId = this.mcpServer.registerRun(params.sessionId, {
       maxToolCalls: params.maxToolCalls,
@@ -1032,7 +1209,23 @@ export class RunManager {
     const mcpUrl = this.mcpServer.getEndpointUrl(runId);
 
     const runnerOptions: AcpSessionRunnerOptions = {
-      command: profile.command,
+      selection,
+      onConfigConfirmed: (actual) => {
+        this.repository.confirmTurnConfig(turn.id, actual);
+        this.emitEvent({
+          type: "config.confirmed",
+          sessionId: params.sessionId,
+          turnId: turn.id,
+          ...actual,
+        });
+      },
+      command: codexAcpCommand ?? profile.command,
+      ...(codexAcpCommand !== undefined
+        ? {
+            codexFullAccess: true,
+            hasListedMcpTools: () => this.mcpServer.hasListedTools(runId),
+          }
+        : {}),
       args: profile.args,
       mcpTransport: profile.mcpTransport,
       mcpUrl,
@@ -1043,7 +1236,14 @@ export class RunManager {
       ...(this.options.stdioShimArgs !== undefined
         ? { stdioShimArgs: this.options.stdioShimArgs }
         : {}),
-      ...(params.extraEnv !== undefined ? { extraEnv: params.extraEnv } : {}),
+      ...(params.extraEnv !== undefined || codexExecutable !== undefined
+        ? {
+            extraEnv: {
+              ...(params.extraEnv ?? {}),
+              ...(codexExecutable !== undefined ? { CODEX_PATH: codexExecutable } : {}),
+            },
+          }
+        : {}),
       callbacks: {
         onAgentDelta: (delta) => {
           this.emitEvent({
@@ -1109,7 +1309,12 @@ export class RunManager {
     this.activeRuns.set(params.sessionId, active);
     this.activeRunsByRunId.set(runId, active);
 
-    const done = this.executeRun(active, renderedPrompt, params.sessionTitle, profiles);
+    const done = this.executeRun(
+      active,
+      renderedPrompt,
+      turn.turnIndex > 1 ? `研究续问 ${turn.turnIndex - 1}` : params.sessionTitle,
+      profiles,
+    );
 
     return {
       sessionId: params.sessionId,
@@ -1136,6 +1341,7 @@ export class RunManager {
       }
 
       const frozenEvidence = this.repository.listEvidence(active.sessionId);
+      requireReport(result, frozenEvidence, active.mode === "plan");
       const auditResult = citationsOf(result.finalMessage, frozenEvidence);
       const bundle: ReportBundle = {
         schemaVersion: WORKBENCH_SCHEMA_VERSION,
@@ -1151,6 +1357,10 @@ export class RunManager {
         generatedAt: this.now(),
       };
 
+      if (active.mode === "auto") {
+        bundle.researchOverview = validatedOverview(result.researchOverview, bundle);
+        bundle.marketSnapshots = frozenMarketSnapshots(bundle);
+      }
       const snapshot = this.repository.saveReportSnapshot(active.sessionId, bundle);
       this.repository.updateTurnStatus(active.turnId, "COMPLETED", {
         reportSnapshotId: snapshot.id,
@@ -1197,7 +1407,10 @@ export class RunManager {
 
       const errorCode = classifyAgentError(active.agentId, rawErrorText, { profiles });
       const nextStatus = errorCode === "ENGINE_QUOTA_OR_AUTH" ? "PAUSED_QUOTA" : "FAILED";
-      const copy = userFacingFailureCopy(errorCode);
+      const copy =
+        error instanceof IncompleteReportError
+          ? { message: error.message, guidance: "已采集证据保留，可继续研究。" }
+          : userFacingFailureCopy(errorCode);
 
       this.repository.updateTurnStatus(active.turnId, nextStatus, {
         completedAt: this.now(),

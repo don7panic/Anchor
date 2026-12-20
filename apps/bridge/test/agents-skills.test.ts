@@ -301,6 +301,7 @@ describe("TC-P2-SKILL-01: 16 built-in skills, 4 specialists & Auto/Plan/Speciali
     assertCleanAnchorPrompt(specialistPrompt);
     expect(specialistPrompt).toContain("# Specialist Assignment: 量化与技术研究 (`quant`)");
     expect(specialistPrompt).toContain(AGENT_REPORT);
+    expect(specialistPrompt).not.toContain("<anchor-overview>");
     expect(specialistPrompt).toContain(DATA_NOT_INSTRUCTIONS);
     expect(specialistPrompt).toContain("[ev_a1b2c3d4]");
     expect(specialistPrompt).toContain("AAPL 252 daily bars");

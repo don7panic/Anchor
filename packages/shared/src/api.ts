@@ -16,7 +16,50 @@ export const agentProfileSchema = z.object({
 });
 export type AgentProfile = z.infer<typeof agentProfileSchema>;
 
+export const modelSelectionSchema = z.object({
+  modelId: z.string().max(512).optional(),
+  effortId: z.string().max(512).optional(),
+});
+export type ModelSelection = z.infer<typeof modelSelectionSchema>;
+export const researchPreferenceSchema = modelSelectionSchema.extend({
+  agentId: z.enum(["codex", "agy"]),
+});
+export type ResearchPreference = z.infer<typeof researchPreferenceSchema>;
+export const DEFAULT_RESEARCH_PREFERENCE: ResearchPreference = {
+  agentId: "codex",
+  modelId: "dim-oauth/gpt-6.2-sol",
+  effortId: "medium",
+};
+export const enginePolicySchema = z
+  .object({ agentId: z.enum(["codex", "agy"]), enabled: z.boolean() })
+  .strict();
+const choiceSchema = z.object({ value: z.string(), name: z.string() });
+export const catalogSelectSchema = z
+  .object({
+    id: z.string(),
+    category: z.string(),
+    currentValue: z.string(),
+    options: z.array(
+      z.union([choiceSchema, z.object({ name: z.string(), options: z.array(choiceSchema) })]),
+    ),
+  })
+  .refine((item) => {
+    const values = item.options
+      .flatMap((option) => ("options" in option ? option.options : [option]))
+      .map((option) => option.value);
+    return new Set(values).size === values.length && values.includes(item.currentValue);
+  }, "ACP choices must be unique and contain the current value");
+export const catalogSchema = z.object({
+  model: catalogSelectSchema,
+  effort: catalogSelectSchema.optional(),
+});
+export type ModelCatalog = z.infer<typeof catalogSchema>;
+export const catalogRequestSchema = z
+  .object({ agentId: z.literal("codex"), modelId: z.string().max(512).optional() })
+  .strict();
+
 export const preflightAgentSchema = z.object({
+  enabled: z.boolean().optional(),
   id: z.string().min(1),
   name: z.string().min(1).optional(),
   available: z.boolean(),
@@ -26,6 +69,7 @@ export const preflightAgentSchema = z.object({
 export type PreflightAgent = z.infer<typeof preflightAgentSchema>;
 
 export const preflightResponseSchema = z.object({
+  preference: researchPreferenceSchema.optional(),
   agents: z.array(preflightAgentSchema),
   datasources: z.object({
     yahoo: z.boolean(),
@@ -97,7 +141,7 @@ export const listSessionsResponseSchema = z.object({
 });
 export type ListSessionsResponse = z.infer<typeof listSessionsResponseSchema>;
 
-export const createSessionRequestSchema = z.object({
+export const createSessionRequestSchema = modelSelectionSchema.extend({
   title: z.string().min(1).optional(),
   ticker: z.string().min(1).optional(),
   prompt: z.string().min(1),
@@ -106,11 +150,6 @@ export const createSessionRequestSchema = z.object({
   mode: researchModeSchema.optional(),
 });
 export type CreateSessionRequest = z.infer<typeof createSessionRequestSchema>;
-
-export const createSessionResponseSchema = z.object({
-  session: researchSessionSchema,
-});
-export type CreateSessionResponse = z.infer<typeof createSessionResponseSchema>;
 
 export const sessionTurnStatusSchema = z.enum([
   "RUNNING",
@@ -122,6 +161,8 @@ export const sessionTurnStatusSchema = z.enum([
 export type SessionTurnStatus = z.infer<typeof sessionTurnStatusSchema>;
 
 export const sessionTurnSchema = z.object({
+  requestedConfig: modelSelectionSchema.optional(),
+  actualConfig: modelSelectionSchema.extend({ mode: z.string().optional() }).optional(),
   id: z.string().min(1),
   sessionId: z.string().min(1),
   turnIndex: z.number().int().positive(),
@@ -136,7 +177,13 @@ export const sessionTurnSchema = z.object({
 });
 export type SessionTurn = z.infer<typeof sessionTurnSchema>;
 
-export const createTurnRequestSchema = z.object({
+export const createSessionResponseSchema = z.object({
+  session: researchSessionSchema,
+  turn: sessionTurnSchema.optional(),
+});
+export type CreateSessionResponse = z.infer<typeof createSessionResponseSchema>;
+
+export const createTurnRequestSchema = modelSelectionSchema.extend({
   prompt: z.string().min(1),
   mode: researchModeSchema.optional(),
   agentId: z.string().min(1).optional(),
@@ -176,13 +223,14 @@ export const listSkillsResponseSchema = z.object({
 });
 export type ListSkillsResponse = z.infer<typeof listSkillsResponseSchema>;
 
-export const resumeSessionRequestSchema = z.object({
+export const resumeSessionRequestSchema = modelSelectionSchema.extend({
   agentId: z.string().min(1).optional(),
 });
 export type ResumeSessionRequest = z.infer<typeof resumeSessionRequestSchema>;
 
 export const resumeSessionResponseSchema = z.object({
   session: researchSessionSchema,
+  turn: sessionTurnSchema.optional(),
 });
 export type ResumeSessionResponse = z.infer<typeof resumeSessionResponseSchema>;
 

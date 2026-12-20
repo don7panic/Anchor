@@ -12,6 +12,7 @@
 //   `DATA_NOT_INSTRUCTIONS`, and attached `[ev_<8hex>]` evidence summaries).
 
 import type { ResearchMode, SkillSummary } from "@anchor/shared";
+import { FINAL_CONTRACT, OVERVIEW_CONTRACT } from "../acp/final-report.js";
 import type { SpecialistDefinition } from "./specialists.js";
 
 /** How results are cited and referenced deterministically via Anchor MCP tools. */
@@ -132,7 +133,9 @@ export function buildMainSystemPrompt(options: BuildMainSystemPromptOptions): st
       "Ground every figure in its source tool, `asOf` timestamp, and immutable `[ev_<8hex>]` handle so the reader can audit every claim.",
       "Separate observed facts from analytical interpretations: always label forward-looking judgments, causal explanations, and projections explicitly as inferences.",
       "When a tool fails, returns a `data_gap`, or a data category is unavailable in this session, report the limitation honestly with its `[ev_<8hex>]` handle instead of fabricating or extrapolating missing figures.",
-      "Write your complete, well-structured Markdown answer after your final tool call.",
+      options.mode === "auto"
+        ? "After your final tool call, deliver both the complete Markdown report and its structured research overview using the required Auto output contract below."
+        : "Write your complete, well-structured Markdown answer after your final tool call.",
     ].join(" "),
     `## Evidence & Calculation Discipline\n${ANCHOR_REFERENCES}\n\n${DATA_NOT_INSTRUCTIONS}`,
   ];
@@ -185,7 +188,14 @@ export function buildMainSystemPrompt(options: BuildMainSystemPromptOptions): st
     );
   }
 
-  return sections.join("\n\n").trim();
+  return [
+    ...sections,
+    FINAL_CONTRACT,
+    ...(options.mode === "auto" ? [OVERVIEW_CONTRACT] : []),
+    "For research reports cite at least one actual data record directly, not just a calculation or specialist report. Plan mode may contain no citations. No ticker or skill is required; state assumptions or missing scope honestly.",
+  ]
+    .join("\n\n")
+    .trim();
 }
 
 export function buildSpecialistPrompt(options: BuildSpecialistPromptOptions): string {
@@ -207,5 +217,11 @@ export function buildSpecialistPrompt(options: BuildSpecialistPromptOptions): st
 
   sections.push(`## Research Brief\n${options.brief.trim()}`);
 
-  return sections.join("\n\n").trim();
+  return [
+    ...sections,
+    FINAL_CONTRACT,
+    "For research reports cite at least one actual data record directly, not just a calculation or specialist report. Plan mode may contain no citations. No ticker or skill is required; state assumptions or missing scope honestly.",
+  ]
+    .join("\n\n")
+    .trim();
 }

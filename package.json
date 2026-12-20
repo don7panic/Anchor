@@ -10,7 +10,11 @@
     "pnpm": ">=9.0.0"
   },
   "scripts": {
+    "dev:web": "pnpm --filter @anchor/web dev",
+    "dev:bridge": "pnpm --filter @anchor/bridge dev",
+    "dev": "pnpm --filter @anchor/shared build && pnpm --filter @anchor/web build && pnpm dev:bridge",
     "build": "pnpm -r build",
+    "start": "pnpm --filter @anchor/bridge start",
     "typecheck": "pnpm -r typecheck",
     "lint": "biome check .",
     "format": "biome format --write .",

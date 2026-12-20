@@ -203,6 +203,7 @@ describe("quant_* compute-tools execution & Pre-validation resolveReferences", (
     if (!single.ok) return;
     expect(single.source).toBe("quant:risk");
     expect(single.inputEvidenceIds).toEqual(["ev_11111111"]);
+    expect(single.riskPriceHistoryEvidenceId).toBe("ev_11111111");
     expect(single.computed.returns).toBe(79);
 
     const relative = await executeQuantTool(
@@ -219,6 +220,37 @@ describe("quant_* compute-tools execution & Pre-validation resolveReferences", (
     expect(relative.source).toBe("quant:relative");
     expect(relative.inputEvidenceIds).toEqual(["ev_11111111", "ev_33333333"]);
     expect(typeof relative.computed.beta).toBe("number");
+  });
+
+  it("records risk price provenance only for the effective paired history columns", async () => {
+    const datesRef = { ref: "ev_11111111", path: "dates[-4:]" };
+    const closesRef = { ref: "ev_11111111", path: "closes[-4:]" };
+    const prices = [100, 90, 85, 95];
+    const cases = [
+      { args: { dates: datesRef, prices }, expected: undefined },
+      { args: { dates: datesRef, closes: closesRef, prices }, expected: undefined },
+      {
+        args: { series: { dates: datesRef, closes: closesRef, values: prices } },
+        expected: undefined,
+      },
+      {
+        args: { dates: datesRef, prices: { ref: "ev_22222222", path: "closes[-4:]" } },
+        expected: undefined,
+      },
+      {
+        args: { dates: datesRef, prices: { ref: "ev_11111111", path: "closes[:4]" } },
+        expected: undefined,
+      },
+      { args: { dates: datesRef, prices: closesRef }, expected: "ev_11111111" },
+      { args: { series: { ref: "ev_11111111", label: "AAPL" } }, expected: "ev_11111111" },
+    ];
+    for (const { args, expected } of cases) {
+      const result = await executeQuantTool("quant_risk", args, source);
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error(result.error);
+      expect(result.riskPriceHistoryEvidenceId).toBe(expected);
+      if (args.dates === datesRef) expect(result.inputEvidenceIds).toContain("ev_11111111");
+    }
   });
 
   it("executes quant_series (simple_returns, align, both) with slice references", async () => {

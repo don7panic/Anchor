@@ -5,9 +5,14 @@ import {
   type CreateTurnResponse,
   type DatasourceConfig,
   type EvidenceRecord,
+  type MarketQuoteResponse,
+  type MarketSearchResponse,
+  type ModelCatalog,
+  type ModelSelection,
   type NormalizedErrorCode,
   type PreflightResponse,
   type ReportBundle,
+  type ResearchPreference,
   type ResearchSession,
   type SessionDetailResponse,
   type SessionStatus,
@@ -23,12 +28,16 @@ import {
   type WorkbenchEvent,
   type WsClientFrame,
   cancelSessionResponseSchema,
+  catalogSchema,
   createSessionResponseSchema,
   createTurnResponseSchema,
   datasourceConfigSchema,
   listSessionsResponseSchema,
   listSkillsResponseSchema,
+  marketQuoteResponseSchema,
+  marketSearchResponseSchema,
   preflightResponseSchema,
+  researchPreferenceSchema,
   resumeSessionResponseSchema,
   sessionDetailResponseSchema,
   wsServerFrameSchema,
@@ -166,20 +175,30 @@ export interface BridgeClient {
   wsStatus: Ref<WsConnectionStatus>;
   isLoading: Ref<boolean>;
   apiError: Ref<string | null>;
-  authRequired: Ref<boolean>;
+  connectionError: Ref<string | null>;
+  ensureSession(): Promise<void>;
 
+  searchMarket(query: string, signal?: AbortSignal): Promise<MarketSearchResponse>;
+  getMarketQuote(symbol: string, signal?: AbortSignal): Promise<MarketQuoteResponse>;
   fetchPreflight(): Promise<PreflightResponse>;
   fetchSkills(): Promise<SkillSummary[]>;
   listSessions(): Promise<ResearchSession[]>;
   createSession(req: CreateSessionRequest): Promise<ResearchSession>;
   createTurn(sessionId: string, req: CreateTurnRequest): Promise<CreateTurnResponse>;
   getSession(id: string): Promise<SessionDetailResponse>;
-  resumeSession(id: string, agentId?: string): Promise<ResearchSession>;
+  loadSession(id: string): Promise<SessionDetailResponse | null>;
+  invalidateNavigation(): void;
+  readSessionDetail(id: string, signal?: AbortSignal): Promise<SessionDetailResponse>;
+  clearCurrentSession(): void;
+  resumeSession(id: string, agentId?: string, selection?: ModelSelection): Promise<ResearchSession>;
+  probeCatalog(modelId?: string): Promise<ModelCatalog>;
+  setEngineEnabled(agentId: string, enabled: boolean): Promise<PreflightResponse>;
+  setPreference(preference: ResearchPreference): Promise<ResearchPreference>;
   cancelSession(id: string): Promise<CancelSessionResponse>;
   getDatasources(): Promise<DatasourceConfig>;
   updateDatasources(req: UpdateDatasourcesRequest): Promise<DatasourceConfig>;
 
-  connect(sessionId: string): void;
+  connect(sessionId: string): Promise<void>;
   disconnect(): void;
   sendPing(): void;
   ingestEvents(incoming: readonly WorkbenchEvent[]): void;
@@ -234,7 +253,7 @@ function resolveTurnBucketKey(
   return latest ? latest.id : LEGACY_TURN_KEY;
 }
 
-function upsertToolCallInList(
+export function upsertToolCallInList(
   list: readonly ToolCallProgressItem[],
   event: ToolCalledEvent,
 ): ToolCallProgressItem[] {
@@ -287,7 +306,7 @@ function buildDeniedToolAlert(event: ToolDeniedEvent): DeniedToolAlert {
   };
 }
 
-function upsertSpecialistRunInList(
+export function upsertSpecialistRunInList(
   list: readonly SpecialistActivityState[],
   event: SpecialistStatusEvent,
 ): SpecialistActivityState[] {
@@ -395,6 +414,26 @@ function isTerminalRefreshEvent(event: WorkbenchEvent): boolean {
   return false;
 }
 
+export function applyTurnConfigEvents(
+  initial: SessionTurn,
+  events: readonly WorkbenchEvent[],
+): SessionTurn {
+  let turn = initial;
+  for (const event of events) {
+    if (event.sessionId !== turn.sessionId || event.turnId !== turn.id) continue;
+    if (event.type === "session.state" && event.status === "RUNNING") {
+      const { actualConfig: _previous, ...rest } = turn;
+      turn = rest;
+    } else if (event.type === "config.confirmed" && !event.subRunId) {
+      turn = {
+        ...turn,
+        actualConfig: { modelId: event.modelId, effortId: event.effortId, mode: event.mode },
+      };
+    }
+  }
+  return turn;
+}
+
 export function createBridgeClient(options: BridgeClientOptions = {}): BridgeClient {
   const fetchImpl = options.fetchImpl ?? defaultFetch;
   const WebSocketImpl =
@@ -425,7 +464,7 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
   const wsStatus = ref<WsConnectionStatus>("disconnected");
   const isLoading = ref(false);
   const apiError = ref<string | null>(null);
-  const authRequired = ref(false);
+  const connectionError = ref<string | null>(null);
 
   const eventsByTurn = computed<Record<string, WorkbenchEvent[]>>(() => {
     const grouped: Record<string, WorkbenchEvent[]> = {};
@@ -461,6 +500,90 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
   let reconnectAttempts = 0;
   let manualDisconnect = false;
   let refreshAbortController: AbortController | null = null;
+  let navigationGeneration = 0;
+  let navigationController: AbortController | null = null;
+  let pendingRequests = 0;
+  let sessionReady = false;
+  let sessionVersion = 0;
+  let sessionFlight: Promise<void> | null = null;
+  let socketAttempt = 0;
+  const offlineMessage = "无法连接本地服务，请确认 Anchor 正在运行后重试。";
+
+  function isUpstreamFailure(response: Response): boolean {
+    return (
+      response.status >= 500 &&
+      response.headers.get("X-Anchor-Connection") === "upstream-unavailable"
+    );
+  }
+
+  function ensureSession(force = false): Promise<void> {
+    if (sessionFlight) return sessionFlight;
+    if (sessionReady && !force) return Promise.resolve();
+    sessionReady = false;
+    sessionFlight = (async () => {
+      try {
+        const response = await fetchImpl(`${baseUrl}/auth/session`, {
+          method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
+          redirect: "error",
+        });
+        if (response.status !== 204) {
+          throw new BridgeApiError(
+            response.status >= 500 ? offlineMessage : "无法建立本地连接，请确认服务地址后重试。",
+            response.status,
+          );
+        }
+        sessionReady = true;
+        sessionVersion += 1;
+        connectionError.value = null;
+      } catch (error) {
+        connectionError.value = error instanceof BridgeApiError ? error.message : offlineMessage;
+        throw error;
+      }
+    })().finally(() => {
+      sessionFlight = null;
+    });
+    return sessionFlight;
+  }
+
+  function isSessionRejection(response: Response): boolean {
+    return response.status === 401 && response.headers.get("X-Anchor-Auth") === "session-required";
+  }
+
+  async function authenticatedFetch(path: string, init: RequestInit): Promise<Response> {
+    await ensureSession();
+    const version = sessionVersion;
+    const send = async () => {
+      init.signal?.throwIfAborted();
+      try {
+        const response = await fetchImpl(baseUrl + path, { ...init, credentials: "same-origin" });
+        if (isUpstreamFailure(response)) throw new BridgeApiError(offlineMessage, response.status);
+        return response;
+      } catch (error) {
+        if (!init.signal?.aborted) {
+          sessionReady = false;
+          connectionError.value = offlineMessage;
+        }
+        throw error;
+      }
+    };
+    let response = await send();
+    init.signal?.throwIfAborted();
+    if (isSessionRejection(response)) {
+      // Only the pre-handler authentication rejection proves a write was never executed.
+      await ensureSession(version === sessionVersion);
+      response = await send();
+      init.signal?.throwIfAborted();
+      if (isSessionRejection(response)) {
+        sessionReady = false;
+        connectionError.value = "无法建立本地连接，请重试。";
+        return response;
+      }
+    }
+    if (!init.signal?.aborted) connectionError.value = null;
+    return response;
+  }
 
   function upsertSessionInList(session: ResearchSession): void {
     const idx = sessions.value.findIndex((item) => item.id === session.id);
@@ -493,7 +616,12 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     }
   }
 
-  function upsertTurn(turn: SessionTurn): void {
+  function upsertTurn(initial: SessionTurn, afterSeq = 0): void {
+    // WS can confirm a turn before its HTTP creation/resume response arrives.
+    const turn = applyTurnConfigEvents(
+      initial,
+      events.value.filter((event) => event.seq > afterSeq),
+    );
     const idx = turns.value.findIndex((item) => item.id === turn.id);
     if (idx >= 0) {
       const next = [...turns.value];
@@ -547,6 +675,7 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
 
   function resetSessionState(): void {
     abortBackgroundRefresh();
+    socketAttempt += 1;
     subscribedSessionId = null;
     seenSeqs.clear();
     events.value = [];
@@ -560,6 +689,11 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
 
   function applySingleEvent(event: WorkbenchEvent): void {
     switch (event.type) {
+      case "config.confirmed": {
+        if (!event.subRunId)
+          turns.value = turns.value.map((turn) => applyTurnConfigEvents(turn, [event]));
+        break;
+      }
       case "session.state": {
         sessionStatus.value = event.status;
         if (activeSession.value && activeSession.value.id === event.sessionId) {
@@ -574,6 +708,14 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
         }
         if (event.turnId !== undefined && event.status !== "IDLE") {
           updateTurnFromEvent(event.turnId, event.status, event.timestamp);
+          // RUNNING marks a new execution attempt, including retries during replay.
+          if (event.status === "RUNNING") {
+            turns.value = turns.value.map((turn) => {
+              if (turn.id !== event.turnId) return turn;
+              const { actualConfig: _previous, ...rest } = turn;
+              return { ...rest, completedAt: null };
+            });
+          }
         }
         break;
       }
@@ -598,7 +740,7 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
           title: event.title,
           asOf: event.asOf,
           summary: event.summary,
-          rawPayload: null,
+          rawPayload: event.rawPayload ?? null,
           contentHash: "",
           createdAt: event.timestamp,
           ...(event.url !== undefined ? { url: event.url } : {}),
@@ -710,17 +852,16 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     path: string,
     init: RequestInit,
     parser: { parse: (data: unknown) => T },
+    isCurrent = () => true,
   ): Promise<T> {
+    pendingRequests += 1;
     isLoading.value = true;
-    apiError.value = null;
+    if (isCurrent()) apiError.value = null;
     try {
-      const url = `${baseUrl}${path}`;
-      const response = await fetchImpl(url, {
-        ...init,
-        credentials: "same-origin",
-      });
+      const response = await authenticatedFetch(path, init);
 
       const rawText = await response.text();
+      init.signal?.throwIfAborted();
       let jsonBody: unknown = undefined;
       if (rawText.length > 0) {
         try {
@@ -731,9 +872,6 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
       }
 
       if (!response.ok) {
-        if (response.status === 401) {
-          authRequired.value = true;
-        }
         const message =
           isRecord(jsonBody) && typeof jsonBody.message === "string"
             ? jsonBody.message
@@ -751,25 +889,65 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
           isRecord(jsonBody) && typeof jsonBody.guidance === "string"
             ? jsonBody.guidance
             : undefined;
-        apiError.value = message;
+        if (isCurrent()) apiError.value = message;
         throw new BridgeApiError(message, response.status, {
           ...(errorCode !== undefined ? { errorCode } : {}),
           ...(guidance !== undefined ? { guidance } : {}),
         });
       }
 
-      authRequired.value = false;
       return parser.parse(jsonBody);
     } catch (err) {
       if (err instanceof BridgeApiError) {
         throw err;
       }
       const message = err instanceof Error ? err.message : "Network request failed";
-      apiError.value = message;
+      if (isCurrent() && !init.signal?.aborted) apiError.value = message;
       throw err;
     } finally {
-      isLoading.value = false;
+      pendingRequests -= 1;
+      isLoading.value = pendingRequests > 0;
     }
+  }
+
+  // Background market reads share authentication and have independent UI error/loading state.
+  async function requestMarket<T>(
+    path: string,
+    parser: { parse: (data: unknown) => T },
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const response = await authenticatedFetch(path, {
+      method: "GET",
+      ...(signal ? { signal } : {}),
+    });
+    if (!response.ok) {
+      throw new BridgeApiError("行情查询失败，请稍后重试。", response.status, {
+        errorCode: "DATA_SOURCE_ERROR",
+      });
+    }
+    return parser.parse(await response.json());
+  }
+
+  function searchMarket(query: string, signal?: AbortSignal): Promise<MarketSearchResponse> {
+    return requestMarket(
+      `/api/market/search?q=${encodeURIComponent(query.trim())}`,
+      marketSearchResponseSchema,
+      signal,
+    );
+  }
+
+  async function getMarketQuote(
+    symbol: string,
+    signal?: AbortSignal,
+  ): Promise<MarketQuoteResponse> {
+    const normalized = symbol.trim().toUpperCase();
+    const result = await requestMarket(
+      `/api/market/quote?symbol=${encodeURIComponent(normalized)}`,
+      marketQuoteResponseSchema,
+      signal,
+    );
+    if (result.symbol !== normalized) throw new Error("行情标的与查询不一致。");
+    return result;
   }
 
   async function fetchPreflight(): Promise<PreflightResponse> {
@@ -791,6 +969,7 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
   }
 
   async function createSession(req: CreateSessionRequest): Promise<ResearchSession> {
+    const generation = beginNavigation();
     const data = await requestJson(
       "/api/sessions",
       {
@@ -799,30 +978,49 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
         body: JSON.stringify(req),
       },
       createSessionResponseSchema,
+      () => generation === navigationGeneration,
     );
+    upsertSessionInList(data.session);
+    if (generation !== navigationGeneration) return data.session;
+    disconnectSocket();
     resetSessionState();
     subscribedSessionId = data.session.id;
     activeSession.value = data.session;
     sessionStatus.value = data.session.status;
-    upsertSessionInList(data.session);
+    if (data.turn) upsertTurn(data.turn);
     return data.session;
   }
 
   function applySessionDetail(id: string, data: SessionDetailResponse): void {
     if (subscribedSessionId !== id) {
+      disconnectSocket();
       resetSessionState();
       subscribedSessionId = id;
     }
+    for (const item of data.evidence) {
+      upsertEvidenceRecord(item);
+    }
+    if (data.events && data.events.length > 0) {
+      ingestEvents(data.events);
+    }
+    // The persisted snapshot is authoritative even if startup reconciliation did not emit an event.
     activeSession.value = data.session;
     sessionStatus.value = data.session.status;
     turns.value = [...(data.turns ?? [])].sort((a, b) => a.turnIndex - b.turnIndex);
     report.value = data.report;
-    for (const item of data.evidence) {
-      upsertEvidenceRecord(item);
-    }
     upsertSessionInList(data.session);
-    if (data.events && data.events.length > 0) {
-      ingestEvents(data.events);
+    // Already-seen WS events may be newer than the detail snapshot.
+    const snapshotSeq = data.events?.at(-1)?.seq ?? 0;
+    const newerEvents = events.value.filter((event) => event.seq > snapshotSeq);
+    for (const event of newerEvents) {
+      if (
+        event.type === "session.state" ||
+        event.type === "config.confirmed" ||
+        event.type === "run.completed" ||
+        event.type === "run.failed"
+      ) {
+        applySingleEvent(event);
+      }
     }
   }
 
@@ -830,6 +1028,7 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     sessionId: string,
     req: CreateTurnRequest,
   ): Promise<CreateTurnResponse> {
+    const generation = navigationGeneration;
     const data = await requestJson(
       `/api/sessions/${encodeURIComponent(sessionId)}/turns`,
       {
@@ -838,7 +1037,10 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
         body: JSON.stringify(req),
       },
       createTurnResponseSchema,
+      () => generation === navigationGeneration,
     );
+    upsertSessionInList(data.session);
+    if (generation !== navigationGeneration) return data;
     const switchedSession = subscribedSessionId !== sessionId;
     if (switchedSession) {
       resetSessionState();
@@ -847,22 +1049,86 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     activeSession.value = data.session;
     sessionStatus.value = data.session.status;
     runError.value = null;
-    upsertSessionInList(data.session);
     upsertTurn(data.turn);
     if (switchedSession || !activeSocket || wsStatus.value === "disconnected") {
-      connect(sessionId);
+      await connect(sessionId);
     }
     return data;
   }
 
-  async function getSession(id: string): Promise<SessionDetailResponse> {
-    const data = await requestJson(
-      `/api/sessions/${encodeURIComponent(id)}`,
-      { method: "GET" },
-      sessionDetailResponseSchema,
-    );
-    applySessionDetail(id, data);
+  function beginNavigation(): number {
+    invalidateNavigation();
+    return navigationGeneration;
+  }
+
+  function invalidateNavigation(): void {
+    navigationGeneration += 1;
+    navigationController?.abort();
+    navigationController = null;
+  }
+
+  async function fetchSessionDetail(
+    id: string,
+    generation: number,
+  ): Promise<SessionDetailResponse> {
+    const controller = new AbortController();
+    navigationController = controller;
+    try {
+      const data = await requestJson(
+        `/api/sessions/${encodeURIComponent(id)}`,
+        { method: "GET", signal: controller.signal },
+        sessionDetailResponseSchema,
+        () => generation === navigationGeneration,
+      );
+      controller.signal.throwIfAborted();
+      if (generation !== navigationGeneration)
+        throw new DOMException("Navigation superseded", "AbortError");
+      if (data.session.id !== id) throw new Error("研究会话与请求不一致。");
+      abortBackgroundRefresh();
+      applySessionDetail(id, data);
+      return data;
+    } finally {
+      if (navigationController === controller) navigationController = null;
+    }
+  }
+
+  function getSession(id: string): Promise<SessionDetailResponse> {
+    return fetchSessionDetail(id, beginNavigation());
+  }
+
+  async function readSessionDetail(
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<SessionDetailResponse> {
+    const response = await authenticatedFetch(`/api/sessions/${encodeURIComponent(id)}`, {
+      method: "GET",
+      ...(signal ? { signal } : {}),
+    });
+    if (!response.ok) throw new BridgeApiError("加载历史研究失败。", response.status);
+    const data = sessionDetailResponseSchema.parse(await response.json());
+    signal?.throwIfAborted();
+    if (data.session.id !== id) throw new Error("研究会话与请求不一致。");
     return data;
+  }
+
+  async function loadSession(id: string): Promise<SessionDetailResponse | null> {
+    const generation = beginNavigation();
+    try {
+      const data = await fetchSessionDetail(id, generation);
+      if (generation !== navigationGeneration) return null;
+      await connect(id);
+      return generation === navigationGeneration ? data : null;
+    } catch (error) {
+      if (generation !== navigationGeneration) return null;
+      throw error;
+    }
+  }
+
+  function clearCurrentSession(): void {
+    disconnect();
+    resetSessionState();
+    activeSession.value = null;
+    apiError.value = null;
   }
 
   async function refreshSessionDetailQuietly(sessionId: string): Promise<void> {
@@ -873,9 +1139,8 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     const controller = new AbortController();
     refreshAbortController = controller;
     try {
-      const response = await fetchImpl(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}`, {
+      const response = await authenticatedFetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
         method: "GET",
-        credentials: "same-origin",
         signal: controller.signal,
       });
       if (!response.ok || subscribedSessionId !== sessionId || controller.signal.aborted) {
@@ -899,8 +1164,50 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     }
   }
 
-  async function resumeSession(id: string, agentId?: string): Promise<ResearchSession> {
-    const body = agentId !== undefined ? { agentId } : {};
+  function probeCatalog(modelId?: string): Promise<ModelCatalog> {
+    return requestJson(
+      "/api/model-catalog",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agentId: "codex", modelId }),
+      },
+      catalogSchema,
+    );
+  }
+  async function setEngineEnabled(agentId: string, enabled: boolean): Promise<PreflightResponse> {
+    const result = await requestJson(
+      "/api/engine-policy",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agentId, enabled }),
+      },
+      preflightResponseSchema,
+    );
+    preflight.value = result;
+    return result;
+  }
+  function setPreference(preference: ResearchPreference): Promise<ResearchPreference> {
+    return requestJson(
+      "/api/research-preference",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(preference),
+      },
+      researchPreferenceSchema,
+    );
+  }
+  async function resumeSession(
+    id: string,
+    agentId?: string,
+    selection?: ModelSelection,
+  ): Promise<ResearchSession> {
+    const generation = navigationGeneration;
+    abortBackgroundRefresh();
+    const beforeResumeSeq = lastSeq.value;
+    const body = { agentId, ...selection };
     const data = await requestJson(
       `/api/sessions/${encodeURIComponent(id)}/resume`,
       {
@@ -909,23 +1216,29 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
         body: JSON.stringify(body),
       },
       resumeSessionResponseSchema,
+      () => generation === navigationGeneration,
     );
+    upsertSessionInList(data.session);
+    if (generation !== navigationGeneration) return data.session;
     activeSession.value = data.session;
     sessionStatus.value = data.session.status;
     runError.value = null;
-    upsertSessionInList(data.session);
+    if (data.turn) upsertTurn(data.turn, beforeResumeSeq);
     return data.session;
   }
 
   async function cancelSession(id: string): Promise<CancelSessionResponse> {
+    const generation = navigationGeneration;
     const data = await requestJson(
       `/api/sessions/${encodeURIComponent(id)}/cancel`,
       { method: "POST" },
       cancelSessionResponseSchema,
+      () => generation === navigationGeneration,
     );
+    upsertSessionInList(data.session);
+    if (generation !== navigationGeneration) return data;
     activeSession.value = data.session;
     sessionStatus.value = data.session.status;
-    upsertSessionInList(data.session);
     return data;
   }
 
@@ -981,7 +1294,21 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     activeSocket.send(JSON.stringify(frame));
   }
 
-  function openSocket(sessionId: string): void {
+  function scheduleReconnect(sessionId: string): void {
+    if (manualDisconnect || !autoReconnect || subscribedSessionId !== sessionId) {
+      wsStatus.value = "disconnected";
+      return;
+    }
+    wsStatus.value = "reconnecting";
+    const delay = Math.min(reconnectBaseDelayMs * 2 ** reconnectAttempts, reconnectMaxDelayMs);
+    reconnectAttempts += 1;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      void openSocket(sessionId);
+    }, delay);
+  }
+
+  async function openSocket(sessionId: string): Promise<void> {
     if (manualDisconnect || subscribedSessionId !== sessionId) {
       return;
     }
@@ -994,20 +1321,34 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     }
 
     wsStatus.value = reconnectAttempts > 0 ? "reconnecting" : "connecting";
-    const socket = new WebSocketImpl(wsUrl);
+    const attempt = ++socketAttempt;
+    let socket: BridgeWebSocket;
+    try {
+      await ensureSession(true);
+      if (attempt !== socketAttempt || manualDisconnect || subscribedSessionId !== sessionId)
+        return;
+      socket = new WebSocketImpl(wsUrl);
+    } catch {
+      if (attempt === socketAttempt) scheduleReconnect(sessionId);
+      return;
+    }
     activeSocket = socket;
 
     const handleOpen = (): void => {
       if (activeSocket !== socket || manualDisconnect) {
         return;
       }
+      const reconnecting = reconnectAttempts > 0;
       reconnectAttempts = 0;
       wsStatus.value = "connected";
+      connectionError.value = null;
       sendFrame({
         type: "subscribe",
         sessionId,
         lastSeq: lastSeq.value,
       });
+      // Restart reconciliation can change persisted status without appending a WS event.
+      if (reconnecting) void refreshSessionDetailQuietly(sessionId);
     };
 
     const handleMessage = (rawEvent: unknown): void => {
@@ -1045,51 +1386,38 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
         return;
       }
       activeSocket = null;
-      if (manualDisconnect || !autoReconnect || subscribedSessionId !== sessionId) {
-        wsStatus.value = "disconnected";
-        return;
-      }
-      wsStatus.value = "reconnecting";
-      const delay = Math.min(reconnectBaseDelayMs * 2 ** reconnectAttempts, reconnectMaxDelayMs);
-      reconnectAttempts += 1;
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = null;
-        openSocket(sessionId);
-      }, delay);
-    };
-
-    const handleError = (): void => {
-      if (activeSocket !== socket) {
-        return;
-      }
-      apiError.value = "Connection interrupted, attempting to reconnect.";
+      scheduleReconnect(sessionId);
     };
 
     if (typeof socket.addEventListener === "function") {
       socket.addEventListener("open", handleOpen);
       socket.addEventListener("message", handleMessage);
       socket.addEventListener("close", handleClose);
-      socket.addEventListener("error", handleError);
     } else {
       socket.onopen = handleOpen;
       socket.onmessage = handleMessage;
       socket.onclose = handleClose;
-      socket.onerror = handleError;
     }
   }
 
-  function connect(sessionId: string): void {
+  function connect(sessionId: string): Promise<void> {
     if (subscribedSessionId !== sessionId) {
       resetSessionState();
       subscribedSessionId = sessionId;
     }
     manualDisconnect = false;
     reconnectAttempts = 0;
-    openSocket(sessionId);
+    return openSocket(sessionId);
   }
 
   function disconnect(): void {
+    invalidateNavigation();
+    disconnectSocket();
+  }
+
+  function disconnectSocket(): void {
     manualDisconnect = true;
+    socketAttempt += 1;
     abortBackgroundRefresh();
     clearReconnectTimer();
     const previous = activeSocket;
@@ -1125,14 +1453,24 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     wsStatus,
     isLoading,
     apiError,
-    authRequired,
+    connectionError,
+    ensureSession,
+    searchMarket,
+    getMarketQuote,
     fetchPreflight,
     fetchSkills,
     listSessions,
     createSession,
     createTurn,
     getSession,
+    loadSession,
+    invalidateNavigation,
+    readSessionDetail,
+    clearCurrentSession,
     resumeSession,
+    probeCatalog,
+    setEngineEnabled,
+    setPreference,
     cancelSession,
     getDatasources,
     updateDatasources,

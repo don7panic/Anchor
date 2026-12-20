@@ -82,10 +82,13 @@ const tabs: TabItem[] = [
               <div
                 v-for="ev in events"
                 :key="ev.seq"
-                class="flex items-center justify-between gap-2 rounded bg-muted/40 px-2 py-1 font-mono"
+                class="space-y-1 rounded bg-muted/40 px-2 py-1 font-mono"
               >
-                <span class="truncate">#{{ ev.seq }} · {{ ev.type }}</span>
-                <span class="shrink-0 text-[10px] text-muted-foreground">{{ ev.timestamp }}</span>
+                <div class="flex flex-wrap justify-between gap-2">
+                  <span>#{{ ev.seq }} · {{ ev.type }}</span>
+                  <span class="text-[10px] text-muted-foreground">{{ ev.timestamp }}</span>
+                </div>
+                <pre v-if="ev.type !== 'agent.delta' && ev.type !== 'run.completed' && ev.type !== 'evidence.recorded'" class="whitespace-pre-wrap break-all text-[11px]">{{ JSON.stringify(ev, null, 2) }}</pre>
               </div>
             </div>
           </template>

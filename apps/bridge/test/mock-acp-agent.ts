@@ -145,6 +145,12 @@ async function callMcpTool(
 
 function main(): void {
   const scenario = process.env.MOCK_ACP_SCENARIO ?? "complete";
+  if (
+    process.env.MOCK_EXPECT_CUSTOM_CODEX_PATH &&
+    process.env.CODEX_PATH !== "custom-adapter-owned-value"
+  ) {
+    throw new Error("custom adapter CODEX_PATH was overwritten");
+  }
   const cwd = process.cwd();
   const cwdMode = statSync(cwd).mode & 0o777;
   const cwdEntriesAtStart = readdirSync(cwd);
@@ -281,7 +287,7 @@ function main(): void {
           sessionId,
           update: {
             sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: report },
+            content: { type: "text", text: `<anchor-final>${report}</anchor-final>` },
           },
         });
         return { stopReason: "end_turn" as const };
@@ -389,7 +395,7 @@ function main(): void {
             sessionId,
             update: {
               sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: specialistReport },
+              content: { type: "text", text: `<anchor-final>${specialistReport}</anchor-final>` },
             },
           });
           return { stopReason: "end_turn" as const };
@@ -428,12 +434,13 @@ function main(): void {
             .map((id) => `[${id}]`)
             .join(" ");
 
-          const report = `# Multi-Specialist AAPL Report\n\nSynthesized findings from ${results.length} specialists ${citations}.`;
+          const quote = await callMcpTool(mcpClient, "yahoo_quote", { ticker: "AAPL" }, capture);
+          const report = `# Multi-Specialist AAPL Report\n\nSynthesized findings from ${results.length} specialists ${citations} ${quote.evidenceId ? `[${quote.evidenceId}]` : ""}.`;
           await client.notify("session/update", {
             sessionId,
             update: {
               sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: report },
+              content: { type: "text", text: `<anchor-final>${report}</anchor-final>` },
             },
           });
           return { stopReason: "end_turn" as const };
@@ -482,26 +489,272 @@ function main(): void {
             sessionId,
             update: {
               sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: planReport },
+              content: { type: "text", text: `<anchor-final>${planReport}</anchor-final>` },
             },
           });
           return { stopReason: "end_turn" as const };
         }
 
-        if (scenario === "multi_turn_echo") {
+        if (scenario === "portfolio_overview") {
+          const short = await callMcpTool(
+            mcpClient,
+            "yahoo_price_history",
+            { ticker: "AAPL", range: "1mo", interval: "1d" },
+            capture,
+          );
+          const long = await callMcpTool(
+            mcpClient,
+            "yahoo_price_history",
+            { ticker: "AAPL", range: "1y", interval: "1d" },
+            capture,
+          );
+          const us = await callMcpTool(mcpClient, "yahoo_quote", { ticker: "AAPL" }, capture);
+          const hk = await callMcpTool(mcpClient, "yahoo_quote", { ticker: "0700.HK" }, capture);
+          const hkHistory = await callMcpTool(
+            mcpClient,
+            "yahoo_price_history",
+            { ticker: "0700.HK", range: "1y", interval: "1d" },
+            capture,
+          );
+          const annual = await callMcpTool(
+            mcpClient,
+            "sec_company_facts",
+            { tickerOrCik: "AAPL" },
+            capture,
+          );
+          const quarterly = await callMcpTool(
+            mcpClient,
+            "sec_company_facts",
+            { tickerOrCik: "MSFT" },
+            capture,
+          );
+          const ids = [short, long, us, hk, hkHistory, annual, quarterly].map(
+            (item) => item.evidenceId,
+          );
+          const report = `# 跨市场组合研报\n\n${ids.map((id) => `[${id}]`).join(" ")}`;
+          const overview = JSON.stringify({
+            version: 1,
+            verdict: {
+              summary: "组合持仓需要独立评估",
+              evidenceIds: ids.slice(0, 5),
+              rating: "neutral",
+            },
+            analyses: [
+              {
+                dimension: "fundamentals",
+                summary: "跨标的估值与财务期间",
+                evidenceIds: ids.slice(2),
+                metrics: [
+                  {
+                    label: "price",
+                    value: 228.9715,
+                    unit: "USD",
+                    asOf: "2026-12-19T12:00:00.000Z",
+                    evidenceId: us.evidenceId,
+                  },
+                  {
+                    label: "price",
+                    value: 405.1234,
+                    unit: "HKD",
+                    asOf: "2026-12-19T12:00:00.000Z",
+                    evidenceId: hk.evidenceId,
+                  },
+                  {
+                    label: "revenue",
+                    value: 100,
+                    unit: "USD",
+                    asOf: "2026-09-26",
+                    evidenceId: annual.evidenceId,
+                  },
+                  {
+                    label: "revenue",
+                    value: 200,
+                    unit: "USD",
+                    asOf: "2026-09-30",
+                    evidenceId: quarterly.evidenceId,
+                  },
+                ],
+              },
+            ],
+          });
+          await client.notify("session/update", {
+            sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: {
+                type: "text",
+                text: `<anchor-final>${report}</anchor-final><anchor-overview>${overview}</anchor-overview>`,
+              },
+            },
+          });
+          return { stopReason: "end_turn" as const };
+        }
+
+        if (scenario === "market_overview" || scenario === "research_overview_full") {
+          const history = await callMcpTool(
+            mcpClient,
+            "yahoo_price_history",
+            { ticker: "AAPL", range: "1y", interval: "1d" },
+            capture,
+          );
+          const full = scenario === "research_overview_full";
+          const quote = full
+            ? await callMcpTool(mcpClient, "yahoo_quote", { ticker: "AAPL" }, capture)
+            : null;
+          const risk = full
+            ? await callMcpTool(
+                mcpClient,
+                "quant_risk",
+                {
+                  label: "AAPL",
+                  dates: { ref: history.evidenceId, path: "dates" },
+                  closes: { ref: history.evidenceId, path: "closes" },
+                },
+                capture,
+              )
+            : null;
+          const unconfirmedRisk = full
+            ? await callMcpTool(
+                mcpClient,
+                "quant_risk",
+                {
+                  label: "Scenario",
+                  dates: { ref: history.evidenceId, path: "dates[-4:]" },
+                  closes: [100, 90, 85, 95],
+                },
+                capture,
+              )
+            : null;
+          const historyRef = [history.evidenceId];
+          const quoteRef = quote ? [quote.evidenceId] : historyRef;
+          const report = full
+            ? `# AAPL 综合研报\n\n估值与历史走势 ${[quote?.evidenceId, history.evidenceId, risk?.evidenceId, unconfirmedRisk?.evidenceId].map((id) => `[${id}]`).join(" ")}`
+            : `# AAPL 历史行情\n真实冻结来源 [${history.evidenceId}]`;
+          const overview = JSON.stringify({
+            version: 1,
+            verdict: full
+              ? {
+                  rating: "hold",
+                  summary: "估值仍需消化，保持观察并控制组合暴露。",
+                  evidenceIds: quoteRef,
+                  positionPct: 5,
+                  confidence: 72,
+                  theses: [
+                    { text: "历史收盘价支持趋势观察", evidenceIds: historyRef },
+                    { text: "当前估值需要持续跟踪", evidenceIds: quoteRef },
+                  ],
+                  risks: [{ text: "估值倍数回落可能压缩回报", evidenceIds: quoteRef }],
+                  thesisKillers: [{ text: "估值假设发生重大变化", evidenceIds: quoteRef }],
+                }
+              : { rating: "neutral", summary: "历史行情", evidenceIds: historyRef },
+            ...(full
+              ? {
+                  debate: {
+                    bullCase: [{ text: "历史价格趋势提供看多依据。", evidenceIds: historyRef }],
+                    bearCase: [{ text: "当前估值存在回落风险。", evidenceIds: quoteRef }],
+                    contentionPoints: [
+                      { text: "增长预期能否消化当前估值？", evidenceIds: quoteRef },
+                    ],
+                    synthesis: { text: "等待估值与趋势进一步验证。", evidenceIds: quoteRef },
+                  },
+                  riskExecution: {
+                    scenarios: [
+                      {
+                        profile: "aggressive",
+                        positionPct: 10,
+                        stopPrice: 200,
+                        stopPriceCurrency: "USD",
+                        drawdownPct: 15,
+                        assumptions: "趋势延续并容忍较大波动。",
+                        evidenceIds: historyRef,
+                      },
+                      {
+                        profile: "balanced",
+                        positionPct: 5,
+                        stopPrice: 210,
+                        stopPriceCurrency: "USD",
+                        drawdownPct: 8,
+                        assumptions: "估值维持稳定。",
+                        evidenceIds: quoteRef,
+                      },
+                      {
+                        profile: "conservative",
+                        positionPct: 0,
+                        assumptions: "等待更明确的估值信号。",
+                        evidenceIds: quoteRef,
+                      },
+                    ],
+                    rules: [
+                      { text: "收盘价<MA20 时减仓，收盘价>MA20 时复核。", evidenceIds: quoteRef },
+                    ],
+                    riskMetricRefs: [risk?.evidenceId, unconfirmedRisk?.evidenceId],
+                  },
+                  analyses: [
+                    {
+                      dimension: "fundamentals",
+                      stance: "neutral",
+                      summary: "当前市盈率与报价提供估值观察依据。",
+                      evidenceIds: quoteRef,
+                      metrics: [
+                        {
+                          label: "trailingPE",
+                          value: 28.4,
+                          unit: "x",
+                          asOf: "2026-12-19T12:00:00.000Z",
+                          evidenceId: quote?.evidenceId,
+                        },
+                      ],
+                    },
+                    {
+                      dimension: "technical",
+                      stance: "bullish",
+                      summary: "历史收盘价呈现上行趋势，仍需关注未来变化。",
+                      evidenceIds: historyRef,
+                    },
+                  ],
+                }
+              : {}),
+          });
+          await client.notify("session/update", {
+            sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: {
+                type: "text",
+                text: `<anchor-final>${report}</anchor-final><anchor-overview>${overview}</anchor-overview>`,
+              },
+            },
+          });
+          return { stopReason: "end_turn" as const };
+        }
+
+        if (["multi_turn_echo", "invalid_overview", "metadata_only_citation"].includes(scenario)) {
           const priorIds = Array.from(
             new Set(
               Array.from(promptText.matchAll(/^- \[(ev_[0-9a-f]{8})\]/gm), (m) => m[1] as string),
             ),
           );
           const hasPriorTurns = promptText.includes("## Prior Conversation Context");
-          const citations = priorIds.map((id) => `[${id}]`).join(" ");
+          const citations = (scenario === "metadata_only_citation" ? [] : priorIds)
+            .map((id) => `[${id}]`)
+            .join(" ");
           const report = `# Follow-Up Synthesis\n\nPrior context loaded: ${String(hasPriorTurns)}. Reused evidence ${citations}.`;
+          const overview = JSON.stringify({
+            version: 1,
+            verdict: {
+              rating: "neutral",
+              summary: "Reused evidence",
+              evidenceIds: scenario === "invalid_overview" ? ["ev_deadbeef"] : priorIds,
+            },
+          });
           await client.notify("session/update", {
             sessionId,
             update: {
               sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: report },
+              content: {
+                type: "text",
+                text: `<anchor-final>${report}</anchor-final><anchor-overview>${overview}</anchor-overview>`,
+              },
             },
           });
           return { stopReason: "end_turn" as const };
@@ -546,7 +799,7 @@ function main(): void {
             sessionId,
             update: {
               sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: report },
+              content: { type: "text", text: `<anchor-final>${report}</anchor-final>` },
             },
           });
           return { stopReason: "end_turn" as const };
@@ -608,7 +861,7 @@ function main(): void {
           sessionId,
           update: {
             sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: report },
+            content: { type: "text", text: `<anchor-final>${report}</anchor-final>` },
           },
         });
 

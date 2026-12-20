@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import type { EvidenceRecord, SessionTurn, WorkbenchEvent } from "@anchor/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { LocalAgentProfile } from "../src/acp/agent-profiles.js";
+import { AUTO_OVERVIEW_REQUIREMENT } from "../src/acp/final-report.js";
 import type { AcpRunResult, AcpSessionRunnerOptions } from "../src/acp/session-runner.js";
 import { AnchorRepository } from "../src/db/repository.js";
 import { AnchorMcpHttpServer } from "../src/mcp/server.js";
@@ -228,6 +229,7 @@ describe("RunManager & AcpSessionRunner integration", () => {
     tempDir = mkdtempSync(path.join(tmpdir(), "anchor-run-manager-test-"));
     const dbPath = path.join(tempDir, "anchor.db");
     repository = new AnchorRepository(dbPath);
+    repository.setEngineEnabled("agy", true);
     events = [];
 
     mcpServer = new AnchorMcpHttpServer({
@@ -235,10 +237,12 @@ describe("RunManager & AcpSessionRunner integration", () => {
       providers: {
         yahooQuote: async (ticker) => ({
           ticker,
+          marketTimeKnown: true,
+          marketSymbolKnown: true,
           price: ticker === "MSFT" ? 420.5 : 225.75,
           currency: "USD",
           asOf: "2026-12-19T12:00:00.000Z",
-          url: `https://finance.yahoo.com/quote/${ticker}`,
+          sourceUrl: `https://finance.yahoo.com/quote/${ticker}`,
         }),
       },
       onEvidenceRecorded: (record) => {
@@ -273,6 +277,96 @@ describe("RunManager & AcpSessionRunner integration", () => {
     await mcpServer.close();
     repository.close();
     rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("sets Full Access only for resolved Codex ACP main, specialist and retry runners", async () => {
+    const launches: AcpSessionRunnerOptions[] = [];
+    let finishMain!: (result: AcpRunResult) => void;
+    const result: AcpRunResult = {
+      acpSessionId: "fixture",
+      stopReason: "end_turn",
+      finalMessage: "# Fixture report",
+      stderr: "",
+      initializeResponse: { protocolVersion: 1 },
+      newSessionResponse: { sessionId: "fixture" },
+    };
+    runManager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles({ codex: { command: "codex-acp", args: [] } }),
+      createRunner: (opts) => {
+        launches.push(opts);
+        return {
+          run: async () =>
+            opts.extraEnv?.ANCHOR_SPECIALIST_ROLE
+              ? result
+              : new Promise((resolve) => {
+                  finishMain = resolve;
+                }),
+          terminate: async () => {},
+        };
+      },
+    });
+    const session = repository.createSession({ title: "Fixture", preferredAgent: "codex" });
+    const record = repository.recordEvidence({
+      sessionId: session.id,
+      kind: "data",
+      source: "yahoo:quote",
+      title: "fixture",
+      asOf: "2026-01-01",
+      summary: "fixture",
+      rawPayload: { price: 100 },
+      createdAt: "2026-01-01",
+    });
+    result.finalMessage += ` [${record.evidenceId}]`;
+    const main = runManager.startRun(session.id, {
+      prompt: "fixture",
+      mode: "auto",
+      extraEnv: { CODEX_PATH: process.execPath },
+    });
+    try {
+      expect(() => runManager.setEngineEnabled("codex", false)).toThrow("ENGINE_ACTIVE");
+      launches[0]?.onConfigConfirmed?.({
+        modelId: "confirmed-model",
+        effortId: "high",
+        mode: "full-access",
+      });
+      await runManager.runSpecialist({
+        runId: main.runId,
+        sessionId: session.id,
+        agent: "quant",
+        brief: "fixture",
+        task: "fixture",
+        evidenceIds: [],
+      });
+      expect(launches).toHaveLength(2);
+      for (const launch of launches) {
+        expect(launch.codexFullAccess).toBe(true);
+        expect(launch.command).toMatch(/codex-acp/);
+        expect(launch.hasListedMcpTools?.()).toBe(false);
+        expect(launch.extraEnv?.CODEX_PATH).toBe(process.execPath);
+      }
+      expect(launches[0]?.mcpUrl === launches[1]?.mcpUrl).toBe(false);
+      expect(launches[1]?.selection).toEqual({ modelId: "confirmed-model", effortId: "high" });
+      finishMain(result);
+      await main.done;
+      const retry = runManager.startRun(session.id, {
+        prompt: "fixture",
+        mode: "auto",
+        extraEnv: { CODEX_PATH: process.execPath },
+      });
+      expect(launches[2]?.codexFullAccess).toBe(true);
+      expect(launches[2]?.mcpUrl === launches[0]?.mcpUrl).toBe(false);
+      finishMain(result);
+      await retry.done;
+      const agy = runManager.startRun(session.id, { prompt: "fixture", agentId: "agy" });
+      expect(launches[3]?.codexFullAccess).toBeUndefined();
+      finishMain(result);
+      await agy.done;
+    } finally {
+      finishMain(result);
+      await runManager.shutdown();
+    }
   });
 
   it("TC-ACP-01: initializes ACP with zero fs/terminal capabilities, single local MCP endpoint, 0700 empty cwd, and strips datasource secrets", async () => {
@@ -310,6 +404,11 @@ describe("RunManager & AcpSessionRunner integration", () => {
     expect(runManager.getActiveRunCount()).toBe(0);
 
     const capture = JSON.parse(readFileSync(capturePath, "utf8")) as MockAcpCapture;
+    expect(capture.promptText?.split("## User Request\n")[0]).toContain(AUTO_OVERVIEW_REQUIREMENT);
+    expect(capture.promptText?.split("## User Request\n")[1]).toBe(
+      `Analyze AAPL valuation and recent price action.\n- **Target Ticker**: AAPL\n\n## Required Final Output\n${AUTO_OVERVIEW_REQUIREMENT}`,
+    );
+    expect(result.bundle?.researchOverview).toBeUndefined();
     // Zero fs / terminal capabilities
     expect(capture.initializeParams?.clientCapabilities?.fs?.readTextFile).toBeFalsy();
     expect(capture.initializeParams?.clientCapabilities?.fs?.writeTextFile).toBeFalsy();
@@ -338,7 +437,13 @@ describe("RunManager & AcpSessionRunner integration", () => {
     // Structured WorkbenchEvents persisted
     expect(events.some((e) => e.type === "session.state" && e.status === "RUNNING")).toBe(true);
     expect(events.some((e) => e.type === "evidence.recorded")).toBe(true);
-    expect(events.some((e) => e.type === "tool.called" && e.status === "succeeded")).toBe(true);
+    const calls = events.filter((e) => e.type === "tool.called");
+    expect(calls.map((e) => e.status)).toEqual(["started", "succeeded"]);
+    expect(calls[0]?.callId).toBeTruthy();
+    expect(calls[1]?.callId).toBe(calls[0]?.callId);
+    expect(repository.listEventsAfter(session.id).filter((e) => e.type === "tool.called")).toEqual(
+      calls,
+    );
     expect(events.some((e) => e.type === "agent.delta" && e.stream === "thought")).toBe(true);
     expect(events.some((e) => e.type === "agent.delta" && e.stream === "message")).toBe(true);
     expect(events.some((e) => e.type === "run.completed")).toBe(true);
@@ -421,6 +526,8 @@ describe("RunManager & AcpSessionRunner integration", () => {
     const resumeHandle = runManager.resumeRun(session.id, {
       agentId: "codex",
       extraEnv: {
+        CODEX_PATH: "custom-adapter-owned-value",
+        MOCK_EXPECT_CUSTOM_CODEX_PATH: "1",
         MOCK_ACP_SCENARIO: "resume_complete",
         MOCK_ACP_CAPTURE_PATH: codexCapturePath,
       },
@@ -442,6 +549,9 @@ describe("RunManager & AcpSessionRunner integration", () => {
     // Verify stdio-shim config was passed to codex
     expect(codexCapture.newSessionParams?.mcpServers).toHaveLength(1);
     const codexPrompt = codexCapture.promptText ?? "";
+    expect(codexPrompt.endsWith(`## Required Final Output\n${AUTO_OVERVIEW_REQUIREMENT}`)).toBe(
+      true,
+    );
     for (const ev of savedEvidence) {
       expect(codexPrompt).toContain(ev.evidenceId);
     }
@@ -566,11 +676,14 @@ describe("RunManager & AcpSessionRunner integration", () => {
     expect(existsSync(captureBefore.cwd)).toBe(true);
     expect(captureBefore.cwdMode).toBe(0o700);
 
+    expect(() => manager.setEngineEnabled("agy", false)).toThrow("ENGINE_ACTIVE");
     const cancelled = await manager.cancelRun(session.id);
     expect(cancelled).toBe(true);
 
     const result = await handle.done;
     expect(result.status).toBe("INTERRUPTED");
+    manager.setEngineEnabled("agy", false);
+    expect(repository.isEngineEnabled("agy")).toBe(false);
     expect(repository.getSession(session.id)?.status).toBe("INTERRUPTED");
 
     // Both parent and SIGTERM-ignoring grandchild must be reaped (ESRCH)
@@ -620,6 +733,7 @@ describe("RunManager & AcpSessionRunner integration", () => {
       sessionId: s1.id,
       toolName: "quant_risk",
       callCount: 1,
+      callId: "call-1",
       status: "started",
     });
 
@@ -633,7 +747,7 @@ describe("RunManager & AcpSessionRunner integration", () => {
       agentsConfigPath,
       JSON.stringify([
         {
-          id: "custom-agent",
+          id: "agy",
           name: "Custom",
           command: TSX_BIN_PATH,
           args: [MOCK_AGENT_PATH],
@@ -686,7 +800,7 @@ describe("RunManager & AcpSessionRunner integration", () => {
     // 1. DATA_SOURCE_ERROR normalization via Error
     const dsResult = await customManager.startRun(s1.id, {
       prompt: "test ds",
-      agentId: "custom-agent",
+      agentId: "agy",
     }).done;
     expect(dsResult.status).toBe("FAILED");
     expect(dsResult.errorCode).toBe("DATA_SOURCE_ERROR");
@@ -694,7 +808,7 @@ describe("RunManager & AcpSessionRunner integration", () => {
     // 2. LOCAL_RUNTIME_ERROR normalization via non-Error throw + resumeRun without prior savedConfig
     const s2 = repository.createSession({
       title: "Resume Without Saved Config",
-      preferredAgent: "custom-agent",
+      preferredAgent: "agy",
     });
     runnerMode = "non_error";
     const nonErrResult = await customManager.resumeRun(s2.id).done;
@@ -742,7 +856,7 @@ describe("RunManager & AcpSessionRunner integration", () => {
     expect(result.mode).toBe("auto");
     expect(result.bundle).toBeDefined();
     expect(result.bundle?.audit.missingCitations).toEqual([]);
-    expect(result.bundle?.audit.validCitations).toHaveLength(4);
+    expect(result.bundle?.audit.validCitations).toHaveLength(5);
 
     // Inspect specialist.status events for concurrency cap <= 2 and queued -> running -> completed lifecycle
     const specialistEvents = events.filter((e) => e.type === "specialist.status");
@@ -768,6 +882,21 @@ describe("RunManager & AcpSessionRunner integration", () => {
     }
     expect(maxConcurrent).toBeLessThanOrEqual(2);
     expect(maxConcurrent).toBe(2);
+
+    const calls = events.filter((e) => e.type === "tool.called");
+    const starts = calls.filter((e) => e.status === "started");
+    expect(starts.length).toBeGreaterThanOrEqual(8);
+    expect(starts.every((e) => e.callId && e.turnId === handle.turnId)).toBe(true);
+    expect(new Set(starts.map((e) => e.callId)).size).toBe(starts.length);
+    for (const start of starts) {
+      expect(calls.filter((e) => e.callId === start.callId).map((e) => e.status)).toEqual([
+        "started",
+        "succeeded",
+      ]);
+    }
+    expect(repository.listEventsAfter(session.id).filter((e) => e.type === "tool.called")).toEqual(
+      calls,
+    );
 
     // All 4 specialist reports persisted as kind === "agent_report" in the same session EvidenceStore
     const allEvidence = repository.listEvidence(session.id);
@@ -936,6 +1065,9 @@ describe("RunManager & AcpSessionRunner integration", () => {
     // Prompt included Plan mode guidance and dcf-valuation skill SOP
     expect(planCapture.promptText).toContain("Plan Mode");
     expect(planCapture.promptText).toContain("dcf-valuation");
+    expect(planCapture.promptText).not.toContain("<anchor-overview>");
+    expect(planCapture.promptText).not.toContain("## Required Final Output");
+    expect(planResult.bundle?.researchOverview).toBeUndefined();
 
     // Turn 2: Auto mode executing the confirmed plan
     const autoHandle = runManager.startTurn(session.id, {
@@ -956,6 +1088,9 @@ describe("RunManager & AcpSessionRunner integration", () => {
     expect(autoCapture.promptText).toContain("## Prior Conversation Context");
     expect(autoCapture.promptText).toContain("Create a structured DCF research plan for AAPL.");
     expect(autoCapture.promptText).toContain("AAPL Research Plan");
+    expect(autoCapture.promptText?.split("## User Request\n")[1]).toBe(
+      `Please execute the approved research plan.\n- **Target Ticker**: AAPL\n\n## Required Final Output\n${AUTO_OVERVIEW_REQUIREMENT}`,
+    );
 
     const turns = repository.listTurns(session.id);
     expect(turns).toHaveLength(2);
@@ -966,6 +1101,7 @@ describe("RunManager & AcpSessionRunner integration", () => {
     expect(turns[1]?.turnIndex).toBe(2);
     expect(turns[1]?.mode).toBe("auto");
     expect(turns[1]?.status).toBe("COMPLETED");
+    expect(turns[1]?.report?.title).toBe("研究续问 1");
   }, 15_000);
 
   it("TC-P2-TURN-02: rejects concurrent second turn and carries prior turns + evidence manifest into follow-up turn", async () => {
@@ -1014,11 +1150,39 @@ describe("RunManager & AcpSessionRunner integration", () => {
     expect(turn2Result.status).toBe("COMPLETED");
     expect(turn2Result.bundle?.markdown).toContain("Prior context loaded: true");
     expect(turn2Result.bundle?.audit.validCitations).toContain(turn1Evidence[0]?.evidenceId);
+    expect(turn2Result.bundle?.researchOverview?.verdict?.evidenceIds).toEqual([
+      turn1Evidence[0]?.evidenceId,
+    ]);
+    expect(turn2Result.bundle?.marketSnapshots).toEqual(turn1Result.bundle?.marketSnapshots);
+    expect(turn2Result.bundle?.marketSnapshots).toHaveLength(1);
+    expect(repository.listTurns(session.id)[1]?.report?.researchOverview).toEqual(
+      turn2Result.bundle?.researchOverview,
+    );
+    expect(repository.getLatestReportSnapshot(session.id)?.bundle.marketSnapshots).toEqual(
+      turn2Result.bundle?.marketSnapshots,
+    );
 
     const turn2Capture = JSON.parse(readFileSync(turn2CapturePath, "utf8")) as MockAcpCapture;
     expect(turn2Capture.promptText).toContain("Fetch AAPL latest quote and summarize.");
     expect(turn2Capture.promptText).toContain(turn1Evidence[0]?.evidenceId as string);
+    expect(turn2Capture.promptText?.split("## User Request\n")[1]).toBe(
+      `Now compare with prior valuation assumptions.\n- **Target Ticker**: AAPL\n\n## Required Final Output\n${AUTO_OVERVIEW_REQUIREMENT}`,
+    );
     expect(repository.listTurns(session.id)).toHaveLength(2);
+    const invalid = await runManager.startTurn(session.id, {
+      prompt: "Invalid metadata fallback",
+      extraEnv: { MOCK_ACP_SCENARIO: "invalid_overview" },
+    }).done;
+    expect(invalid.status).toBe("COMPLETED");
+    expect(invalid.bundle?.researchOverview).toBeUndefined();
+    expect(invalid.bundle?.markdown).toContain("Reused evidence");
+    const previousSnapshot = repository.getLatestReportSnapshot(session.id)?.id;
+    const failed = await runManager.startTurn(session.id, {
+      prompt: "Metadata-only citation",
+      extraEnv: { MOCK_ACP_SCENARIO: "metadata_only_citation" },
+    }).done;
+    expect(failed.status).toBe("FAILED");
+    expect(repository.getLatestReportSnapshot(session.id)?.id).toBe(previousSnapshot);
   }, 15_000);
 
   it("covers specialist error, tool-limit, timeout, guard clauses, and explicit turnId binding", async () => {

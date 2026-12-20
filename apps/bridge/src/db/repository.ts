@@ -1,10 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
+  DEFAULT_RESEARCH_PREFERENCE,
   type EvidenceId,
   type EvidenceKind,
   type EvidenceRecord,
+  type ModelSelection,
   type ReportBundle,
   type ResearchMode,
+  type ResearchPreference,
   type ResearchSession,
   type SessionStatus,
   type SessionTurn,
@@ -12,6 +15,7 @@ import {
   WORKBENCH_SCHEMA_VERSION,
   type WorkbenchEvent,
   reportBundleSchema,
+  researchPreferenceSchema,
   workbenchEventSchema,
 } from "@anchor/shared";
 import type Database from "better-sqlite3";
@@ -119,6 +123,8 @@ interface ReportSnapshotRow {
 }
 
 interface SessionTurnRow {
+  requested_config: string | null;
+  actual_config: string | null;
   id: string;
   session_id: string;
   turn_index: number;
@@ -244,6 +250,8 @@ function mapTurnRow(row: SessionTurnRow): SessionTurn {
     report,
     createdAt: row.created_at,
     completedAt: row.completed_at,
+    ...(row.requested_config ? { requestedConfig: JSON.parse(row.requested_config) } : {}),
+    ...(row.actual_config ? { actualConfig: JSON.parse(row.actual_config) } : {}),
   };
 }
 
@@ -252,6 +260,57 @@ export class AnchorRepository {
 
   constructor(dbOrPath: string | Database.Database) {
     this.db = typeof dbOrPath === "string" ? initDatabase(dbOrPath) : dbOrPath;
+  }
+
+  private readSetting(key: string): string | undefined {
+    return (
+      this.db.prepare("SELECT value FROM product_settings WHERE key = ?").get(key) as
+        | { value: string }
+        | undefined
+    )?.value;
+  }
+
+  private writeSetting(key: string, value: string): void {
+    this.db
+      .prepare(
+        "INSERT INTO product_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      )
+      .run(key, value);
+  }
+
+  isEngineEnabled(agentId: string): boolean {
+    return (
+      (agentId === "codex" || agentId === "agy") &&
+      (this.readSetting(`engine:${agentId}`) ?? String(agentId === "codex")) === "true"
+    );
+  }
+
+  setEngineEnabled(agentId: string, enabled: boolean): void {
+    if (agentId !== "codex" && agentId !== "agy") throw new Error("Unknown engine");
+    this.writeSetting(`engine:${agentId}`, String(enabled));
+  }
+
+  getPreference(): ResearchPreference {
+    const value = this.readSetting("preference");
+    return value === undefined
+      ? DEFAULT_RESEARCH_PREFERENCE
+      : researchPreferenceSchema.parse(JSON.parse(value));
+  }
+
+  setPreference(value: ResearchPreference): void {
+    this.writeSetting("preference", JSON.stringify(researchPreferenceSchema.parse(value)));
+  }
+
+  setTurnConfig(id: string, requested: ModelSelection): void {
+    this.db
+      .prepare("UPDATE session_turns SET requested_config = ?, actual_config = NULL WHERE id = ?")
+      .run(JSON.stringify(requested), id);
+  }
+
+  confirmTurnConfig(id: string, actual: NonNullable<SessionTurn["actualConfig"]>): void {
+    this.db
+      .prepare("UPDATE session_turns SET actual_config = ? WHERE id = ?")
+      .run(JSON.stringify(actual), id);
   }
 
   createSession(input: CreateSessionInput): ResearchSession {
@@ -426,7 +485,7 @@ export class AnchorRepository {
       .prepare(
         `SELECT t.id, t.session_id, t.turn_index, t.prompt, t.mode, t.agent_id,
                 t.skill_id, t.status, t.report_snapshot_id, rs.bundle_json AS report_bundle_json,
-                t.created_at, t.completed_at
+                t.created_at, t.completed_at, t.requested_config, t.actual_config
          FROM session_turns t
          LEFT JOIN report_snapshots rs ON rs.id = t.report_snapshot_id
          WHERE t.id = ?`,
@@ -441,7 +500,7 @@ export class AnchorRepository {
       .prepare(
         `SELECT t.id, t.session_id, t.turn_index, t.prompt, t.mode, t.agent_id,
                 t.skill_id, t.status, t.report_snapshot_id, rs.bundle_json AS report_bundle_json,
-                t.created_at, t.completed_at
+                t.created_at, t.completed_at, t.requested_config, t.actual_config
          FROM session_turns t
          LEFT JOIN report_snapshots rs ON rs.id = t.report_snapshot_id
          WHERE t.session_id = ?
@@ -457,7 +516,7 @@ export class AnchorRepository {
       .prepare(
         `SELECT t.id, t.session_id, t.turn_index, t.prompt, t.mode, t.agent_id,
                 t.skill_id, t.status, t.report_snapshot_id, rs.bundle_json AS report_bundle_json,
-                t.created_at, t.completed_at
+                t.created_at, t.completed_at, t.requested_config, t.actual_config
          FROM session_turns t
          LEFT JOIN report_snapshots rs ON rs.id = t.report_snapshot_id
          WHERE t.session_id = ?

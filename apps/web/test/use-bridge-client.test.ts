@@ -80,6 +80,10 @@ describe("useBridgeClient", () => {
     MockWebSocket.instances = [];
     resetBridgeClient();
     vi.useFakeTimers();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(null, { status: 204 })),
+    );
   });
 
   afterEach(() => {
@@ -88,10 +92,10 @@ describe("useBridgeClient", () => {
     vi.useRealTimers();
   });
 
-  it("uses globalThis.WebSocket constructor when WebSocketImpl is not injected", () => {
+  it("uses globalThis.WebSocket constructor when WebSocketImpl is not injected", async () => {
     vi.stubGlobal("WebSocket", MockWebSocket);
     const client = createBridgeClient();
-    client.connect("sess_global_ws");
+    await client.connect("sess_global_ws");
 
     expect(MockWebSocket.instances).toHaveLength(1);
     const socket = MockWebSocket.instances[0];
@@ -118,7 +122,7 @@ describe("useBridgeClient", () => {
     expect(c).not.toBe(a);
   });
 
-  it("TC-WEB-01: reconnects WebSocket with latest lastSeq, deduplicates replayed events, and drives timeline solely from WorkbenchEvent", () => {
+  it("TC-WEB-01: reconnects WebSocket with latest lastSeq, deduplicates replayed events, and drives timeline solely from WorkbenchEvent", async () => {
     const sessionId = "sess_tc_web_01";
     const client = createBridgeClient({
       WebSocketImpl: MockWebSocket as unknown as WebSocketConstructor,
@@ -126,7 +130,7 @@ describe("useBridgeClient", () => {
       reconnectMaxDelayMs: 200,
     });
 
-    client.connect(sessionId);
+    await client.connect(sessionId);
     expect(MockWebSocket.instances).toHaveLength(1);
     const firstSocket = MockWebSocket.instances[0];
     expect(firstSocket).toBeDefined();
@@ -176,7 +180,7 @@ describe("useBridgeClient", () => {
     expect(client.wsStatus.value).toBe("reconnecting");
 
     // Advance timer to trigger reconnect
-    vi.advanceTimersByTime(50);
+    await vi.advanceTimersByTimeAsync(50);
     expect(MockWebSocket.instances).toHaveLength(2);
     const secondSocket = MockWebSocket.instances[1];
     expect(secondSocket).toBeDefined();
@@ -227,16 +231,20 @@ describe("useBridgeClient", () => {
     expect(client.rawTrace.value).toContain("fake_shell_tool");
   });
 
-  it("handles tool.called updates, tool.denied alerts, run.failed, run.completed, and out-of-order seq sorting", () => {
+  it("handles tool.called updates, tool.denied alerts, run.failed, run.completed, and out-of-order seq sorting", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => makeResponse({ message: "Not mocked" }, 404)),
+      vi.fn(async (input) =>
+        String(input) === "/auth/session"
+          ? new Response(null, { status: 204 })
+          : makeResponse({ message: "Not mocked" }, 404),
+      ),
     );
     const sessionId = "sess_events";
     const client = createBridgeClient({
       WebSocketImpl: MockWebSocket as unknown as WebSocketConstructor,
     });
-    client.connect(sessionId);
+    await client.connect(sessionId);
     const socket = MockWebSocket.instances[0];
     socket?.triggerOpen();
 
@@ -385,6 +393,7 @@ describe("useBridgeClient", () => {
 
     const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (url === "/auth/session") return new Response(null, { status: 204 });
       calls.push({ url, init });
 
       if (url === "/api/preflight") {
@@ -467,40 +476,117 @@ describe("useBridgeClient", () => {
     // Error response throws BridgeApiError and updates apiError
     await expect(client.getSession("missing_id")).rejects.toBeInstanceOf(BridgeApiError);
     expect(client.apiError.value).toBe("Not found");
-    expect(client.authRequired.value).toBe(false);
+    expect(client.connectionError.value).toBeNull();
   });
 
-  it("tracks 401 authRequired state and clears it after successful authentication", async () => {
-    let authed = false;
-    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (!authed) {
-        return makeResponse({ error: "Unauthorized" }, 401);
+  it("establishes once, refreshes concurrent stale sessions once, and retries only pre-handler 401", async () => {
+    let established = 0;
+    let stale = false;
+    let rejectAgain = false;
+    let writes = 0;
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "/auth/session") {
+        expect(init?.method).toBe("POST");
+        established++;
+        stale = false;
+        return new Response(null, { status: 204 });
       }
-      if (url === "/api/preflight") {
-        return makeResponse({
-          agents: [{ id: "agy", name: "agy", available: true, command: "agy" }],
-          datasources: {
-            yahoo: true,
-            secEdgar: { configured: false, userAgentSet: false },
-            longport: { configured: false },
-          },
+      if (init?.method === "POST") writes++;
+      if (stale || rejectAgain)
+        return new Response(JSON.stringify({ error: "Unauthorized" }), {
+          status: 401,
+          headers: { "X-Anchor-Auth": "session-required" },
         });
-      }
+      if (init?.method === "POST")
+        return makeResponse({ error: "Engine authorization failed" }, 401);
       return makeResponse({ sessions: [] });
     });
+    const client = createBridgeClient({ fetchImpl });
+    await Promise.all([client.listSessions(), client.listSessions()]);
+    expect(established).toBe(1);
+    stale = true;
+    await Promise.all([client.listSessions(), client.listSessions()]);
+    expect(established).toBe(2);
+    const request = { prompt: "Research", agentId: "codex" } as const;
+    stale = true;
+    await expect(client.createSession(request)).rejects.toMatchObject({ status: 401 });
+    expect(established).toBe(3);
+    expect(writes).toBe(2);
+    expect(client.connectionError.value).toBeNull();
+    rejectAgain = true;
+    await expect(client.createSession(request)).rejects.toMatchObject({ status: 401 });
+    expect(established).toBe(4);
+    expect(writes).toBe(4);
+    expect(client.connectionError.value).not.toBeNull();
+  });
 
+  it("does not replay a write on network failure and can establish again on the next request", async () => {
+    let writes = 0;
+    let established = 0;
     const client = createBridgeClient({
-      fetchImpl,
-      WebSocketImpl: MockWebSocket as unknown as WebSocketConstructor,
+      fetchImpl: async (input, init) => {
+        if (String(input) === "/auth/session") {
+          established++;
+          return new Response(null, { status: 204 });
+        }
+        if (init?.method === "POST") {
+          writes++;
+          throw new TypeError("Network error");
+        }
+        return makeResponse({ sessions: [] });
+      },
     });
+    await expect(client.createSession({ prompt: "Research", agentId: "codex" })).rejects.toThrow(
+      "Network error",
+    );
+    expect(writes).toBe(1);
+    expect(client.connectionError.value).not.toBeNull();
+    await client.listSessions();
+    expect(established).toBe(2);
+    expect(client.connectionError.value).toBeNull();
+  });
 
-    await expect(client.fetchPreflight()).rejects.toBeInstanceOf(BridgeApiError);
-    expect(client.authRequired.value).toBe(true);
-
-    authed = true;
-    await client.fetchPreflight();
-    expect(client.authRequired.value).toBe(false);
+  it("reports proxy upstream failures as offline, never replays writes, and recovers on retry", async () => {
+    let offline = false;
+    let sessionRequests = 0;
+    let writes = 0;
+    const client = createBridgeClient({
+      fetchImpl: async (input, init) => {
+        if (String(input) === "/auth/session") {
+          sessionRequests++;
+          return new Response(null, { status: offline ? 500 : 204 });
+        }
+        if (init?.method === "POST") writes++;
+        if (offline)
+          return new Response(null, {
+            status: 502,
+            headers: { "X-Anchor-Connection": "upstream-unavailable" },
+          });
+        if (init?.method === "POST") return makeResponse({ error: "Business failure" }, 500);
+        return makeResponse({ sessions: [] });
+      },
+    });
+    await client.listSessions();
+    offline = true;
+    await expect(
+      client.createSession({ prompt: "Research", agentId: "codex" }),
+    ).rejects.toMatchObject({ status: 502 });
+    expect(writes).toBe(1);
+    expect(sessionRequests).toBe(1);
+    expect(client.connectionError.value).toContain("确认 Anchor 正在运行");
+    await expect(client.listSessions()).rejects.toMatchObject({ status: 500 });
+    expect(client.connectionError.value).toContain("确认 Anchor 正在运行");
+    expect(sessionRequests).toBe(2);
+    offline = false;
+    await client.listSessions();
+    expect(sessionRequests).toBe(3);
+    expect(client.connectionError.value).toBeNull();
+    await expect(
+      client.createSession({ prompt: "Research", agentId: "codex" }),
+    ).rejects.toMatchObject({ status: 500 });
+    expect(writes).toBe(2);
+    expect(client.connectionError.value).toBeNull();
+    expect(client.apiError.value).toBe("Business failure");
   });
 
   it("TC-P2-WEB-01: loads 16 skills, manages multi-turn createTurn (auto/plan + skillId), specialist.status FSM, turnId grouping, and terminal refresh", async () => {
@@ -591,6 +677,7 @@ describe("useBridgeClient", () => {
 
     const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (url === "/auth/session") return new Response(null, { status: 204 });
       expect(init?.credentials).toBe("same-origin");
 
       if (url === "/api/skills" && init?.method === "GET") {
@@ -857,6 +944,7 @@ describe("useBridgeClient", () => {
 
     const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url === "/auth/session") return new Response(null, { status: 204 });
       if (url === "/api/skills") {
         return makeResponse({
           skills: [
@@ -912,7 +1000,7 @@ describe("useBridgeClient", () => {
     expect(client.skills.value).toHaveLength(1);
 
     // Phase 1 legacy events without turnId when turns[] is empty -> grouped under LEGACY_TURN_KEY
-    client.connect("sess_legacy");
+    await client.connect("sess_legacy");
     const legacySocket = MockWebSocket.instances[0];
     legacySocket?.triggerOpen();
     legacySocket?.triggerEvent({
@@ -951,6 +1039,19 @@ describe("useBridgeClient", () => {
     // Legacy event without turnId while turns=[turn_a1] falls back to latest turn (turn_a1)
     expect(client.eventsByTurn.value.turn_a1).toHaveLength(1);
     expect(client.turnStreams.value.turn_a1?.specialistRuns).toHaveLength(1);
+
+    const attempt = {
+      sessionId: "sess_a",
+      turnId: "turn_a1",
+      timestamp: "2026-12-19T10:02:00Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+    } as const;
+    client.ingestEvents([{ ...attempt, seq: 3, type: "session.state", status: "RUNNING" }]);
+    // Out-of-order old confirmation causes replay, but the retry is still unconfirmed.
+    client.ingestEvents([{ ...attempt, seq: 2, type: "config.confirmed", modelId: "old" }]);
+    expect(client.turns.value[0]?.actualConfig).toBeUndefined();
+    client.ingestEvents([{ ...attempt, seq: 4, type: "config.confirmed", modelId: "new" }]);
+    expect(client.turns.value[0]?.actualConfig?.modelId).toBe("new");
 
     // Switch to sess_b -> must wipe specialistRuns and turns from sess_a, but preserve global skills
     await client.getSession("sess_b");
@@ -996,6 +1097,7 @@ describe("useBridgeClient", () => {
 
     const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (url === "/auth/session") return new Response(null, { status: 204 });
       if (url === "/api/sessions/sess_new/turns" && init?.method === "POST") {
         return makeResponse({ session: sessionB, turn: turnB }, 201);
       }
@@ -1008,7 +1110,7 @@ describe("useBridgeClient", () => {
     });
 
     // Connect actively to sessionA first
-    client.connect(sessionA.id);
+    await client.connect(sessionA.id);
     expect(MockWebSocket.instances).toHaveLength(1);
     const oldSocket = MockWebSocket.instances[0];
     oldSocket?.triggerOpen();
@@ -1073,6 +1175,7 @@ describe("useBridgeClient", () => {
 
     const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (url === "/auth/session") return new Response(null, { status: 204 });
       if (url === "/api/sessions/sess_refresh_a") {
         getACount += 1;
         if (getACount === 1) {
@@ -1096,7 +1199,7 @@ describe("useBridgeClient", () => {
     });
 
     await client.getSession(sessionA.id);
-    client.connect(sessionA.id);
+    await client.connect(sessionA.id);
     const socket = MockWebSocket.instances[0];
     socket?.triggerOpen();
 
@@ -1110,11 +1213,13 @@ describe("useBridgeClient", () => {
 
     // Trigger terminal event once -> initiates background refresh #1 (getACount === 2)
     socket?.triggerEvent(completedEvent);
+    await Promise.resolve();
     expect(getACount).toBe(2);
     expect(firstASignal?.aborted).toBe(false);
 
     // Replaying duplicate seq=1 must NOT trigger another GET /api/sessions/sess_refresh_a
     socket?.triggerEvent(completedEvent);
+    await Promise.resolve();
     expect(getACount).toBe(2);
 
     // Switching to sessionB must abort the in-flight background refresh for sessionA
@@ -1150,5 +1255,253 @@ describe("useBridgeClient", () => {
 
     expect(client.activeSession.value?.id).toBe(sessionB.id);
     expect(client.turns.value).toHaveLength(0);
+  });
+});
+
+it("market reads use authenticated requests, validate responses, and preserve research error state", async () => {
+  const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/auth/session")) return new Response(null, { status: 204 });
+    expect(init?.credentials).toBe("same-origin");
+    if (url.includes("/market/search")) return makeResponse({ results: [{ symbol: "AAPL" }] });
+    if (url.endsWith("symbol=AAPL")) return makeResponse({ symbol: "AAPL", quote: null });
+    if (url.endsWith("symbol=NVDA")) return makeResponse({ symbol: "MSFT", quote: null });
+    if (url.endsWith("symbol=TSLA"))
+      return makeResponse({ symbol: "TSLA", quote: { symbol: "TSLA", price: "bad" } });
+    return makeResponse({ error: "upstream failure" }, 502);
+  });
+  const client = createBridgeClient({ fetchImpl });
+  client.apiError.value = "research error";
+  const controller = new AbortController();
+  expect(await client.searchMarket("Apple Inc.", controller.signal)).toEqual({
+    results: [{ symbol: "AAPL" }],
+  });
+  expect(fetchImpl).toHaveBeenCalledWith(
+    "/api/market/search?q=Apple%20Inc.",
+    expect.objectContaining({ signal: controller.signal }),
+  );
+  expect(await client.getMarketQuote(" aapl ")).toEqual({ symbol: "AAPL", quote: null });
+  await expect(client.getMarketQuote("MSFT")).rejects.toBeInstanceOf(BridgeApiError);
+  await expect(client.getMarketQuote("NVDA")).rejects.toThrow("行情标的与查询不一致");
+  await expect(client.getMarketQuote("TSLA")).rejects.toThrow();
+  expect(client.apiError.value).toBe("research error");
+  expect(client.isLoading.value).toBe(false);
+});
+
+function navigationSession(id: string): ResearchSession {
+  return {
+    id,
+    title: id,
+    ticker: "AAPL",
+    status: "COMPLETED",
+    preferredAgent: "agy",
+    createdAt: "2026-12-19T10:00:00Z",
+    updatedAt: "2026-12-19T10:00:00Z",
+  };
+}
+function navigationDetail(id: string) {
+  return { session: navigationSession(id), turns: [], report: null, evidence: [], events: [] };
+}
+
+describe("latest navigation wins", () => {
+  beforeEach(() => {
+    MockWebSocket.instances = [];
+  });
+
+  it("invalidates history at submission intent while preserving the current running subscription", async () => {
+    const pending = Promise.withResolvers<Response>();
+    const started = Promise.withResolvers<void>();
+    let signal: AbortSignal | null | undefined;
+    const client = createBridgeClient({
+      WebSocketImpl: MockWebSocket,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url === "/auth/session") return new Response(null, { status: 204 });
+        if (url.endsWith("/old")) {
+          signal = init?.signal;
+          started.resolve();
+          return pending.promise;
+        }
+        return makeResponse({
+          ...navigationDetail("running"),
+          session: { ...navigationSession("running"), status: "RUNNING" },
+        });
+      },
+    });
+    await client.loadSession("running");
+    const socket = MockWebSocket.instances[0];
+    socket?.triggerOpen();
+    const stale = client.loadSession("old");
+    await started.promise;
+    client.invalidateNavigation(); // Before the asynchronous preference save finishes.
+    expect(signal?.aborted).toBe(true);
+    pending.resolve(makeResponse(navigationDetail("old")));
+    expect(await stale).toBeNull();
+    expect(socket?.closed).toBe(false);
+    expect(client.activeSession.value?.id).toBe("running");
+    socket?.triggerEvent({
+      seq: 1,
+      sessionId: "running",
+      timestamp: "2026-12-19T10:00:01Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "agent.delta",
+      stream: "message",
+      text: "still receiving",
+    });
+    expect(client.rawTrace.value).toContain("still receiving");
+    expect(client.wsStatus.value).toBe("connected");
+    client.disconnect();
+  });
+
+  it("keeps the original socket subscribed while a target loads and after failure", async () => {
+    const pending = Promise.withResolvers<Response>();
+    const started = Promise.withResolvers<void>();
+    const client = createBridgeClient({
+      WebSocketImpl: MockWebSocket,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url === "/auth/session") return new Response(null, { status: 204 });
+        if (url.endsWith("/missing")) {
+          started.resolve();
+          return pending.promise;
+        }
+        if (url.endsWith("/next")) return makeResponse(navigationDetail("next"));
+        return makeResponse({
+          ...navigationDetail("running"),
+          session: { ...navigationSession("running"), status: "RUNNING" },
+        });
+      },
+    });
+    await client.loadSession("running");
+    const socket = MockWebSocket.instances[0];
+    socket?.triggerOpen();
+    const loadFailed = client.loadSession("missing");
+    const rejection = expect(loadFailed).rejects.toMatchObject({ status: 404 });
+    await started.promise;
+    expect(socket?.closed).toBe(false);
+    socket?.triggerEvent({
+      seq: 1,
+      sessionId: "running",
+      timestamp: "2026-12-19T10:00:01Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "agent.delta",
+      stream: "message",
+      text: "while loading",
+    });
+    pending.resolve(makeResponse({ error: "missing" }, 404));
+    await rejection;
+    socket?.triggerEvent({
+      seq: 2,
+      sessionId: "running",
+      timestamp: "2026-12-19T10:00:02Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "agent.delta",
+      stream: "message",
+      text: "after failure",
+    });
+    expect(client.lastSeq.value).toBe(2);
+    expect(client.rawTrace.value).toContain("while loading");
+    expect(client.rawTrace.value).toContain("after failure");
+    expect(client.activeSession.value?.id).toBe("running");
+    expect(client.wsStatus.value).toBe("connected");
+    expect(socket?.closed).toBe(false);
+    await client.loadSession("next");
+    expect(socket?.closed).toBe(true);
+    expect(client.activeSession.value?.id).toBe("next");
+    expect(MockWebSocket.instances).toHaveLength(2);
+    client.disconnect();
+  });
+
+  it.each(["switch", "home", "new"])(
+    "discards delayed foreground history after %s",
+    async (action) => {
+      const pending = Promise.withResolvers<Response>();
+      const started = Promise.withResolvers<void>();
+      let signal: AbortSignal | null | undefined;
+      const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/auth/session") return new Response(null, { status: 204 });
+        if (url === "/api/sessions/old") {
+          signal = init?.signal;
+          started.resolve();
+          return pending.promise;
+        }
+        if (url === "/api/sessions/new") return makeResponse(navigationDetail("new"));
+        if (url === "/api/sessions" && init?.method === "POST")
+          return makeResponse({ session: navigationSession("created") }, 201);
+        throw new Error("Unexpected navigation request");
+      });
+      const client = createBridgeClient({ fetchImpl, WebSocketImpl: MockWebSocket });
+      const old = client.loadSession("old");
+      await started.promise;
+      if (action === "switch") await client.loadSession("new");
+      else if (action === "home") client.clearCurrentSession();
+      else await client.createSession({ prompt: "New research", agentId: "agy" });
+      expect(signal?.aborted).toBe(true);
+      // Late completion deliberately ignores AbortSignal, exercising the generation check.
+      pending.resolve(makeResponse(navigationDetail("old")));
+      expect(await old).toBeNull();
+      expect(client.activeSession.value?.id ?? null).toBe(
+        action === "switch" ? "new" : action === "home" ? null : "created",
+      );
+      expect(client.apiError.value).toBeNull();
+      expect(MockWebSocket.instances).toHaveLength(action === "switch" ? 1 : 0);
+      client.disconnect();
+    },
+  );
+
+  it("discards a late create response and keeps its persisted session available in history", async () => {
+    const pending = Promise.withResolvers<Response>();
+    const started = Promise.withResolvers<void>();
+    const client = createBridgeClient({
+      WebSocketImpl: MockWebSocket,
+      fetchImpl: async (input, init) => {
+        if (String(input) === "/auth/session") return new Response(null, { status: 204 });
+        if (init?.method === "POST") {
+          started.resolve();
+          return pending.promise;
+        }
+        return makeResponse(navigationDetail("latest"));
+      },
+    });
+    const created = client.createSession({ prompt: "New research", agentId: "agy" });
+    await started.promise;
+    await client.loadSession("latest");
+    pending.resolve(makeResponse({ session: navigationSession("created") }, 201));
+    expect((await created).id).toBe("created");
+    expect(client.activeSession.value?.id).toBe("latest");
+    expect(client.sessions.value.map((item) => item.id)).toContain("created");
+    expect(MockWebSocket.instances).toHaveLength(1);
+    client.disconnect();
+  });
+
+  it("ignores stale history errors, allows read-only background history and surfaces the latest failure", async () => {
+    const pending = Promise.withResolvers<Response>();
+    const started = Promise.withResolvers<void>();
+    const client = createBridgeClient({
+      WebSocketImpl: MockWebSocket,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url === "/auth/session") return new Response(null, { status: 204 });
+        if (url.endsWith("/old")) {
+          started.resolve();
+          return pending.promise;
+        }
+        if (url.endsWith("/missing")) return makeResponse({ error: "missing" }, 404);
+        return makeResponse(navigationDetail(url.endsWith("/latest") ? "latest" : "frozen"));
+      },
+    });
+    const old = client.loadSession("old");
+    await started.promise;
+    await client.loadSession("latest");
+    pending.resolve(makeResponse({ error: "stale error" }, 500));
+    expect(await old).toBeNull();
+    expect(client.apiError.value).toBeNull();
+    expect((await client.readSessionDetail("frozen")).session.id).toBe("frozen");
+    expect(client.activeSession.value?.id).toBe("latest");
+    expect(MockWebSocket.instances).toHaveLength(1);
+    await expect(client.loadSession("missing")).rejects.toMatchObject({ status: 404 });
+    expect(client.apiError.value).toBe("missing");
+    client.disconnect();
   });
 });
