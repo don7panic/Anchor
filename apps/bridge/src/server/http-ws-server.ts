@@ -9,20 +9,25 @@ import {
 import type { AddressInfo, Socket } from "node:net";
 import path from "node:path";
 import {
+  type DatasourceConfig,
   type PreflightAgent,
   type WorkbenchEvent,
   cancelSessionResponseSchema,
   catalogRequestSchema,
+  clarificationAnswerSchema,
   createSessionRequestSchema,
   createSessionResponseSchema,
   createTurnRequestSchema,
   createTurnResponseSchema,
   datasourceConfigSchema,
+  deleteSessionResponseSchema,
   enginePolicySchema,
+  importLongportRequestSchema,
   listSessionsResponseSchema,
   listSkillsResponseSchema,
   marketSearchQuerySchema,
   marketSymbolSchema,
+  mcpDiscoveryResponseSchema,
   preflightResponseSchema,
   researchPreferenceSchema,
   resumeSessionRequestSchema,
@@ -40,7 +45,13 @@ import {
   detectAvailableAgents,
 } from "../acp/agent-profiles.js";
 import type { CredentialsStore } from "../config/credentials.js";
+import {
+  discoverLocalMcpServers,
+  extractDiscoveredLongportCredentials,
+} from "../config/mcp-discovery.js";
 import type { AnchorRepository } from "../db/repository.js";
+import type { LongportLifecycle } from "../mcp/longport-lifecycle.js";
+import type { LongbridgeOAuth } from "../mcp/longbridge-oauth.js";
 import type { AnchorMcpHttpServer } from "../mcp/server.js";
 import type { RunManager } from "../orchestrator/run-manager.js";
 import { listSkillSummaries } from "../skills/loader.js";
@@ -78,6 +89,9 @@ const MIME_TYPES: Record<string, string> = {
 export interface AnchorHttpWsServerOptions {
   repository: AnchorRepository;
   credentialsStore: CredentialsStore;
+  longport?: LongportLifecycle | undefined;
+  longbridgeOAuth?: LongbridgeOAuth | undefined;
+  discoveryHomeDir?: string | undefined;
   mcpServer: AnchorMcpHttpServer;
   runManager: RunManager;
   webDistDir?: string | undefined;
@@ -130,6 +144,15 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown): void 
     "Cache-Control": "no-store",
   });
   res.end(payload);
+}
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char] ?? char);
+}
+
+function sendHtml(res: ServerResponse, statusCode: number, body: string): void {
+  res.writeHead(statusCode, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+  res.end("<!doctype html><meta charset=\"utf-8\">" + body);
 }
 
 function writeUpgradeError(socket: Socket, statusCode: number, statusText: string): void {
@@ -644,6 +667,27 @@ export class AnchorHttpWsServer {
     url: URL,
   ): Promise<void> {
     const pathname = url.pathname;
+
+    // OAuth providers redirect through a fresh browser tab, which does not carry
+    // Anchor's localhost session cookie. Handle this callback before the normal
+    // API session gate, then authenticate the authorization state internally.
+    if (pathname === "/api/datasources/longbridge/oauth/callback") {
+      if (method !== "GET") { sendJson(res, 405, { error: "Method Not Allowed" }); return; }
+      const error = url.searchParams.get("error");
+      if (error) { sendHtml(res, 400, "<h1>Longbridge 授权失败</h1><p>" + escapeHtml(error) + "</p>"); return; }
+      const code = url.searchParams.get("code");
+      const state = url.searchParams.get("state");
+      if (!code || !state || !this.options.longbridgeOAuth) { sendHtml(res, 400, "<h1>Longbridge 授权回调无效</h1>"); return; }
+      try {
+        await this.options.longbridgeOAuth.complete(code, state);
+        await this.options.longport?.refresh();
+        sendHtml(res, 200, "<h1>Longbridge 已连接</h1><p>可以返回 Anchor 继续使用。</p><script>window.close()</script>");
+      } catch (e) {
+        sendHtml(res, 502, "<h1>Longbridge 授权失败</h1><p>" + escapeHtml(e instanceof Error ? e.message : "token exchange failed") + "</p>");
+      }
+      return;
+    }
+
     const requireOrigin = method !== "GET" && method !== "HEAD";
     if (!this.isValidOrigin(req, requireOrigin)) {
       sendJson(res, 403, { error: "Forbidden: invalid Origin header" });
@@ -710,7 +754,11 @@ export class AnchorHttpWsServer {
           this.handlePreflight(res);
         } else if (pathname === "/api/model-catalog") {
           const input = catalogRequestSchema.parse(body.value);
-          sendJson(res, 200, await this.runManager.probeCatalog(input.modelId));
+          sendJson(
+            res,
+            200,
+            await this.runManager.probeCatalog(input.modelId, undefined, input.agentId),
+          );
         } else {
           const input = researchPreferenceSchema.strict().parse(body.value);
           this.runManager.assertEngineEnabled(input.agentId);
@@ -736,12 +784,83 @@ export class AnchorHttpWsServer {
       return;
     }
 
+    // GET /api/mcp/discover
+    if (pathname === "/api/mcp/discover") {
+      if (method !== "GET") {
+        sendJson(res, 405, { error: "Method Not Allowed" });
+        return;
+      }
+      const discovered = mcpDiscoveryResponseSchema.parse(
+        discoverLocalMcpServers(
+          this.options.discoveryHomeDir,
+          process.env,
+          this.credentialsStore.read(),
+        ),
+      );
+      sendJson(res, 200, discovered);
+      return;
+    }
+
+    // POST /api/datasources/import-longport
+    if (pathname === "/api/datasources/import-longport") {
+      if (method !== "POST") {
+        sendJson(res, 405, { error: "Method Not Allowed" });
+        return;
+      }
+      const body = await readJsonBody(req);
+      if (!body.ok) {
+        sendJson(res, body.statusCode, { error: body.message });
+        return;
+      }
+      const parsed = importLongportRequestSchema.safeParse(body.value);
+      if (!parsed.success) {
+        sendJson(res, 400, { error: "Invalid candidateId" });
+        return;
+      }
+      const creds = extractDiscoveredLongportCredentials(
+        parsed.data.candidateId,
+        this.options.discoveryHomeDir,
+        process.env,
+        this.credentialsStore.read(),
+      );
+      if (!creds) {
+        sendJson(res, 404, {
+          error:
+            "未在所选本机 Agent 配置中找到完整的 Longbridge 三项凭证（LONGPORT_APP_KEY / SECRET / ACCESS_TOKEN）。",
+        });
+        return;
+      }
+      this.credentialsStore.updateFromRequest({
+        longport: {
+          enabled: true,
+          transport: "stdio",
+          appKey: creds.appKey,
+          appSecret: creds.appSecret,
+          accessToken: creds.accessToken,
+        },
+      });
+      await this.options.longport?.refresh();
+      const masked = datasourceConfigSchema.parse(this.datasourceConfig());
+      sendJson(res, 200, masked);
+      return;
+    }
+
+    if (pathname === "/api/datasources/longbridge/oauth/start") {
+      if (method !== "POST") { sendJson(res, 405, { error: "Method Not Allowed" }); return; }
+      if (!this.options.longbridgeOAuth) { sendJson(res, 503, { error: "Longbridge OAuth unavailable" }); return; }
+      const redirectUri = "http://" + (req.headers.host ?? "127.0.0.1:3847") + "/api/datasources/longbridge/oauth/callback";
+      try {
+        sendJson(res, 200, await this.options.longbridgeOAuth.start(redirectUri));
+      } catch (error) {
+        sendJson(res, 502, { error: error instanceof Error ? error.message : "Longbridge OAuth start failed" });
+      }
+      return;
+    }
+
     // GET /api/datasources | PUT /api/datasources
     if (pathname === "/api/datasources") {
       if (method === "GET") {
-        const masked = datasourceConfigSchema.parse(
-          this.credentialsStore.getMaskedDatasourceConfig(),
-        );
+        const masked = datasourceConfigSchema.parse(this.datasourceConfig());
         sendJson(res, 200, masked);
         return;
       }
@@ -766,6 +885,82 @@ export class AnchorHttpWsServer {
         return;
       }
       sendJson(res, 405, { error: "Method Not Allowed" });
+      return;
+    }
+
+    // GET /api/sessions/:id/clarifications/:turnId
+    const clarificationMatch = /^\/api\/sessions\/([^/]+)\/clarifications\/([^/]+)$/.exec(pathname);
+    if (clarificationMatch) {
+      if (method !== "GET") {
+        sendJson(res, 405, { error: "Method Not Allowed" });
+        return;
+      }
+
+      const sessionId = decodePathParam(clarificationMatch[1] as string);
+      const turnId = decodePathParam(clarificationMatch[2] as string);
+      if (sessionId === null || turnId === null) {
+        sendJson(res, 400, { error: "Malformed clarification path" });
+        return;
+      }
+
+      const clarificationSet = this.repository.getClarificationSet(sessionId, turnId);
+      if (clarificationSet === null) {
+        sendJson(res, 404, { error: "Clarification set not found" });
+        return;
+      }
+
+      sendJson(res, 200, clarificationSet);
+      return;
+    }
+
+    // POST /api/sessions/:id/clarifications/:turnId/answer
+    const clarificationAnswerMatch =
+      /^\/api\/sessions\/([^/]+)\/clarifications\/([^/]+)\/answer$/.exec(pathname);
+    if (clarificationAnswerMatch) {
+      if (method !== "POST") {
+        sendJson(res, 405, { error: "Method Not Allowed" });
+        return;
+      }
+
+      const sessionId = decodePathParam(clarificationAnswerMatch[1] as string);
+      const turnId = decodePathParam(clarificationAnswerMatch[2] as string);
+      if (sessionId === null || turnId === null) {
+        sendJson(res, 400, { error: "Malformed clarification path" });
+        return;
+      }
+
+      if (this.repository.getSession(sessionId) === null) {
+        sendJson(res, 404, { error: "Session not found" });
+        return;
+      }
+
+      const bodyResult = await readJsonBody(req);
+      if (!bodyResult.ok) {
+        sendJson(res, bodyResult.statusCode, { error: bodyResult.message });
+        return;
+      }
+
+      try {
+        const answer = clarificationAnswerSchema.parse(bodyResult.value);
+        if (answer.answerToTurnId !== turnId) {
+          sendJson(res, 400, { error: "answerToTurnId does not match turnId" });
+          return;
+        }
+
+        const result = this.repository.answerClarification(sessionId, answer);
+        const event = this.repository.appendEvent({
+          type: "question.answered",
+          sessionId,
+          turnId,
+          payload: answer,
+        });
+        this.broadcastEvent(event);
+        sendJson(res, 200, result);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Invalid clarification answer";
+        const statusCode = message === "Clarification set not found" ? 404 : 400;
+        sendJson(res, statusCode, { error: message });
+      }
       return;
     }
 
@@ -817,19 +1012,23 @@ export class AnchorHttpWsServer {
       return;
     }
 
-    // GET /api/sessions/:id
+    // GET /api/sessions/:id | DELETE /api/sessions/:id
     const detailMatch = /^\/api\/sessions\/([^/]+)$/.exec(pathname);
     if (detailMatch) {
-      if (method !== "GET") {
-        sendJson(res, 405, { error: "Method Not Allowed" });
-        return;
-      }
       const sessionId = decodePathParam(detailMatch[1] as string);
       if (sessionId === null) {
         sendJson(res, 400, { error: "Malformed session ID" });
         return;
       }
-      this.handleGetSessionDetail(res, sessionId);
+      if (method === "GET") {
+        this.handleGetSessionDetail(res, sessionId);
+        return;
+      }
+      if (method === "DELETE") {
+        await this.handleDeleteSession(res, sessionId);
+        return;
+      }
+      sendJson(res, 405, { error: "Method Not Allowed" });
       return;
     }
 
@@ -859,23 +1058,26 @@ export class AnchorHttpWsServer {
         : {}),
     }));
 
-    const ds = this.credentialsStore.getMaskedDatasourceConfig();
+    const ds = this.datasourceConfig();
     const payload = preflightResponseSchema.parse({
       agents,
       preference: this.repository.getPreference(),
       datasources: {
         yahoo: ds.yahoo.enabled,
-        secEdgar: {
-          configured: ds.secEdgar.configured,
-          userAgentSet: ds.secEdgar.userAgentSet,
-        },
-        longport: {
-          configured: ds.longport.configured,
-        },
+        longport: ds.longport,
       },
     });
 
     sendJson(res, 200, payload);
+  }
+
+  private datasourceConfig(): DatasourceConfig {
+    const config = this.credentialsStore.getMaskedDatasourceConfig();
+    if (this.options.longport) {
+      config.longport.transport = this.options.longport.transport;
+      config.longport.runtime = this.options.longport.status;
+    }
+    return config;
   }
 
   private async handleUpdateDatasources(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -889,20 +1091,20 @@ export class AnchorHttpWsServer {
     if (!parsed.success) {
       sendJson(res, 400, {
         error: "Invalid datasource update payload",
-        issues: parsed.error.issues,
       });
       return;
     }
 
     try {
-      this.credentialsStore.updateFromRequest(parsed.data);
+      const updated = this.credentialsStore.updateFromRequest(parsed.data);
+      this.options.longport?.rememberCredentials(updated);
+      if (parsed.data.longport) await this.options.longport?.refresh();
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Failed to update datasources";
-      sendJson(res, 400, { error: message });
+      sendJson(res, 400, { error: "无法保存数据源配置，请检查配置值及本地凭证文件权限。" });
       return;
     }
 
-    const masked = datasourceConfigSchema.parse(this.credentialsStore.getMaskedDatasourceConfig());
+    const masked = datasourceConfigSchema.parse(this.datasourceConfig());
     sendJson(res, 200, masked);
   }
 
@@ -1020,6 +1222,9 @@ export class AnchorHttpWsServer {
         ...(input.mode !== undefined ? { mode: input.mode } : {}),
         ...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
         ...(input.skillId !== undefined ? { skillId: input.skillId } : {}),
+        ...(input.approvedPlanTurnId !== undefined
+          ? { approvedPlanTurnId: input.approvedPlanTurnId }
+          : {}),
       });
       void handle.done.catch(() => {});
     } catch (error) {
@@ -1095,6 +1300,29 @@ export class AnchorHttpWsServer {
     const payload = cancelSessionResponseSchema.parse({
       session: updated,
       cancelled,
+    });
+    sendJson(res, 200, payload);
+  }
+
+  private async handleDeleteSession(res: ServerResponse, sessionId: string): Promise<void> {
+    const existing = this.repository.getSession(sessionId);
+    if (existing === null) {
+      sendJson(res, 404, { error: "Session not found" });
+      return;
+    }
+
+    if (existing.status === "RUNNING") {
+      await this.runManager.cancelRun(sessionId);
+    }
+
+    for (const subscribed of this.wsSubscriptions.values()) {
+      subscribed.delete(sessionId);
+    }
+
+    const deleted = this.repository.deleteSession(sessionId);
+    const payload = deleteSessionResponseSchema.parse({
+      id: sessionId,
+      deleted,
     });
     sendJson(res, 200, payload);
   }

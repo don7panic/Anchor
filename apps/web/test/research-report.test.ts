@@ -371,7 +371,7 @@ it("renders cross-symbol quote and SEC fact context with actual annual and quart
     fp: string | null,
   ): EvidenceRecord => ({
     ...evidence(id, "data", "sec:company_facts"),
-    title: `SEC EDGAR Company Facts: ${ticker ?? cik}`,
+    title: `Longbridge Company Facts: ${ticker ?? cik}`,
     url: `https://www.sec.gov/edgar/browse/?CIK=${cik}`,
     rawPayload: {
       ticker,
@@ -619,6 +619,38 @@ describe("AR-05 R04 debate and risk execution", () => {
       expect(w.get('[data-testid="risk-unconfirmed-input"]').text()).toBe("输入来源未确认的计算");
       w.unmount();
     }
+  });
+
+  it("labels a verified adjusted risk input independently of the provider-close chart", () => {
+    const b = riskBundle();
+    const record = b.frozenEvidence.find((item) => item.evidenceId === rid);
+    const snapshot = b.marketSnapshots?.find((item) => item.kind === "history");
+    if (!record || !snapshot || snapshot.kind !== "history")
+      throw new Error("missing risk fixture");
+    record.rawPayload = {
+      ...(record.rawPayload as object),
+      priceInputs: [
+        {
+          evidenceId: hid,
+          priceBasis: "split_dividend_adjusted",
+          observationCount: 2,
+          lastBarStatus: "provisional",
+        },
+      ],
+    };
+    snapshot.priceBasis = "provider_close";
+    snapshot.adjustedSeries = [
+      { date: "2026-01-01", close: 90, status: "final" },
+      { date: "2026-12-19", close: 80, status: "provisional" },
+    ];
+    expect(researchReportView(b).riskCalculations[0]?.priceBasis).toBe("split_dividend_adjusted");
+    const w = mount(ReportReader, { props: { bundle: b }, global: { stubs } });
+    expect(w.get('[data-testid="historical-risk"]').text()).toContain(
+      "分红/拆股复权 · 末日数据暂定",
+    );
+    w.unmount();
+    snapshot.adjustedSeries[1] = { date: "2026-12-19", close: null, status: "provisional" };
+    expect(researchReportView(b).riskCalculations[0]?.priceHistory).toBeUndefined();
   });
 
   it("handles partial and absent modules without filling missing suggestions from history", () => {

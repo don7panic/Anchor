@@ -5,54 +5,55 @@
 @layer base {
   :root {
     color-scheme: light;
-    --font-heading: "Instrument Serif", "Songti SC", "Noto Serif CJK SC", Georgia, serif;
-    --background: 45 24% 97%;
-    --foreground: 166 22% 13%;
+    --font-heading: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "PingFang SC",
+      "Hiragino Sans GB", system-ui, sans-serif;
+    --background: 0 0% 98.5%;
+    --foreground: 222 28% 12%;
     --card: 0 0% 100%;
-    --card-foreground: 166 22% 13%;
+    --card-foreground: 222 28% 12%;
     --popover: 0 0% 100%;
-    --popover-foreground: 166 22% 13%;
-    --primary: 173 65% 26%;
+    --popover-foreground: 222 28% 12%;
+    --primary: 176 74% 26%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 163 15% 90%;
-    --secondary-foreground: 165 28% 22%;
-    --muted: 152 12% 92%;
-    --muted-foreground: 163 10% 37%;
-    --accent: 163 18% 91%;
-    --accent-foreground: 173 65% 23%;
-    --destructive: 0 65% 43%;
+    --secondary: 220 14% 95%;
+    --secondary-foreground: 222 24% 20%;
+    --muted: 220 14% 95.5%;
+    --muted-foreground: 215 16% 38%;
+    --accent: 175 28% 93%;
+    --accent-foreground: 176 74% 22%;
+    --destructive: 0 72% 45%;
     --destructive-foreground: 0 0% 100%;
-    --border: 145 10% 85%;
-    --input: 145 11% 82%;
-    --ring: 173 65% 30%;
-    --radius: 0.45rem;
-    --color-bull: #b83e41;
-    --color-bear: #167452;
+    --border: 220 13% 89%;
+    --input: 220 13% 86%;
+    --ring: 176 74% 28%;
+    --radius: 0.625rem;
+    --color-bull: #c8333a;
+    --color-bear: #0f7a53;
   }
 
   .dark {
     color-scheme: dark;
-    --background: 164 19% 10%;
-    --foreground: 150 17% 90%;
-    --card: 164 18% 13%;
-    --card-foreground: 150 17% 90%;
-    --popover: 164 18% 14%;
-    --popover-foreground: 150 17% 90%;
-    --primary: 164 48% 62%;
-    --primary-foreground: 165 45% 11%;
-    --secondary: 164 15% 20%;
-    --secondary-foreground: 150 16% 88%;
-    --muted: 164 13% 18%;
-    --muted-foreground: 152 12% 69%;
-    --accent: 164 20% 23%;
-    --accent-foreground: 164 48% 75%;
-    --destructive: 0 55% 60%;
-    --destructive-foreground: 0 45% 10%;
-    --border: 164 12% 25%;
-    --input: 164 12% 29%;
-    --ring: 164 48% 62%;
-    --color-bull: #f18a88;
-    --color-bear: #61c69c;
+    --background: 222 20% 7%;
+    --foreground: 210 20% 94%;
+    --card: 222 18% 10.5%;
+    --card-foreground: 210 20% 94%;
+    --popover: 222 18% 12%;
+    --popover-foreground: 210 20% 94%;
+    --primary: 174 62% 50%;
+    --primary-foreground: 222 28% 9%;
+    --secondary: 220 16% 16%;
+    --secondary-foreground: 210 18% 90%;
+    --muted: 220 16% 14.5%;
+    --muted-foreground: 215 14% 68%;
+    --accent: 176 26% 17%;
+    --accent-foreground: 174 62% 72%;
+    --destructive: 0 62% 58%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 220 14% 19%;
+    --input: 220 14% 22%;
+    --ring: 174 62% 50%;
+    --color-bull: #f27c7e;
+    --color-bear: #4cd49c;
   }
 }
 
@@ -67,16 +68,18 @@ html[data-theme-changing] *::after {
     @apply border-border;
   }
   :root[data-red-up="false"] {
-    --color-bull: #167452;
-    --color-bear: #b83e41;
+    --color-bull: #0f7a53;
+    --color-bear: #c8333a;
   }
   :root.dark[data-red-up="false"] {
-    --color-bull: #61c69c;
-    --color-bear: #f18a88;
+    --color-bull: #4cd49c;
+    --color-bear: #f27c7e;
   }
   body {
     @apply bg-background text-foreground antialiased tabular-nums;
-    font-family: "Instrument Sans", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 }
 
@@ -89,5 +92,6 @@ html[data-theme-changing] *::after {
   }
   .research-heading {
     font-family: var(--font-heading);
+    letter-spacing: -0.025em;
   }
 }

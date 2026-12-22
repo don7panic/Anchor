@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import MetricTooltip from "@/components/MetricTooltip.vue";
 import ReportReferences from "@/components/ReportReferences.vue";
 import type { RiskCalculationView, RiskExecution } from "@/utils/adapters/research-report";
 import { formatDateTime, formatPercent, formatPrice } from "@/utils/format";
@@ -53,13 +54,13 @@ function percent(value: number | null | undefined) {
         <p v-if="!riskCalculations.length" class="text-sm text-muted-foreground">未提供可展示的风险计算数值。</p>
         <div v-for="record in riskCalculations" :key="record.evidenceId" class="space-y-2 border-t pt-3">
           <div class="flex flex-wrap items-center gap-2 text-sm font-medium"><span class="min-w-0 break-words">{{ record.priceHistory ? record.priceHistory.symbol + ' 风险计算' : '计算记录 · ' + record.title }}</span><ReportReferences :ids="[record.evidenceId]" :sources="sources" @select="emit('selectCitation', $event)" /></div>
-          <p v-if="record.priceHistory" class="text-xs font-medium text-muted-foreground">已引用冻结历史行情的计算 · 输入标的 {{ record.priceHistory.symbol }} · {{ record.priceHistory.currency }} <ReportReferences :ids="[record.priceHistory.evidenceId]" :sources="sources" @select="emit('selectCitation', $event)" /></p>
+          <p v-if="record.priceHistory" class="text-xs font-medium text-muted-foreground">已引用冻结历史行情的计算 · 输入标的 {{ record.priceHistory.symbol }} · {{ record.priceHistory.currency }} · {{ record.priceBasis === 'split_dividend_adjusted' ? '分红/拆股复权' : '价格基准未确认' }}<template v-if="record.provisional"> · 末日数据暂定</template> · 交易日覆盖未知 <ReportReferences :ids="[record.priceHistory.evidenceId]" :sources="sources" @select="emit('selectCitation', $event)" /></p>
           <p v-else class="text-xs font-medium text-muted-foreground" data-testid="risk-unconfirmed-input">输入来源未确认的计算</p>
           <p v-if="record.metrics[0]" class="break-words text-xs text-muted-foreground">
             {{ record.priceHistory ? '历史区间' : '计算区间' }} {{ record.metrics[0].start ?? '未提供' }} — {{ record.metrics[0].end ?? '未提供' }} · 计算时间 {{ formatDateTime(record.metrics[0].asOf) }}<template v-if="!record.priceHistory && record.metrics[0].inputSymbols.length"> · 参数引用标的 {{ record.metrics[0].inputSymbols.join(' / ') }}</template><template v-if="!record.priceHistory && record.metrics[0].unknownInputs"> · {{ record.metrics[0].inputSymbols.length ? '部分输入标的未确认' : '输入标的未确认' }}</template>
           </p>
           <dl class="grid gap-3 sm:grid-cols-2">
-            <div v-for="metric in record.metrics" :key="metric.label" class="min-w-0 rounded-md bg-muted/40 p-2.5"><dt class="text-xs text-muted-foreground">{{ metric.label }}</dt><dd class="mt-1 break-words text-sm font-semibold">{{ formatPercent(metric.value, false) }}</dd></div>
+            <div v-for="metric in record.metrics" :key="metric.label" class="min-w-0 rounded-md bg-muted/40 p-2.5"><dt class="text-xs text-muted-foreground"><MetricTooltip :label="metric.label" /></dt><dd class="mt-1 break-words text-sm font-semibold tabular-nums">{{ formatPercent(metric.value, false) }}</dd></div>
           </dl>
         </div>
         <p v-if="risk.riskMetricRefs?.length" class="text-xs text-muted-foreground">风险证据 <ReportReferences :ids="risk.riskMetricRefs" :sources="sources" @select="emit('selectCitation', $event)" /></p>

@@ -162,6 +162,23 @@ const quoteSnapshot = marketBase
 const historySnapshot = marketBase
   .extend({
     kind: z.literal("history"),
+    priceBasis: z.literal("provider_close").optional(),
+    marketDate: dateOnly.optional(),
+    adjustedSeries: z
+      .array(
+        z
+          .object({
+            date: dateOnly,
+            close: finite.positive().nullable(),
+            open: finite.positive().optional(),
+            high: finite.positive().optional(),
+            low: finite.positive().optional(),
+            status: z.enum(["final", "provisional"]),
+          })
+          .strict(),
+      )
+      .max(367)
+      .optional(),
     series: z
       .array(
         z
@@ -184,7 +201,7 @@ export const marketSnapshotSchema = z
   .discriminatedUnion("kind", [quoteSnapshot, historySnapshot])
   .superRefine((snapshot, ctx) => {
     if (snapshot.kind !== "history") return;
-    const end = snapshot.asOf.slice(0, 10);
+    const end = snapshot.marketDate ?? snapshot.asOf.slice(0, 10);
     const start = new Date(`${end}T00:00:00Z`);
     if (!Number.isFinite(start.getTime())) return;
     const month = start.getUTCMonth();
@@ -192,11 +209,13 @@ export const marketSnapshotSchema = z
     if (start.getUTCMonth() !== month) start.setUTCDate(0);
     const earliest = start.toISOString().slice(0, 10);
     if (
-      snapshot.series.some(
-        (point, index) =>
-          point.date < earliest ||
-          point.date > end ||
-          (index > 0 && point.date <= (snapshot.series[index - 1]?.date ?? "")),
+      [snapshot.series, snapshot.adjustedSeries ?? []].some((series) =>
+        series.some(
+          (point, index) =>
+            point.date < earliest ||
+            point.date > end ||
+            (index > 0 && point.date <= (series[index - 1]?.date ?? "")),
+        ),
       )
     ) {
       ctx.addIssue({

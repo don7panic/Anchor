@@ -36,12 +36,11 @@ import {
 export const DEFAULT_SHUTDOWN_GRACE_MS = 5_000;
 const MAX_STDERR_BYTES = 64 * 1024;
 
-const SENSITIVE_ENV_PREFIXES = ["LONGPORT_", "LONGBRIDGE_", "ANCHOR_SEC_"] as const;
+const SENSITIVE_ENV_PREFIXES = ["LONGPORT_", "LONGBRIDGE_"] as const;
 const SENSITIVE_ENV_KEYS = new Set<string>([
   "LONGPORT_APP_KEY",
   "LONGPORT_APP_SECRET",
   "LONGPORT_ACCESS_TOKEN",
-  "ANCHOR_SEC_USER_AGENT",
 ]);
 
 export interface AcpAgentDeltaEvent {
@@ -118,7 +117,7 @@ export class AcpRunnerError extends Error {
 
 /**
  * Builds a sanitized child environment that strips any Bridge-managed datasource secrets
- * so Longbridge credentials or SEC User-Agent never leak into ACP Agent processes.
+ * so Longbridge credentials never leak into ACP Agent processes.
  */
 export function buildSafeAgentEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
@@ -267,7 +266,7 @@ function killProcessGroup(pid: number, signal: NodeJS.Signals): void {
   try {
     process.kill(-pid, signal);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+    if (!["ESRCH", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) {
       throw error;
     }
   }

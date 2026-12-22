@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import MetricTooltip from "@/components/MetricTooltip.vue";
 import ReportReferences from "@/components/ReportReferences.vue";
 import Button from "@/components/ui/Button.vue";
 import type { SpecialistActivityState } from "@/composables/useBridgeClient";
@@ -86,7 +87,7 @@ function metricValue(label: string, value: number, unit: string) {
               <p class="whitespace-pre-wrap break-words text-sm leading-relaxed">{{ sanitizeDisplayText(item.analysis.summary) }} <ReportReferences :ids="item.analysis.evidenceIds" :sources="sources" @select="emit('selectCitation', $event)" /></p>
               <dl v-if="item.metrics.length" class="divide-y rounded-md border px-3">
                 <div v-for="(metric, index) in item.metrics" :key="index" class="space-y-1 py-2" data-testid="analysis-metric">
-                  <div class="flex flex-wrap justify-between gap-1"><dt class="text-xs text-muted-foreground">{{ metricLabels[metric.label] ?? sanitizeDisplayText(metric.label) }}</dt><dd class="break-all font-medium">{{ metricValue(metric.label, metric.value, metric.unit) }}</dd></div>
+                  <div class="flex flex-wrap justify-between gap-1"><dt class="text-xs text-muted-foreground"><MetricTooltip :label="metricLabels[metric.label] ?? sanitizeDisplayText(metric.label)" /></dt><dd class="break-all font-medium tabular-nums">{{ metricValue(metric.label, metric.value, metric.unit) }}</dd></div>
                   <p class="text-xs text-muted-foreground">标的 {{ metric.symbol ?? '未确认' }}<span v-if="metric.inputSymbols.length || metric.unknownInputs"> · 输入标的 {{ metric.inputSymbols.join(' / ') || '未确认' }}<span v-if="metric.unknownInputs && metric.inputSymbols.length"> / 部分未确认</span></span></p>
                   <p v-if="metric.financial" class="text-xs leading-relaxed text-muted-foreground">财务统计期间 {{ metric.start ?? '起始未提供' }} — {{ metric.end ?? '截止未确认' }}<br />披露财期 {{ metric.fy ?? '财年未提供' }} / {{ metric.fp ?? '财期未提供' }}<span v-if="metric.filed"> · 申报日 {{ metric.filed }}</span></p>
                   <p v-else-if="metric.start || metric.end" class="text-xs text-muted-foreground">统计期间 {{ metric.start ?? '起始未提供' }} — {{ metric.end ?? '截止未确认' }}</p>

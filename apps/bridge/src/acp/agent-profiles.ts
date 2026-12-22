@@ -61,9 +61,6 @@ const DEFAULT_QUOTA_OR_AUTH_PATTERNS: readonly string[] = [
 const DATA_SOURCE_ERROR_PATTERNS: readonly RegExp[] = [
   /\bDATA_SOURCE_ERROR\b/i,
   /\bdata_gap\b/i,
-  /\bsec[\s_-]*edgar\b/i,
-  /\bsec\.gov\b/i,
-  /\bsec_(?:company_facts|filings)\b/i,
   /\byahoo[\s_-]*(?:finance|quote|price_history)\b/i,
   /\blongport\b/i,
   /\blongbridge\b/i,

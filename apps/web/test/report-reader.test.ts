@@ -29,9 +29,9 @@ function makeEvidence(overrides: Partial<EvidenceRecord>): EvidenceRecord {
     evidenceId: "ev_11111111",
     sessionId: "sess_web_1",
     kind: "data",
-    source: "SEC EDGAR",
+    source: "Longbridge",
     title: "AAPL FY2025 10-K",
-    url: "https://www.sec.gov/Archives/edgar/data/320193/aapl-10k.htm",
+    url: "https://mcp.longbridge.cn/mcp",
     asOf: "2026-12-19T09:00:00Z",
     summary: "Annual revenue grew to $400B with strong services margin.",
     rawPayload: { revenue: 400_000_000_000 },
@@ -193,7 +193,7 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
       makeEvidence({ evidenceId: "ev_11111111", kind: "data" }),
       makeEvidence({ evidenceId: "ev_22222222", kind: "compute", source: "quant:risk" }),
       makeEvidence({ evidenceId: "ev_33333333", kind: "agent_report", source: "specialist:risk" }),
-      makeEvidence({ evidenceId: "ev_44444444", kind: "data_gap", source: "SEC EDGAR" }),
+      makeEvidence({ evidenceId: "ev_44444444", kind: "data_gap", source: "Longbridge" }),
       makeEvidence({ evidenceId: "ev_55555555", kind: "data" }),
     ];
     const wrapper = mountReportWithDrawer({
@@ -231,11 +231,11 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
   it("TC-WEB-02: renders clickable [1] citation badge, opens CitationDrawer, shows dangling alert and unused evidence", async () => {
     const citedEv = makeEvidence({
       evidenceId: "ev_11111111",
-      source: "SEC EDGAR",
+      source: "Longbridge",
       title: "Apple 10-K Revenue Note",
       asOf: "2026-12-19T08:30:00Z",
       summary: "Services segment grew 14% YoY.",
-      url: "https://www.sec.gov/Archives/edgar/data/320193/aapl-10k.htm",
+      url: "https://mcp.longbridge.cn/mcp",
     });
     const unusedEv = makeEvidence({
       evidenceId: "ev_22222222",
@@ -291,14 +291,14 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
 
     const drawer = document.body.querySelector('[data-testid="citation-drawer"]');
     expect(drawer).not.toBeNull();
-    expect(drawer?.textContent).toContain("SEC EDGAR");
+    expect(drawer?.textContent).toContain("Longbridge");
     expect(drawer?.textContent).toContain("2026-12-19T08:30:00Z");
     expect(drawer?.textContent).toContain("Services segment grew 14% YoY.");
 
     const safeLink = drawer?.querySelector<HTMLAnchorElement>('[data-testid="citation-safe-link"]');
     expect(safeLink).not.toBeNull();
     expect(safeLink?.getAttribute("href")).toBe(
-      "https://www.sec.gov/Archives/edgar/data/320193/aapl-10k.htm",
+      "https://mcp.longbridge.cn/mcp",
     );
     expect(safeLink?.getAttribute("rel")).toBe("noopener noreferrer");
 
@@ -510,7 +510,7 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
       ],
       datasources: {
         yahoo: true,
-        secEdgar: { configured: false, userAgentSet: false },
+        longport: { configured: false, configured: false },
         longport: { configured: false },
       },
     };
@@ -531,7 +531,7 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
 
     const dsConfig: DatasourceConfig = {
       yahoo: { enabled: true },
-      secEdgar: { configured: true, userAgentSet: true, masked: "****" },
+      longport: { configured: true, configured: true, masked: "****" },
       longport: {
         enabled: true,
         configured: true,
@@ -579,7 +579,7 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
             ],
             datasources: {
               yahoo: true,
-              secEdgar: { configured: false, userAgentSet: false },
+              longport: { configured: false, configured: false },
               longport: { configured: false },
             },
           }),
@@ -590,7 +590,7 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
         return new Response(
           JSON.stringify({
             yahoo: { enabled: true },
-            secEdgar: { configured: false, userAgentSet: false, masked: "" },
+            longport: { configured: false, configured: false, masked: "" },
             longport: { enabled: false, configured: false, masked: "" },
           }),
           { status: 200 },

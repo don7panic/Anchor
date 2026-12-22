@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
   type WorkbenchEvent,
   cancelSessionResponseSchema,
+  clarificationAnswerSchema,
   createSessionResponseSchema,
   createTurnResponseSchema,
   datasourceConfigSchema,
@@ -441,7 +442,6 @@ describe("AnchorHttpWsServer security & integration (TC-SEC-02, TC-SEC-04)", () 
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        secEdgar: { userAgent: secretUserAgent },
         longport: {
           enabled: true,
           appKey: secretAppKey,
@@ -470,11 +470,6 @@ describe("AnchorHttpWsServer security & integration (TC-SEC-02, TC-SEC-04)", () 
 
     const parsed = datasourceConfigSchema.parse(JSON.parse(getRes.body));
     expect(parsed.yahoo.enabled).toBe(true);
-    expect(parsed.secEdgar).toEqual({
-      configured: true,
-      userAgentSet: true,
-      masked: "****",
-    });
     expect(parsed.longport.configured).toBe(true);
     expect(parsed.longport.masked).toBe("****");
 
@@ -496,13 +491,11 @@ describe("AnchorHttpWsServer security & integration (TC-SEC-02, TC-SEC-04)", () 
     const prevLpKey = process.env.LONGPORT_APP_KEY;
     const prevLpSecret = process.env.LONGPORT_APP_SECRET;
     const prevLpToken = process.env.LONGPORT_ACCESS_TOKEN;
-    const prevSecUa = process.env.ANCHOR_SEC_USER_AGENT;
 
     process.env.MOCK_ACP_CAPTURE_PATH = capturePath;
     process.env.LONGPORT_APP_KEY = secretAppKey;
     process.env.LONGPORT_APP_SECRET = secretAppSecret;
     process.env.LONGPORT_ACCESS_TOKEN = secretAccessToken;
-    process.env.ANCHOR_SEC_USER_AGENT = secretUserAgent;
 
     let sessionId: string;
     try {
@@ -545,7 +538,6 @@ describe("AnchorHttpWsServer security & integration (TC-SEC-02, TC-SEC-04)", () 
       restoreEnv("LONGPORT_APP_KEY", prevLpKey);
       restoreEnv("LONGPORT_APP_SECRET", prevLpSecret);
       restoreEnv("LONGPORT_ACCESS_TOKEN", prevLpToken);
-      restoreEnv("ANCHOR_SEC_USER_AGENT", prevSecUa);
     }
 
     // 3a. ACP child process.env must contain ZERO Longbridge / SEC credential keys or values
@@ -554,7 +546,6 @@ describe("AnchorHttpWsServer security & integration (TC-SEC-02, TC-SEC-04)", () 
     expect(capture.envKeys).not.toContain("LONGPORT_APP_KEY");
     expect(capture.envKeys).not.toContain("LONGPORT_APP_SECRET");
     expect(capture.envKeys).not.toContain("LONGPORT_ACCESS_TOKEN");
-    expect(capture.envKeys).not.toContain("ANCHOR_SEC_USER_AGENT");
     for (const secret of secrets) {
       expect(rawCapture).not.toContain(secret);
     }
@@ -1130,5 +1121,203 @@ describe("AnchorHttpWsServer security & integration (TC-SEC-02, TC-SEC-04)", () 
     expect(detail2.turns?.[1]?.status).toBe("COMPLETED");
     expect(detail2.turns?.[1]?.report?.markdown).toContain("AAPL DCF Report");
     expect(capturedPrompts).toHaveLength(2);
+  });
+
+  it("POST /api/sessions/:id/clarifications/:turnId/answer answers a pending clarification", async () => {
+    bridge = await startAnchorBridge({ port: 0, dbPath, credentialsPath, webDistDir });
+    const validHost = `127.0.0.1:${bridge.port}`;
+    const validOrigin = `http://${validHost}`;
+    const bootstrapRes = await rawHttpRequest({
+      port: bridge.port,
+      path: `/auth/bootstrap?token=${bridge.bootstrapToken}`,
+      headers: { Host: validHost },
+    });
+    const cookieHeader = extractCookiePair(bootstrapRes.headers["set-cookie"]);
+    const session = bridge.repository.createSession({
+      id: "clarification-http-session",
+      title: "Clarification HTTP",
+      preferredAgent: "agy",
+    });
+    const set = bridge.repository.createClarificationSet({
+      sessionId: session.id,
+      turnId: "clarification-http-turn",
+      questions: [
+        {
+          id: "scope",
+          prompt: "Which scope should the report use?",
+          options: [
+            { id: "us", label: "United States", custom: false },
+            { id: "global", label: "Global", custom: false },
+          ],
+          allowCustom: false,
+        },
+      ],
+      createdAt: new Date(Date.now() - 60_000).toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+
+    const response = await rawHttpRequest({
+      port: bridge.port,
+      method: "POST",
+      path: `/api/sessions/${session.id}/clarifications/${set.turnId}/answer`,
+      headers: {
+        Host: validHost,
+        Origin: validOrigin,
+        Cookie: cookieHeader,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        answerToTurnId: set.turnId,
+        questionId: "scope",
+        optionId: "global",
+      }),
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(JSON.parse(response.body)).toEqual({
+      set,
+      answer: clarificationAnswerSchema.parse({
+        answerToTurnId: set.turnId,
+        questionId: "scope",
+        optionId: "global",
+      }),
+    });
+
+    const events = bridge.repository.listEventsAfter(session.id);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      type: "question.answered",
+      sessionId: session.id,
+      turnId: set.turnId,
+      payload: { questionId: "scope" },
+    });
+  });
+
+  it("GET /api/sessions/:id/clarifications/:turnId returns the clarification set", async () => {
+    bridge = await startAnchorBridge({ port: 0, dbPath, credentialsPath, webDistDir });
+    const validHost = `127.0.0.1:${bridge.port}`;
+    const bootstrapRes = await rawHttpRequest({
+      port: bridge.port,
+      path: `/auth/bootstrap?token=${bridge.bootstrapToken}`,
+      headers: { Host: validHost },
+    });
+    const cookieHeader = extractCookiePair(bootstrapRes.headers["set-cookie"]);
+    const session = bridge.repository.createSession({
+      id: "clarification-get-session",
+      title: "Clarification GET",
+      preferredAgent: "agy",
+    });
+    const set = bridge.repository.createClarificationSet({
+      sessionId: session.id,
+      turnId: "clarification-get-turn",
+      questions: [
+        {
+          id: "scope",
+          prompt: "Which scope should the report use?",
+          options: [
+            { id: "us", label: "United States", custom: false },
+            { id: "global", label: "Global", custom: false },
+          ],
+          allowCustom: false,
+        },
+      ],
+      createdAt: new Date(Date.now() - 60_000).toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+
+    const response = await rawHttpRequest({
+      port: bridge.port,
+      method: "GET",
+      path: `/api/sessions/${session.id}/clarifications/${set.turnId}`,
+      headers: { Host: validHost, Cookie: cookieHeader },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(JSON.parse(response.body)).toEqual({
+      ...set,
+      status: "pending",
+      answeredAt: null,
+    });
+  });
+
+  it("GET clarification returns 404 for an unknown set", async () => {
+    bridge = await startAnchorBridge({ port: 0, dbPath, credentialsPath, webDistDir });
+    const validHost = `127.0.0.1:${bridge.port}`;
+    const bootstrapRes = await rawHttpRequest({
+      port: bridge.port,
+      path: `/auth/bootstrap?token=${bridge.bootstrapToken}`,
+      headers: { Host: validHost },
+    });
+    const cookieHeader = extractCookiePair(bootstrapRes.headers["set-cookie"]);
+    const session = bridge.repository.createSession({
+      id: "clarification-unknown-session",
+      title: "Clarification Unknown",
+      preferredAgent: "agy",
+    });
+
+    const response = await rawHttpRequest({
+      port: bridge.port,
+      method: "GET",
+      path: `/api/sessions/${session.id}/clarifications/unknown-turn`,
+      headers: { Host: validHost, Cookie: cookieHeader },
+    });
+
+    expect(response.statusCode).toBe(404);
+    expect(JSON.parse(response.body)).toEqual({ error: "Clarification set not found" });
+  });
+
+  it("POST clarification answer rejects a path and body turn mismatch without consuming the set", async () => {
+    bridge = await startAnchorBridge({ port: 0, dbPath, credentialsPath, webDistDir });
+    const validHost = `127.0.0.1:${bridge.port}`;
+    const validOrigin = `http://${validHost}`;
+    const bootstrapRes = await rawHttpRequest({
+      port: bridge.port,
+      path: `/auth/bootstrap?token=${bridge.bootstrapToken}`,
+      headers: { Host: validHost },
+    });
+    const cookieHeader = extractCookiePair(bootstrapRes.headers["set-cookie"]);
+    const session = bridge.repository.createSession({
+      id: "clarification-mismatch-session",
+      title: "Clarification Mismatch",
+      preferredAgent: "agy",
+    });
+    const set = bridge.repository.createClarificationSet({
+      sessionId: session.id,
+      turnId: "clarification-mismatch-turn",
+      questions: [
+        {
+          id: "scope",
+          prompt: "Which scope should the report use?",
+          options: [
+            { id: "us", label: "United States", custom: false },
+            { id: "global", label: "Global", custom: false },
+          ],
+          allowCustom: false,
+        },
+      ],
+      createdAt: new Date(Date.now() - 60_000).toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+
+    const response = await rawHttpRequest({
+      port: bridge.port,
+      method: "POST",
+      path: `/api/sessions/${session.id}/clarifications/wrong-turn/answer`,
+      headers: {
+        Host: validHost,
+        Origin: validOrigin,
+        Cookie: cookieHeader,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        answerToTurnId: set.turnId,
+        questionId: "scope",
+        optionId: "global",
+      }),
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.body).not.toContain("stack");
+    expect(bridge.repository.getClarificationSet(session.id, set.turnId)?.status).toBe("pending");
   });
 });

@@ -283,4 +283,37 @@ describe("references", () => {
     expect(holdsReference("plain")).toBe(false);
     expect(holdsReference(null)).toBe(false);
   });
+
+  it("rejects dangerous own keys and inherited fields in arguments and resolved payloads", () => {
+    const emptySource = { payload: () => undefined };
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      const malicious = { nested: [{ [key]: { dates: ["2025-07-09"], closes: [50] } }] };
+      expect(() => resolveReferences(malicious, emptySource)).toThrow(
+        expect.objectContaining({ code: "INVALID_REFERENCE" }),
+      );
+      const source = { payload: () => ({ payload: malicious }) };
+      expect(() => resolveReferences({ ref: "ev_12345678" }, source)).toThrow(
+        expect.objectContaining({ code: "INVALID_REFERENCE" }),
+      );
+      expect(() => resolveEvidencePath("ev_12345678", { [key]: 1 }, key)).toThrow(
+        expect.objectContaining({ code: "PATH_NOT_FOUND" }),
+      );
+    }
+    const inherited = Object.create({ dates: ["2025-07-09"], closes: [50] });
+    expect(() => resolveReferences({ series: inherited }, emptySource)).toThrow(
+      expect.objectContaining({ code: "INVALID_REFERENCE" }),
+    );
+    const { value } = resolveReferences({ nested: { price: 50 } }, emptySource);
+    expect(Object.getPrototypeOf(value)).toBeNull();
+    expect(Object.getPrototypeOf((value as { nested: unknown }).nested)).toBeNull();
+    const evidence = { ref: "literal-data", label: "original" };
+    const resolved = resolveReferences(
+      { ref: "ev_12345678", label: "renamed" },
+      {
+        payload: () => ({ payload: evidence }),
+      },
+    );
+    expect(resolved.value).toEqual({ ref: "literal-data", label: "renamed" });
+    expect(resolved.inputs).toEqual(["ev_12345678"]);
+  });
 });

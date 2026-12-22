@@ -1,6 +1,6 @@
 import type { EvidenceRecord } from "@anchor/shared";
 import { expect, it } from "vitest";
-import { eventView, evidenceView } from "../src/server/evidence-view.js";
+import { eventView, evidenceView, reportView } from "../src/server/evidence-view.js";
 
 const record: EvidenceRecord = {
   evidenceId: "ev_aaaa1111",
@@ -140,51 +140,99 @@ it("uses the same projection in live or replay evidence events", () => {
   ).toMatchObject({ rawPayload: { price: 123.45, currency: "USD" } });
 });
 
-it("preserves only public SEC identity and exact fiscal observation context", () => {
-  const sec: EvidenceRecord = {
+
+it("projects audited macro series fields and rejects unsafe source URLs", () => {
+  const macro: EvidenceRecord = {
     ...record,
-    source: "sec:company_facts",
-    title: "SEC EDGAR Company Facts: AAPL",
-    url: "https://www.sec.gov/edgar/browse/?CIK=0000320193",
+    source: "macro:series",
+    title: "CPI",
     rawPayload: {
-      ticker: "AAPL",
-      cik: "0000320193",
-      entityName: "Apple Inc.",
-      token: "secret",
-      metrics: {
-        revenue: {
-          value: 10,
-          unit: "USD",
-          start: "2025-09-28",
-          end: "2026-09-26",
-          fy: 2026,
-          fp: "FY",
-          filed: "2026-11-01",
+      seriesId: "CUSR0000SA0",
+      title: "CPI-U all items",
+      source: "BLS",
+      frequency: "monthly",
+      unit: "index",
+      periods: [
+        {
+          period: "2026-M10",
+          date: "2026-10-01",
+          value: 325,
+          observationAt: "2026-10-01T00:00:00.000Z",
+          releaseAt: "2026-11-12T13:30:00.000Z",
+          secret: "hidden",
         },
-        cash: { value: 12, unit: "USD", end: "2026-09-26", fy: 2026, fp: "Q3" },
-        netIncome: { value: 9, unit: "USD", fp: "secret", fy: "secret" },
+        {
+          period: "2026-M09",
+          date: "2026-09-01",
+          value: 324,
+          observationAt: "2026-09-01T00:00:00.000Z",
+          releaseAt: "not-a-timestamp",
+        },
+      ],
+      coverage: {
+        requested: 1,
+        returned: 1,
+        missingPeriods: [],
+        releaseTimeKnown: false,
+        secret: true,
       },
+      sourceUrl: "https://api.bls.gov/publicAPI/v2/timeseries/data/",
+      asOf: "2026-12-21T20:00:00.000Z",
+      token: "hidden",
     },
   };
-  expect(evidenceView(sec).rawPayload).toEqual({
-    ticker: "AAPL",
-    cik: "0000320193",
-    metrics: {
-      revenue: {
-        value: 10,
-        unit: "USD",
-        start: "2025-09-28",
-        end: "2026-09-26",
-        fy: 2026,
-        fp: "FY",
-        filed: "2026-11-01",
+  expect(evidenceView(macro).rawPayload).toEqual({
+    seriesId: "CUSR0000SA0",
+    title: "CPI-U all items",
+    source: "BLS",
+    frequency: "monthly",
+    unit: "index",
+    periods: [
+      {
+        period: "2026-M10",
+        date: "2026-10-01",
+        value: 325,
+        observationAt: "2026-10-01T00:00:00.000Z",
+        releaseAt: "2026-11-12T13:30:00.000Z",
       },
-      cash: { value: 12, unit: "USD", end: "2026-09-26", fy: 2026, fp: "Q3" },
-      netIncome: { value: 9, unit: "USD" },
-    },
+    ],
+    coverage: { requested: 1, returned: 1, missingPeriods: [], releaseTimeKnown: false },
+    sourceUrl: "https://api.bls.gov/publicAPI/v2/timeseries/data/",
+    asOf: "2026-12-21T20:00:00.000Z",
   });
   expect(
-    evidenceView({ ...sec, rawPayload: { ticker: "https://private.example", cik: "secret" } })
-      .rawPayload,
-  ).toEqual({});
+    evidenceView({
+      ...macro,
+      rawPayload: { ...macro.rawPayload, sourceUrl: "https://evil.example/public" },
+    }).rawPayload,
+  ).toBeNull();
+  const event = eventView(
+    {
+      type: "evidence.recorded",
+      seq: 2,
+      schemaVersion: 1,
+      timestamp: macro.createdAt,
+      sessionId: macro.sessionId,
+      evidenceId: macro.evidenceId,
+      kind: macro.kind,
+      source: macro.source,
+      title: macro.title,
+      summary: macro.summary,
+      asOf: macro.asOf,
+    },
+    macro,
+  );
+  expect(event.rawPayload).toMatchObject({
+    periods: [{ releaseAt: "2026-11-12T13:30:00.000Z" }],
+  });
+  const frozen = reportView({
+    schemaVersion: 1,
+    sessionId: macro.sessionId,
+    markdown: "[ev_aaaa1111]",
+    frozenEvidence: [macro],
+    audit: { validCitations: [macro.evidenceId], missingCitations: [], unusedEvidenceIds: [] },
+  });
+  expect(frozen.frozenEvidence[0]?.rawPayload).toMatchObject({
+    periods: [{ releaseAt: "2026-11-12T13:30:00.000Z" }],
+  });
 });

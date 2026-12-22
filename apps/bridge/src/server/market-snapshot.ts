@@ -75,7 +75,13 @@ export function marketEvidenceSnapshot(record: EvidenceRecord): MarketSnapshot |
       payload.dates.length !== payload.closes.length
     )
       return undefined;
-    const end = payload.asOf.slice(0, 10);
+    const marketDate =
+      typeof payload.marketDate === "string" &&
+      /^\d{4}-\d{2}-\d{2}$/.test(payload.marketDate) &&
+      typeof payload.exchangeTimezone === "string"
+        ? payload.marketDate
+        : undefined;
+    const end = marketDate ?? payload.asOf.slice(0, 10);
     const start = new Date(`${end}T00:00:00Z`);
     if (!Number.isFinite(start.getTime())) return undefined;
     const month = start.getUTCMonth();
@@ -103,7 +109,59 @@ export function marketEvidenceSnapshot(record: EvidenceRecord): MarketSnapshot |
         },
       ];
     });
-    candidate = { ...base, kind: "history", series };
+    const adjusted = object(payload.adjusted);
+    let adjustedSeries: unknown[] | undefined;
+    if (
+      payload.priceBasis === "provider_close" &&
+      adjusted?.priceBasis === "split_dividend_adjusted" &&
+      adjusted.ticker === symbol &&
+      adjusted.currency === payload.currency &&
+      adjusted.interval === "1d" &&
+      Array.isArray(adjusted.dates) &&
+      Array.isArray(adjusted.closes) &&
+      Array.isArray(adjusted.status) &&
+      adjusted.dates.length === adjusted.closes.length &&
+      adjusted.status.length === adjusted.dates.length
+    ) {
+      const adjustedCloses = adjusted.closes;
+      const statuses = adjusted.status;
+      const adjustedField = (key: string, i: number) => {
+        const values = adjusted[key];
+        return Array.isArray(values) && values.length === adjustedCloses.length
+          ? optionalNumber(values[i], Number.MIN_VALUE)
+          : undefined;
+      };
+      adjustedSeries = adjusted.dates.flatMap((date: unknown, i: number) => {
+        if (typeof date !== "string" || date < earliest || date > end) return [];
+        return [
+          {
+            date,
+            close: adjustedCloses[i],
+            status: statuses[i],
+            open: adjustedField("opens", i),
+            high: adjustedField("highs", i),
+            low: adjustedField("lows", i),
+          },
+        ];
+      });
+    }
+    candidate = {
+      ...base,
+      kind: "history",
+      series,
+      ...(payload.priceBasis === "provider_close" ? { priceBasis: "provider_close" } : {}),
+      ...(marketDate ? { marketDate } : {}),
+      ...(adjustedSeries ? { adjustedSeries } : {}),
+    };
+    // An invalid optional adjusted series must not discard the existing quote chart.
+    if (adjustedSeries && !marketSnapshotSchema.safeParse(candidate).success)
+      candidate = {
+        ...base,
+        kind: "history",
+        series,
+        priceBasis: "provider_close",
+        ...(marketDate ? { marketDate } : {}),
+      };
   }
   const parsed = marketSnapshotSchema.safeParse(candidate);
   return parsed.success ? parsed.data : undefined;

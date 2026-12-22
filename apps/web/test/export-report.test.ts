@@ -15,9 +15,9 @@ function makeEvidence(overrides: Partial<EvidenceRecord>): EvidenceRecord {
     evidenceId: "ev_11111111",
     sessionId: "sess_export_1",
     kind: "data",
-    source: "SEC EDGAR",
+    source: "Longbridge",
     title: "AAPL 10-K FY2025",
-    url: "https://www.sec.gov/Archives/edgar/data/320193/aapl-10k.htm",
+    url: "https://mcp.longbridge.cn/mcp",
     asOf: "2026-12-19T09:00:00Z",
     summary: "Annual revenue $400B",
     rawPayload: { revenue: 400_000_000_000 },
@@ -60,7 +60,7 @@ describe("export-report utilities", () => {
   it("TC-WEB-03: builds self-contained offline HTML and numbered Markdown without 127.0.0.1 or CDN dependencies", () => {
     const ev1 = makeEvidence({
       evidenceId: "ev_11111111",
-      source: "SEC EDGAR",
+      source: "Longbridge",
       title: "Apple FY2025 10-K",
       asOf: "2026-12-19T08:30:00Z",
     });
@@ -119,7 +119,7 @@ describe("export-report utilities", () => {
     const md = buildReportMarkdown(bundle, { ticker: "AAPL" });
     expect(md).toContain("Revenue reached record levels [1], supporting DCF valuation [2].");
     expect(md).toContain("## References");
-    expect(md).toContain("[1] Apple FY2025 10-K (SEC EDGAR, as of 2026-12-19T08:30:00Z)");
+    expect(md).toContain("[1] Apple FY2025 10-K (Longbridge, as of 2026-12-19T08:30:00Z)");
     expect(md).toContain("[2] DCF Valuation (Anchor Quant Engine, as of 2026-12-19T08:35:00Z)");
     expect(md).toContain("[ev_33333333] Peer Multiples");
   });

@@ -1,7 +1,12 @@
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { EVIDENCE_ID_REGEX, type ReportBundle, sessionTurnSchema } from "@anchor/shared";
+import {
+  type ClarificationSet,
+  EVIDENCE_ID_REGEX,
+  type ReportBundle,
+  sessionTurnSchema,
+} from "@anchor/shared";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { AnchorRepository, canonicalJson, computeEvidenceHash } from "../src/db/repository.js";
@@ -29,54 +34,88 @@ describe("SQLite schema & AnchorRepository (TC-DB-01..04)", () => {
     const dbPath = createTempDbPath();
 
     const db1 = initDatabase(dbPath);
-    try {
-      expect(db1.pragma("journal_mode", { simple: true })).toBe("wal");
-      expect(db1.pragma("busy_timeout", { simple: true })).toBe(5000);
-      expect(db1.pragma("foreign_keys", { simple: true })).toBe(1);
-      expect(db1.pragma("user_version", { simple: true })).toBe(SCHEMA_USER_VERSION);
+    expect(db1.pragma("journal_mode", { simple: true })).toBe("wal");
+    expect(db1.pragma("busy_timeout", { simple: true })).toBe(5000);
+    expect(db1.pragma("foreign_keys", { simple: true })).toBe(1);
+    expect(db1.pragma("user_version", { simple: true })).toBe(SCHEMA_USER_VERSION);
 
-      const tables = (
-        db1
-          .prepare(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-          )
-          .all() as Array<{ name: string }>
-      )
-        .map((row) => row.name)
-        .sort();
+    const tables = (
+      db1
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .all() as Array<{ name: string }>
+    )
+      .map((row) => row.name)
+      .sort();
 
-      expect(tables).toEqual(
-        [
-          "evidence_records",
-          "event_log",
-          "product_settings",
-          "report_snapshots",
-          "research_sessions",
-          "session_turns",
-        ].sort(),
-      );
+    expect(tables).toEqual(
+      [
+        "evidence_records",
+        "event_log",
+        "product_settings",
+        "report_snapshots",
+        "research_sessions",
+        "session_turns",
+        "clarification_sets",
+      ].sort(),
+    );
 
-      const indexes = (
-        db1
-          .prepare(
-            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_event_log_session_seq', 'idx_session_turns_session_idx')",
-          )
-          .all() as Array<{ name: string }>
-      )
-        .map((row) => row.name)
-        .sort();
-      expect(indexes).toEqual(["idx_event_log_session_seq", "idx_session_turns_session_idx"]);
-    } finally {
-      db1.close();
-    }
+    const indexes = (
+      db1
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_event_log_session_seq', 'idx_session_turns_session_idx', 'idx_clarification_sets_session_status')",
+        )
+        .all() as Array<{ name: string }>
+    )
+      .map((row) => row.name)
+      .sort();
+    expect(indexes).toEqual([
+      "idx_clarification_sets_session_status",
+      "idx_event_log_session_seq",
+      "idx_session_turns_session_idx",
+    ]);
 
-    // Second initialization on the same file must succeed idempotently
+    const repo1 = new AnchorRepository(db1);
+    const session = repo1.createSession({
+      id: "config-persistence-session",
+      title: "Config persistence",
+      preferredAgent: "agy",
+    });
+    const turn = repo1.createTurn({
+      id: "config-persistence-turn",
+      sessionId: session.id,
+      prompt: "Persist configuration",
+      agentId: "agy",
+    });
+    repo1.setTurnConfig(turn.id, { modelId: "requested-model", effortId: "medium" });
+    repo1.confirmTurnConfig(turn.id, { modelId: "actual-model", effortId: "high" });
+    repo1.setEngineEnabled("agy", true);
+    repo1.setPreference({ agentId: "agy", modelId: "requested-model", effortId: "medium" });
+    repo1.close();
+
+    // Second initialization on the same file must succeed idempotently and preserve data
     const db2 = initDatabase(dbPath);
     try {
       expect(db2.pragma("journal_mode", { simple: true })).toBe("wal");
       expect(db2.pragma("busy_timeout", { simple: true })).toBe(5000);
       expect(db2.pragma("foreign_keys", { simple: true })).toBe(1);
       expect(db2.pragma("user_version", { simple: true })).toBe(SCHEMA_USER_VERSION);
+
+      const repo2 = new AnchorRepository(db2);
+      expect(repo2.getTurn(turn.id)?.requestedConfig).toEqual({
+        modelId: "requested-model",
+        effortId: "medium",
+      });
+      expect(repo2.getTurn(turn.id)?.actualConfig).toEqual({
+        modelId: "actual-model",
+        effortId: "high",
+      });
+      expect(repo2.getTurn(turn.id)?.id).toBe(turn.id);
+      expect(repo2.isEngineEnabled("agy")).toBe(true);
+      expect(repo2.getPreference()).toEqual({
+        agentId: "agy",
+        modelId: "requested-model",
+        effortId: "medium",
+      });
     } finally {
       db2.close();
     }
@@ -409,6 +448,151 @@ describe("SQLite schema & AnchorRepository (TC-DB-01..04)", () => {
     expect(h1).toEqual(h2);
   });
 
+  it("creates and reads a pending clarification set", () => {
+    const repo = new AnchorRepository(":memory:");
+    try {
+      const session = repo.createSession({
+        id: "clarification-session",
+        title: "Clarification",
+        preferredAgent: "agy",
+      });
+      const input: ClarificationSet = {
+        sessionId: session.id,
+        turnId: "clarification-turn",
+        questions: [
+          {
+            id: "scope",
+            prompt: "Which scope should the report use?",
+            options: [
+              { id: "us", label: "United States", custom: false },
+              { id: "global", label: "Global", custom: false },
+            ],
+            allowCustom: false,
+          },
+        ],
+        createdAt: "2026-12-19T10:00:00.000Z",
+        expiresAt: "2026-12-19T10:05:00.000Z",
+      };
+
+      expect(repo.createClarificationSet(input)).toEqual(input);
+      expect(repo.getClarificationSet(session.id, input.turnId)).toEqual({
+        ...input,
+        status: "pending",
+        answeredAt: null,
+      });
+    } finally {
+      repo.close();
+    }
+  });
+
+  it("returns null when the clarification set belongs to another session", () => {
+    const repo = new AnchorRepository(":memory:");
+    try {
+      const owner = repo.createSession({
+        id: "clarification-owner",
+        title: "Owner",
+        preferredAgent: "agy",
+      });
+      const other = repo.createSession({
+        id: "clarification-other",
+        title: "Other",
+        preferredAgent: "agy",
+      });
+      repo.createClarificationSet({
+        sessionId: owner.id,
+        turnId: "shared-turn-id",
+        questions: [
+          {
+            id: "choice",
+            prompt: "Choose one",
+            options: [
+              { id: "first", label: "First", custom: false },
+              { id: "second", label: "Second", custom: false },
+            ],
+            allowCustom: false,
+          },
+        ],
+        createdAt: "2026-12-19T10:00:00.000Z",
+        expiresAt: "2026-12-19T10:05:00.000Z",
+      });
+
+      expect(repo.getClarificationSet(other.id, "shared-turn-id")).toBeNull();
+    } finally {
+      repo.close();
+    }
+  });
+
+  it("consumes clarification answers with session, status, expiry, and option checks", () => {
+    const repo = new AnchorRepository(":memory:");
+    try {
+      const session = repo.createSession({
+        id: "answer-session",
+        title: "Answer Clarification",
+        preferredAgent: "agy",
+      });
+      const otherSession = repo.createSession({
+        id: "answer-other-session",
+        title: "Other Session",
+        preferredAgent: "agy",
+      });
+      const set = {
+        sessionId: session.id,
+        turnId: "answer-turn",
+        questions: [
+          {
+            id: "scope",
+            prompt: "Which scope should the report use?",
+            options: [
+              { id: "us", label: "United States", custom: false },
+              { id: "global", label: "Global", custom: false },
+            ],
+            allowCustom: false,
+          },
+        ],
+        createdAt: new Date(Date.now() - 60_000).toISOString(),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      } satisfies ClarificationSet;
+
+      repo.createClarificationSet(set);
+      const answer = {
+        answerToTurnId: set.turnId,
+        questionId: "scope",
+        optionId: "global",
+      };
+
+      expect(repo.answerClarification(session.id, answer)).toEqual({ set, answer });
+      expect(repo.getClarificationSet(session.id, set.turnId)?.status).toBe("answered");
+      expect(() => repo.answerClarification(session.id, answer)).toThrow();
+      expect(() => repo.answerClarification(otherSession.id, answer)).toThrow();
+
+      const expiredSet = {
+        ...set,
+        turnId: "expired-answer-turn",
+        expiresAt: new Date(Date.now() - 60_000).toISOString(),
+      };
+      repo.createClarificationSet(expiredSet);
+      expect(() =>
+        repo.answerClarification(session.id, {
+          answerToTurnId: expiredSet.turnId,
+          questionId: "scope",
+          optionId: "global",
+        }),
+      ).toThrow();
+
+      const invalidOptionSet = { ...set, turnId: "invalid-option-turn" };
+      repo.createClarificationSet(invalidOptionSet);
+      expect(() =>
+        repo.answerClarification(session.id, {
+          answerToTurnId: invalidOptionSet.turnId,
+          questionId: "scope",
+          optionId: "unknown",
+        }),
+      ).toThrow();
+    } finally {
+      repo.close();
+    }
+  });
+
   it("TC-P2-DB-01: migrates v1 SQLite database to v2 losslessly and enables agent_report & session_turns", () => {
     const dbPath = createTempDbPath("v1-upgrade.db");
     mkdirSync(dirname(dbPath), { recursive: true });
@@ -652,6 +836,7 @@ describe("SQLite schema & AnchorRepository (TC-DB-01..04)", () => {
       expect(t1.status).toBe("RUNNING");
       expect(t1.report).toBeNull();
       expect(t1.completedAt).toBeNull();
+      expect(t1).not.toHaveProperty("approvedPlanTurnId");
       expect(sessionTurnSchema.parse(t1)).toEqual(t1);
 
       const planBundle: ReportBundle = {
@@ -682,11 +867,14 @@ describe("SQLite schema & AnchorRepository (TC-DB-01..04)", () => {
         sessionId: s1.id,
         prompt: "Execute the plan",
         agentId: "agy",
+        approvedPlanTurnId: t1.id,
       });
       expect(t2.turnIndex).toBe(2);
       expect(t2.mode).toBe("auto");
       expect(t2.skillId).toBeNull();
+      expect(t2.approvedPlanTurnId).toBe(t1.id);
       expect(t2.status).toBe("RUNNING");
+      expect(repo.getTurn(t2.id)?.approvedPlanTurnId).toBe(t1.id);
 
       // Update status without reportSnapshotId and without explicit completedAt
       const t2Paused = repo.updateTurnStatus(t2.id, "PAUSED_QUOTA");
@@ -740,6 +928,13 @@ describe("SQLite schema & AnchorRepository (TC-DB-01..04)", () => {
       expect(repo.getTurn(t3.id)?.status).toBe("INTERRUPTED");
       expect(repo.getTurn(t3.id)?.completedAt).toBe(reconcileAt);
       expect(repo.getTurn(s2t1.id)?.status).toBe("FAILED");
+
+      // Deleting a session cascades to turns, evidence, events, and snapshots
+      expect(repo.deleteSession(s1.id)).toBe(true);
+      expect(repo.deleteSession(s1.id)).toBe(false);
+      expect(repo.getSession(s1.id)).toBeNull();
+      expect(repo.listTurns(s1.id)).toEqual([]);
+      expect(repo.getSession(s2.id)).not.toBeNull();
     } finally {
       repo.close();
     }

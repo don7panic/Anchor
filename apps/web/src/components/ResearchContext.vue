@@ -1,23 +1,47 @@
 <script setup lang="ts">
-import AppearanceSettings from "@/components/AppearanceSettings.vue";
-import Button from "@/components/ui/Button.vue";
-import { Separator } from "@/components/ui/separator";
-import { Database } from "lucide-vue-next";
+import { ListTree } from "lucide-vue-next";
+
+export interface TocItem {
+  id: string;
+  label: string;
+  level: number;
+  selector?: string;
+}
+
 defineProps<{
-  environment: { tone: "ok" | "warn" | "error"; label: string };
+  toc?: readonly TocItem[];
 }>();
-const emit = defineEmits<{ openSettings: []; openOnboarding: [] }>();
+
+const emit = defineEmits<{
+  jump: [item: TocItem];
+}>();
 </script>
 <template>
-  <aside data-testid="research-context" class="hidden w-64 shrink-0 flex-col border-l bg-card/75 xl:flex print:hidden">
-    <div class="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto p-5">
-      <div class="space-y-3">
-        <h3 class="text-xs font-semibold">本地环境</h3>
-        <button type="button" class="flex w-full items-center gap-2 rounded-md border bg-background px-3 py-2.5 text-left text-xs" @click="emit('openOnboarding')"><span class="h-2 w-2 shrink-0 rounded-full" :class="environment.tone === 'ok' ? 'bg-emerald-600' : environment.tone === 'warn' ? 'bg-amber-500' : 'bg-destructive'" />{{ environment.label }}</button>
-        <Button variant="ghost" class="w-full justify-start text-xs" @click="emit('openSettings')"><Database class="h-4 w-4" />配置数据源</Button>
-      </div>
-      <Separator />
-      <AppearanceSettings />
+  <aside
+    v-if="toc && toc.length > 0"
+    data-testid="research-context"
+    class="hidden w-56 shrink-0 flex-col border-l border-border/60 bg-background/60 xl:flex print:hidden"
+  >
+    <div class="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 py-5">
+      <nav data-testid="report-toc" aria-label="研报目录大纲" class="space-y-2.5">
+        <h3 class="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+          <ListTree class="h-3.5 w-3.5 text-primary" />
+          <span>目录大纲</span>
+        </h3>
+        <ul class="space-y-0.5 border-l border-border/70 pl-2 text-xs">
+          <li v-for="item in toc" :key="item.id">
+            <button
+              type="button"
+              :data-testid="'toc-item-' + item.id"
+              class="block w-full truncate rounded-md px-2 py-1.5 text-left text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              :class="item.level >= 3 ? 'pl-4 text-[11px]' : 'font-medium'"
+              @click="emit('jump', item)"
+            >
+              {{ item.label }}
+            </button>
+          </li>
+        </ul>
+      </nav>
     </div>
   </aside>
 </template>

@@ -1,7 +1,12 @@
 <script setup lang="ts">
 import AppearanceSettings from "@/components/AppearanceSettings.vue";
+import ReportCompareDialog from "@/components/ReportCompareDialog.vue";
 import ResearchCommand from "@/components/ResearchCommand.vue";
-import ResearchContext from "@/components/ResearchContext.vue";
+import ResearchContext, { type TocItem } from "@/components/ResearchContext.vue";
+import SettingsPage, {
+  type AgentModelState,
+  type SettingsTab,
+} from "@/components/SettingsPage.vue";
 import {
   Select,
   SelectContent,
@@ -12,6 +17,8 @@ import {
 import { Toaster } from "@/components/ui/sonner";
 import { useAppearance } from "@/composables/useAppearance";
 import { normalizeSymbol, useWatchlist } from "@/composables/useWatchlist";
+import { useOptionalRouter } from "@/router";
+import { toast } from "vue-sonner";
 import "vue-sonner/style.css";
 import ChatComposer, {
   type ChatComposerSubmitPayload,
@@ -19,9 +26,7 @@ import ChatComposer, {
 } from "@/components/ChatComposer.vue";
 import CitationDrawer, { type CitationDisplayItem } from "@/components/CitationDrawer.vue";
 import ConversationTurn from "@/components/ConversationTurn.vue";
-import DataSourceSettings from "@/components/DataSourceSettings.vue";
 import ModelSelector from "@/components/ModelSelector.vue";
-import OnboardingWizard from "@/components/OnboardingWizard.vue";
 import RawTraceDrawer from "@/components/RawTraceDrawer.vue";
 import SidebarNav from "@/components/SidebarNav.vue";
 import StageTimeline from "@/components/StageTimeline.vue";
@@ -35,8 +40,10 @@ import {
   useBridgeClient,
 } from "@/composables/useBridgeClient";
 import { turnProgress } from "@/utils/adapters/research-progress";
+import { researchReportView } from "@/utils/adapters/research-report";
 import { sanitizeDisplayText } from "@/utils/export-report";
 import { modelConfigLabel } from "@/utils/model-label";
+import { buildSuggestedFollowups, extractMarkdownHeadings } from "@/utils/report-helpers";
 import {
   DEFAULT_RESEARCH_PREFERENCE,
   type ModelCatalog,
@@ -58,7 +65,6 @@ import {
   ArrowRightLeft,
   Compass,
   Menu,
-  PanelLeftClose,
   PanelLeftOpen,
   Plus,
   RefreshCw,
@@ -69,7 +75,7 @@ import {
   Star,
   Terminal,
 } from "lucide-vue-next";
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 
 const ACTIVE_SESSION_STORAGE_KEY = "anchor.activeSessionId";
 
@@ -115,9 +121,26 @@ const QUICK_EXAMPLES: readonly QuickExample[] = [
     skillId: "macro-outlook",
     prompt: "评估当前美债收益率、信用利差、大宗商品与美股指数的跨资产宏观联动与市场背景。",
   },
+  {
+    category: "港股速览",
+    title: "腾讯控股 (0700.HK) 业务与估值速览",
+    subtitle: "港股龙头 · 估值快照 · 风险提示",
+    ticker: "0700.HK",
+    skillId: "company-snapshot",
+    prompt: "生成腾讯控股 (0700.HK) 公司速览，梳理核心增长驱动力、当前估值倍数与主要下行风险。",
+  },
+  {
+    category: "港股对比",
+    title: "阿里巴巴 (9988.HK) 同行相对估值对比",
+    subtitle: "电商竞争 · 估值倍数 · 盈利质量",
+    ticker: "9988.HK",
+    skillId: "relative-valuation",
+    prompt: "对阿里巴巴 (9988.HK) 做相对估值对比，分析其与主要电商同行在估值倍数与利润率上的差异。",
+  },
 ];
 
 const bridge = useBridgeClient();
+const { router, route } = useOptionalRouter();
 let navigationIntent = 0;
 const watchlist = useWatchlist(bridge.getMarketQuote);
 const commandOpen = ref(false);
@@ -175,9 +198,16 @@ watch(
 const mobileSidebarOpen = ref(false);
 const sidebarCollapsed = ref(false);
 const { theme } = useAppearance();
-const onboardingOpen = ref(false);
-const settingsOpen = ref(false);
-const reopenOnboardingOnSettingsClose = ref(false);
+const settingsViewOpen = ref(false);
+const settingsTab = ref<SettingsTab>("acp");
+const isSettingsPage = computed(() => (route ? route.name === "settings" : settingsViewOpen.value));
+const activeSettingsTab = computed<SettingsTab>(() => {
+  if (route?.name === "settings") {
+    const t = route.params.tab;
+    if (t === "acp" || t === "mcp" || t === "appearance") return t;
+  }
+  return settingsTab.value;
+});
 const processDrawerOpen = ref(false);
 const processDrawerTurnId = ref<string | null>(null);
 const reopenProcessOnCitationClose = ref(false);
@@ -200,11 +230,45 @@ const conversationScrollRef = ref<HTMLElement | null>(null);
 const researchPrompt = ref("");
 const researchTicker = ref("");
 const selectedAgentId = ref("codex");
-const modelId = ref<string | undefined>(DEFAULT_RESEARCH_PREFERENCE.modelId);
-const effortId = ref<string | undefined>(DEFAULT_RESEARCH_PREFERENCE.effortId);
-const catalog = ref<ModelCatalog | null>(null);
-const catalogError = ref("");
-const catalogBusy = ref(false);
+const agentModels = reactive<Record<"codex" | "agy", AgentModelState>>({
+  codex: {
+    catalog: null,
+    modelId: DEFAULT_RESEARCH_PREFERENCE.modelId,
+    effortId: DEFAULT_RESEARCH_PREFERENCE.effortId,
+    busy: false,
+    error: "",
+  },
+  agy: {
+    catalog: null,
+    modelId: undefined,
+    effortId: undefined,
+    busy: false,
+    error: "",
+  },
+});
+const activeAgentKey = computed<"codex" | "agy">(() =>
+  selectedAgentId.value === "agy" ? "agy" : "codex",
+);
+const modelId = computed<string | undefined>({
+  get: () => agentModels[activeAgentKey.value].modelId,
+  set: (v) => {
+    agentModels[activeAgentKey.value].modelId = v;
+  },
+});
+const effortId = computed<string | undefined>({
+  get: () => agentModels[activeAgentKey.value].effortId,
+  set: (v) => {
+    agentModels[activeAgentKey.value].effortId = v;
+  },
+});
+const catalog = computed(() => agentModels[activeAgentKey.value].catalog);
+const catalogError = computed({
+  get: () => agentModels[activeAgentKey.value].error,
+  set: (v) => {
+    agentModels[activeAgentKey.value].error = v;
+  },
+});
+const catalogBusy = computed(() => agentModels[activeAgentKey.value].busy);
 const preferenceLoaded = ref(false);
 const choices = (item: ModelCatalog["model"] | undefined) =>
   item?.options.flatMap((o) => ("options" in o ? o.options : [o])) ?? [];
@@ -224,16 +288,22 @@ const requiresCatalog = computed(
     selectedAgentId.value === "codex" &&
     bridge.preflight.value?.agents.some((a) => a.id === "codex" && a.command === "codex-acp"),
 );
+const hasActiveCatalog = computed(
+  () => supportsCatalog(activeAgentKey.value) || catalog.value !== null || catalogBusy.value,
+);
 const selectionReady = computed(
   () =>
     preferenceLoaded.value &&
     agentOptions.value.some((a) => a.id === selectedAgentId.value && a.available) &&
     (!requiresCatalog.value || (!catalogBusy.value && validModel.value && validEffort.value)),
 );
-let catalogRequest = 0;
+const catalogRequests: Record<"codex" | "agy", number> = { codex: 0, agy: 0 };
 let catalogQueue = Promise.resolve();
-function probeCatalogSerial(model?: string): Promise<ModelCatalog> {
-  const pending = catalogQueue.then(() => bridge.probeCatalog(model));
+function probeCatalogSerial(
+  model?: string,
+  agentId: "codex" | "agy" = "codex",
+): Promise<ModelCatalog> {
+  const pending = catalogQueue.then(() => bridge.probeCatalog(model, agentId));
   catalogQueue = pending.then(
     () => {},
     () => {},
@@ -244,40 +314,88 @@ const preferenceError = ref("");
 let preferenceQueue = Promise.resolve();
 let savedPreference = "";
 let preferenceRevision = 0;
-async function refreshCatalog(): Promise<void> {
-  const token = ++catalogRequest;
-  catalog.value = null;
-  catalogError.value = "";
-  if (!requiresCatalog.value || !agentOptions.value.some((a) => a.id === "codex" && a.available)) {
-    catalogBusy.value = false;
+function supportsCatalog(agentId: "codex" | "agy"): boolean {
+  const agent = bridge.preflight.value?.agents.find((a) => a.id === agentId);
+  if (!agent || !agent.available || agent.enabled === false) return false;
+  if (agentId === "codex") return agent.command === "codex-acp";
+  return true;
+}
+async function refreshCatalogFor(target: "codex" | "agy", explicit = false): Promise<void> {
+  const token = ++catalogRequests[target];
+  const state = agentModels[target];
+  state.error = "";
+  if (!supportsCatalog(target)) {
+    state.catalog = null;
+    state.busy = false;
     return;
   }
-  catalogBusy.value = true;
+  state.catalog = null;
+  state.busy = true;
   try {
     // Read the real list first so an unavailable saved model remains explicitly selectable/recoverable.
-    const initial = await probeCatalogSerial();
-    if (token !== catalogRequest) return;
-    catalog.value = initial;
-    if (choices(initial.model).filter((o) => o.value === modelId.value).length !== 1) {
-      catalogError.value = "所选模型不可用，请重新选择";
-      return;
+    const initial = await probeCatalogSerial(undefined, target);
+    if (token !== catalogRequests[target]) return;
+    state.catalog = initial;
+    if (target === "agy" && !state.modelId) {
+      state.modelId = initial.model.currentValue;
+      state.effortId = initial.effort?.currentValue;
     }
-    if (initial.model.currentValue !== modelId.value) {
-      const updated = await probeCatalogSerial(modelId.value);
-      if (token !== catalogRequest) return;
-      catalog.value = updated;
+    if (choices(initial.model).filter((o) => o.value === state.modelId).length !== 1) {
+      if (target === "agy") {
+        state.modelId = initial.model.currentValue;
+      } else {
+        state.error = "所选模型不可用，请重新选择";
+        return;
+      }
     }
-    if (token !== catalogRequest) return;
-    if (!catalog.value?.effort) effortId.value = undefined;
-    if (!validEffort.value) catalogError.value = "所选推理强度不可用，请重新选择";
+    if (initial.model.currentValue !== state.modelId && state.modelId) {
+      const updated = await probeCatalogSerial(state.modelId, target);
+      if (token !== catalogRequests[target]) return;
+      state.catalog = updated;
+    }
+    if (token !== catalogRequests[target]) return;
+    if (!state.catalog?.effort) {
+      state.effortId = undefined;
+    } else if (
+      choices(state.catalog.effort).filter((o) => o.value === state.effortId).length !== 1
+    ) {
+      if (target === "agy") {
+        state.effortId = state.catalog.effort.currentValue;
+      } else {
+        state.error = "所选推理强度不可用，请重新选择";
+      }
+    }
   } catch {
-    if (token === catalogRequest) catalogError.value = "模型选项获取失败，请重试";
+    if (token === catalogRequests[target]) {
+      state.error =
+        target === "agy"
+          ? "无法拉取 Antigravity 模型目录，请确认本机 Bridge 已重启并已登录 agy，再点击刷新"
+          : "模型选项获取失败，请重试";
+    }
   } finally {
-    if (token === catalogRequest) catalogBusy.value = false;
+    if (token === catalogRequests[target]) state.busy = false;
   }
 }
+async function refreshCatalog(): Promise<void> {
+  await refreshCatalogFor(activeAgentKey.value, true);
+}
+function handleSelectAgentModel(agentId: "codex" | "agy", nextModel: string): void {
+  agentModels[agentId].modelId = nextModel;
+  void refreshCatalogFor(agentId, true);
+}
+function handleSelectAgentEffort(agentId: "codex" | "agy", nextEffort: string): void {
+  agentModels[agentId].effortId = nextEffort;
+  agentModels[agentId].error = "";
+}
 function currentSelection(): ModelSelection {
-  return requiresCatalog.value ? { modelId: modelId.value, effortId: effortId.value } : {};
+  if (requiresCatalog.value) return { modelId: modelId.value, effortId: effortId.value };
+  if (catalog.value && modelId.value) {
+    return {
+      modelId: modelId.value,
+      ...(effortId.value !== undefined ? { effortId: effortId.value } : {}),
+    };
+  }
+  return {};
 }
 async function savePreference(): Promise<void> {
   if (!selectionReady.value) throw new Error("请选择可用的研究引擎、模型和推理强度");
@@ -307,6 +425,9 @@ async function toggleEngine(id: string, enabled: boolean): Promise<void> {
   try {
     await bridge.setEngineEnabled(id, enabled);
     preflightError.value = null;
+    if (enabled && (id === "codex" || id === "agy")) {
+      void refreshCatalogFor(id, false);
+    }
   } catch (error) {
     preflightError.value = error instanceof Error ? error.message : "引擎设置失败";
   }
@@ -328,6 +449,18 @@ const lastCreatedSkillId = ref<string | null>(null);
 
 const resumeAgentId = ref("codex");
 const resumingSession = ref(false);
+const cancellingSession = ref(false);
+const compareOpen = ref(false);
+const compareSymbol = ref("");
+const compareSessions = computed(() =>
+  bridge.sessions.value.filter(
+    (s) => normalizeSymbol(s.ticker ?? "") === normalizeSymbol(compareSymbol.value),
+  ),
+);
+function openCompare(symbol: string): void {
+  compareSymbol.value = symbol;
+  compareOpen.value = true;
+}
 
 const agentOptions = computed<EngineOption[]>(() => {
   const preflightAgents = bridge.preflight.value?.agents;
@@ -349,9 +482,6 @@ const availableAgentCount = computed(
       .length ?? 0,
 );
 
-const secUserAgentReady = computed(
-  () => bridge.preflight.value?.datasources.secEdgar.userAgentSet ?? false,
-);
 
 const envStatus = computed<{ tone: "ok" | "warn" | "error"; label: string }>(() => {
   if (bridge.connectionError.value) {
@@ -366,9 +496,6 @@ const envStatus = computed<{ tone: "ok" | "warn" | "error"; label: string }>(() 
   if (availableAgentCount.value === 0) {
     return { tone: "error", label: "无可用 AI 引擎" };
   }
-  if (!secUserAgentReady.value) {
-    return { tone: "warn", label: "建议配置 SEC 标识" };
-  }
   return { tone: "ok", label: `引擎就绪 (${availableAgentCount.value})` };
 });
 
@@ -381,9 +508,6 @@ const showLightEngineHint = computed(() => {
   }
   if (bridge.preflight.value && availableAgentCount.value === 0) {
     return false;
-  }
-  if (bridge.preflight.value && !secUserAgentReady.value) {
-    return true;
   }
   return false;
 });
@@ -467,6 +591,101 @@ const displayTurns = computed<SessionTurn[]>(() => {
   ];
 });
 
+const latestCompletedTurn = computed(() =>
+  [...displayTurns.value].reverse().find((turn) => turn.status === "COMPLETED" && turn.report),
+);
+
+const suggestedFollowups = computed<string[]>(() => {
+  const turn = latestCompletedTurn.value;
+  if (!turn?.report || bridge.sessionStatus.value === "RUNNING" || turn.mode === "plan") {
+    return [];
+  }
+  const hasDataGap = turn.report.frozenEvidence.some((ev) => ev.kind === "data_gap");
+  return buildSuggestedFollowups({
+    ticker: bridge.activeSession.value?.ticker ?? null,
+    skillId: turn.skillId ?? null,
+    hasDataGap,
+  });
+});
+
+const reportToc = computed<TocItem[]>(() => {
+  const turn = latestCompletedTurn.value;
+  if (!turn?.report) return [];
+  const items: TocItem[] = [];
+  const view = researchReportView(turn.report, {
+    plan: turn.mode === "plan",
+    ticker: bridge.activeSession.value?.ticker ?? null,
+    portfolio: turn.skillId === "portfolio-review",
+  });
+  if (view.structured) {
+    items.push({
+      id: "section-verdict",
+      label: "投委会结论",
+      level: 2,
+      selector: "#section-verdict",
+    });
+    if (view.markets.length)
+      items.push({
+        id: "section-market",
+        label: "行情与走势",
+        level: 2,
+        selector: "#section-market",
+      });
+    items.push({
+      id: "section-analysts",
+      label: "四维分析",
+      level: 2,
+      selector: "#section-analysts",
+    });
+    items.push({ id: "section-debate", label: "多空论证", level: 2, selector: "#section-debate" });
+    items.push({ id: "section-risk", label: "风控与执行", level: 2, selector: "#section-risk" });
+  } else {
+    items.push({
+      id: "section-summary",
+      label: "核心速览",
+      level: 2,
+      selector: "#section-summary",
+    });
+    if (view.markets.length)
+      items.push({
+        id: "section-market",
+        label: "行情与走势",
+        level: 2,
+        selector: "#section-market",
+      });
+    for (const heading of extractMarkdownHeadings(turn.report.markdown).slice(0, 12)) {
+      items.push({ id: heading.id, label: heading.text, level: heading.level });
+    }
+  }
+  items.push({
+    id: "section-sources",
+    label: "参考来源与证据",
+    level: 2,
+    selector: "#section-sources",
+  });
+  return items;
+});
+
+function jumpToTocItem(item: TocItem): void {
+  const container = conversationScrollRef.value;
+  if (!container) return;
+  if (item.selector) {
+    const el = container.querySelector<HTMLElement>(item.selector);
+    el?.scrollIntoView({ behavior: "smooth", block: "start" });
+    return;
+  }
+  const headings = Array.from(
+    container.querySelectorAll<HTMLElement>("article h1, article h2, article h3"),
+  );
+  const target = headings.find((el) => (el.textContent ?? "").includes(item.label.slice(0, 8)));
+  target?.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function applySuggestedFollowup(prompt: string): void {
+  followupPrompt.value = prompt;
+  void nextTick(() => followupComposerRef.value?.focus());
+}
+
 const isReportView = computed(
   () =>
     bridge.activeSession.value !== null &&
@@ -545,9 +764,42 @@ watch(
 );
 
 watch(
+  [isSettingsPage, activeSettingsTab, () => bridge.preflight.value],
+  ([inSettings, tab]) => {
+    if (!inSettings || tab !== "acp") return;
+    for (const key of ["codex", "agy"] as const) {
+      if (supportsCatalog(key) && !agentModels[key].catalog && !agentModels[key].busy) {
+        void refreshCatalogFor(key, false);
+      }
+    }
+  },
+  { flush: "post" },
+);
+
+if (route) {
+  watch(
+    () => route.fullPath,
+    () => {
+      if (route.name === "session") {
+        const paramId = typeof route.params.id === "string" ? route.params.id : "";
+        if (paramId && paramId !== bridge.activeSession.value?.id) {
+          void selectSession(paramId, false);
+        }
+      } else if (route.name === "home" && bridge.activeSession.value) {
+        goHome(false);
+      }
+    },
+  );
+}
+
+watch(
   [selectedAgentId, () => bridge.preflight.value],
-  () => {
-    void refreshCatalog();
+  ([nextAgent], [prevAgent]) => {
+    const key: "codex" | "agy" = nextAgent === "agy" ? "agy" : "codex";
+    const switched = nextAgent !== prevAgent;
+    if (!switched || (!agentModels[key].catalog && !agentModels[key].busy)) {
+      void refreshCatalogFor(key, false);
+    }
   },
   { flush: "post" },
 );
@@ -560,13 +812,6 @@ watch(
   { flush: "post" },
 );
 
-watch(settingsOpen, (isOpen, wasOpen) => {
-  if (wasOpen && !isOpen && reopenOnboardingOnSettingsClose.value) {
-    reopenOnboardingOnSettingsClose.value = false;
-    onboardingOpen.value = true;
-  }
-});
-
 watch(citationDrawerOpen, (isOpen, wasOpen) => {
   if (wasOpen && !isOpen && reopenProcessOnCitationClose.value) {
     reopenProcessOnCitationClose.value = false;
@@ -578,27 +823,36 @@ watch(
   () => {
     const last = displayTurns.value.at(-1);
     return [
+      bridge.activeSession.value?.id ?? null,
       displayTurns.value.length,
       bridge.events.value.length,
+      bridge.sessionStatus.value,
       last?.mode !== "plan" && last?.report?.researchOverview ? last.id : null,
     ] as const;
   },
-  async ([turnCount, , structuredTurnId], previous) => {
+  async ([sessionId, turnCount, , status, structuredTurnId], previous) => {
     const el = conversationScrollRef.value;
     const nearBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 100;
     await nextTick();
     const current = conversationScrollRef.value;
-    if (structuredTurnId && structuredTurnId !== previous?.[2]) {
-      const reports = current?.querySelectorAll<HTMLElement>(
+    if (!current) return;
+    if (sessionId !== previous?.[0]) {
+      if (status !== "RUNNING") {
+        current.scrollTo?.({ top: 0, behavior: "auto" });
+      }
+      return;
+    }
+    if (structuredTurnId && structuredTurnId !== previous?.[4]) {
+      const reports = current.querySelectorAll<HTMLElement>(
         '[data-testid="turn-report-container"]',
       );
-      reports?.[reports.length - 1]?.scrollIntoView?.({ block: "start" });
+      reports[reports.length - 1]?.scrollIntoView?.({ block: "start" });
       return;
     }
     if (
-      current &&
       typeof current.scrollTo === "function" &&
-      (nearBottom || turnCount !== previous?.[0])
+      status === "RUNNING" &&
+      (nearBottom || turnCount !== previous?.[1])
     ) {
       current.scrollTo({ top: current.scrollHeight, behavior: "auto" });
     }
@@ -707,9 +961,11 @@ async function initializeWorkbench(): Promise<void> {
   if (bridge.connectionError.value) return;
   bridge.apiError.value = listError;
   if (listError || bridge.activeSession.value || intent !== navigationIntent) return;
-  const savedId = readPersistedSessionId();
-  if (savedId && bridge.sessions.value.some((item) => item.id === savedId)) {
-    await bridge.loadSession(savedId).catch(() => null);
+  const routeSessionId =
+    route?.name === "session" && typeof route.params.id === "string" ? route.params.id : null;
+  const targetId = routeSessionId ?? (route?.name === "settings" ? null : readPersistedSessionId());
+  if (targetId && bridge.sessions.value.some((item) => item.id === targetId)) {
+    await bridge.loadSession(targetId).catch(() => null);
   }
 }
 
@@ -729,7 +985,7 @@ async function retryConnection(): Promise<void> {
   }
 }
 
-function goHome(): void {
+function goHome(syncRoute = true): void {
   navigationIntent += 1;
   bridge.clearCurrentSession();
   formError.value = null;
@@ -751,6 +1007,9 @@ function goHome(): void {
   lastCreatedMode.value = "auto";
   lastCreatedSkillId.value = null;
   persistActiveSessionId(null);
+  if (syncRoute && router && route?.name !== "home") {
+    void router.push({ name: "home" });
+  }
 }
 
 function openCommand(mode: "research" | "watchlist" = "research") {
@@ -759,14 +1018,16 @@ function openCommand(mode: "research" | "watchlist" = "research") {
   commandOpen.value = true;
 }
 function commandShortcut(event: KeyboardEvent) {
-  if (
-    (event.metaKey || event.ctrlKey) &&
-    event.key.toLowerCase() === "k" &&
-    !event.altKey &&
-    !event.isComposing
-  ) {
-    event.preventDefault();
-    openCommand();
+  if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.isComposing) {
+    if (event.key.toLowerCase() === "k") {
+      event.preventDefault();
+      openCommand();
+      return;
+    }
+    if (event.key === ",") {
+      event.preventDefault();
+      openSettingsTab("acp");
+    }
   }
 }
 async function researchSymbol(symbol: string) {
@@ -775,6 +1036,19 @@ async function researchSymbol(symbol: string) {
   researchPrompt.value = `请研究 ${symbol} 的最新基本面、估值及主要风险。`;
   await nextTick();
   homeComposerRef.value?.focus();
+}
+async function openOrResearchSymbol(symbol: string) {
+  const normalized = normalizeSymbol(symbol);
+  if (normalized) {
+    const existing = [...bridge.sessions.value]
+      .filter((s) => normalizeSymbol(s.ticker ?? "") === normalized && s.status === "COMPLETED")
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0];
+    if (existing) {
+      await selectSession(existing.id);
+      return;
+    }
+  }
+  await researchSymbol(symbol);
 }
 async function prepareReevaluation() {
   const turn = [...displayTurns.value]
@@ -794,7 +1068,7 @@ const canReevaluate = computed(
     !submittingTurn.value,
 );
 
-async function selectSession(id: string): Promise<void> {
+async function selectSession(id: string, syncRoute = true): Promise<void> {
   const intent = ++navigationIntent;
   mobileSidebarOpen.value = false;
   processDrawerOpen.value = false;
@@ -807,7 +1081,12 @@ async function selectSession(id: string): Promise<void> {
   followupSkillId.value = null;
   followupMode.value = "auto";
   const detail = await bridge.loadSession(id).catch(() => null);
-  if (detail && intent === navigationIntent) persistActiveSessionId(id);
+  if (detail && intent === navigationIntent) {
+    persistActiveSessionId(id);
+    if (syncRoute && router && (route?.name !== "session" || route.params.id !== id)) {
+      void router.push({ name: "session", params: { id } });
+    }
+  }
 }
 
 function applyQuickExample(example: QuickExample): void {
@@ -842,6 +1121,9 @@ async function handleCreateSession(payload: ChatComposerSubmitPayload): Promise<
     const session = await bridge.createSession(requestBody);
     if (intent !== navigationIntent || bridge.activeSession.value?.id !== session.id) return;
     persistActiveSessionId(session.id);
+    if (router) {
+      void router.push({ name: "session", params: { id: session.id } });
+    }
     researchPrompt.value = "";
     researchTicker.value = "";
     followupPrompt.value = "";
@@ -903,6 +1185,7 @@ async function handleExecutePlan(planTurn: SessionTurn): Promise<void> {
       prompt: "请按上述研究计划执行完整研究。",
       mode: "auto",
       agentId: selectedAgentId.value,
+      approvedPlanTurnId: planTurn.id,
       ...(planTurn.skillId ? { skillId: planTurn.skillId } : {}),
     });
   } catch (err) {
@@ -944,10 +1227,57 @@ async function handleResumeSession(targetAgentId: string, useCurrent = false): P
 
 async function handleCancelSession(): Promise<void> {
   const session = bridge.activeSession.value;
-  if (!session) {
+  if (!session || cancellingSession.value) {
     return;
   }
-  await bridge.cancelSession(session.id);
+  cancellingSession.value = true;
+  try {
+    await bridge.cancelSession(session.id);
+  } finally {
+    cancellingSession.value = false;
+  }
+}
+
+async function handleDeleteSession(id: string): Promise<void> {
+  try {
+    const wasActive = bridge.activeSession.value?.id === id;
+    await bridge.deleteSession(id);
+    if (wasActive) {
+      persistActiveSessionId(null);
+      goHome();
+    }
+    toast.success("已删除研究记录");
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : "删除失败");
+  }
+}
+
+const discoveringMcp = ref(false);
+const importingLongport = ref(false);
+
+async function handleDiscoverMcp(): Promise<void> {
+  discoveringMcp.value = true;
+  try {
+    await bridge.discoverMcpServers();
+  } catch {
+    // non-fatal: local MCP discovery is optional
+  } finally {
+    discoveringMcp.value = false;
+  }
+}
+
+async function handleImportLongport(candidateId: string): Promise<void> {
+  importingLongport.value = true;
+  datasourceError.value = null;
+  try {
+    await bridge.importLongportFromDiscovery(candidateId);
+    await refreshPreflight();
+    toast.success("已从本机 Agent 配置自动导入并启用 Longbridge");
+  } catch (err) {
+    datasourceError.value = err instanceof Error ? err.message : "自动导入 Longbridge 失败";
+  } finally {
+    importingLongport.value = false;
+  }
 }
 
 async function handleSaveDatasources(payload: UpdateDatasourcesRequest): Promise<void> {
@@ -963,21 +1293,45 @@ async function handleSaveDatasources(payload: UpdateDatasourcesRequest): Promise
   }
 }
 
-function openSettingsFromOnboarding(): void {
-  reopenOnboardingOnSettingsClose.value = onboardingOpen.value;
-  onboardingOpen.value = false;
-  settingsOpen.value = true;
+async function handleStartLongbridgeOAuth(): Promise<void> {
+  datasourceError.value = null;
+  try {
+    const authorizationUrl = await bridge.startLongbridgeOAuth();
+    window.open(authorizationUrl, "_blank", "noopener,noreferrer");
+    toast.success("已打开 Longbridge 授权页，完成扫码后返回此页");
+  } catch (err) {
+    datasourceError.value = err instanceof Error ? err.message : "无法发起 Longbridge OAuth";
+  }
+}
+
+function openSettingsTab(tab: SettingsTab): void {
+  mobileSidebarOpen.value = false;
+  settingsTab.value = tab;
+  if (router) {
+    void router.push({ name: "settings", params: { tab } });
+  } else {
+    settingsViewOpen.value = true;
+  }
+}
+
+function closeSettingsPage(): void {
+  settingsViewOpen.value = false;
+  if (router) {
+    const activeId = bridge.activeSession.value?.id;
+    if (activeId) {
+      void router.push({ name: "session", params: { id: activeId } });
+    } else {
+      void router.push({ name: "home" });
+    }
+  }
 }
 
 function openSettingsFromSidebar(): void {
-  reopenOnboardingOnSettingsClose.value = false;
-  mobileSidebarOpen.value = false;
-  settingsOpen.value = true;
+  openSettingsTab("mcp");
 }
 
 function openOnboardingFromSidebar(): void {
-  mobileSidebarOpen.value = false;
-  onboardingOpen.value = true;
+  openSettingsTab("acp");
 }
 
 function openProcessDrawer(turnId?: string): void {
@@ -1033,15 +1387,87 @@ function turnStreamFor(turnId: string) {
   return bridge.turnStreams.value[turnId] ?? bridge.turnStreams.value[LEGACY_TURN_KEY];
 }
 
+let bgPollTimer: ReturnType<typeof setInterval> | undefined;
+const trackedRunningIds = new Set<string>();
+watch(
+  () => bridge.sessions.value,
+  (list) => {
+    const activeId = bridge.activeSession.value?.id;
+    for (const s of list) {
+      if (s.status === "RUNNING") {
+        trackedRunningIds.add(s.id);
+      } else if (trackedRunningIds.has(s.id)) {
+        trackedRunningIds.delete(s.id);
+        if (s.id !== activeId && s.status === "COMPLETED") {
+          toast.success(`后台研报已完成：${sanitizeDisplayText(s.title)}`, {
+            action: {
+              label: "查看",
+              onClick: () => {
+                void selectSession(s.id);
+              },
+            },
+          });
+        }
+      }
+    }
+  },
+  { deep: true },
+);
+
 onMounted(() => {
   window.addEventListener("keydown", commandShortcut);
   void initializeWorkbench();
+  bgPollTimer = setInterval(() => {
+    if (
+      !document.hidden &&
+      trackedRunningIds.size > 0 &&
+      bridge.sessionStatus.value !== "RUNNING"
+    ) {
+      void bridge.listSessions().catch(() => []);
+    }
+  }, 8000);
 });
-onUnmounted(() => window.removeEventListener("keydown", commandShortcut));
+onUnmounted(() => {
+  window.removeEventListener("keydown", commandShortcut);
+  if (bgPollTimer) clearInterval(bgPollTimer);
+});
 </script>
 
 <template>
-  <div class="flex h-[100dvh] flex-col overflow-hidden bg-background text-foreground md:flex-row">
+  <SettingsPage
+    v-if="isSettingsPage"
+    :active-tab="activeSettingsTab"
+    :preflight="bridge.preflight.value"
+    :datasources="bridge.datasources.value"
+    :loading="bridge.isLoading.value"
+    :saving-datasources="savingDatasources"
+    :preflight-error="preflightError"
+    :connection-error="bridge.connectionError.value"
+    :datasource-error="datasourceError"
+    :selected-agent-id="selectedAgentId"
+    :agent-models="agentModels"
+    :mcp-discovery="bridge.mcpDiscovery.value"
+    :discovering-mcp="discoveringMcp"
+    :importing-longport="importingLongport"
+    @back="closeSettingsPage"
+    @update:active-tab="openSettingsTab"
+    @refresh-preflight="retryConnection"
+    @refresh-datasources="bridge.getDatasources().catch(() => null)"
+    @discover-mcp="handleDiscoverMcp"
+    @import-longport="handleImportLongport"
+    @toggle-engine="toggleEngine"
+    @select-agent="selectedAgentId = $event"
+    @save-datasources="handleSaveDatasources"
+    @start-longbridge-o-auth="handleStartLongbridgeOAuth"
+    @select-model="handleSelectAgentModel"
+    @select-effort="handleSelectAgentEffort"
+    @refresh-catalog="(id) => refreshCatalogFor(id, true)"
+  />
+
+  <div
+    v-else
+    class="flex h-[100dvh] flex-col overflow-hidden bg-background text-foreground md:flex-row"
+  >
     <header
       data-testid="mobile-header"
       class="flex items-center justify-between border-b bg-background px-4 py-2.5 md:hidden print:hidden"
@@ -1074,33 +1500,52 @@ onUnmounted(() => window.removeEventListener("keydown", commandShortcut));
 
     <aside
       data-testid="sidebar"
-      class="hidden shrink-0 border-r bg-muted/60 md:flex md:flex-col print:hidden"
-      :class="sidebarCollapsed ? 'w-14' : 'w-60'"
+      class="hidden shrink-0 border-r border-border/60 bg-muted/35 md:flex md:flex-col print:hidden"
+      :class="sidebarCollapsed ? 'w-14' : 'w-64'"
     >
-      <div class="flex justify-end px-2 pt-2"><Button variant="ghost" size="icon" class="h-8 w-8" data-testid="sidebar-collapse" :aria-label="sidebarCollapsed ? '展开导航' : '收起导航'" @click="sidebarCollapsed = !sidebarCollapsed"><PanelLeftOpen v-if="sidebarCollapsed" /><PanelLeftClose v-else /></Button></div>
+      <div
+        v-if="sidebarCollapsed"
+        class="flex h-14 shrink-0 items-center justify-center border-b border-border/60"
+      >
+        <Button
+          variant="ghost"
+          size="icon"
+          class="h-8 w-8 text-muted-foreground hover:text-foreground"
+          data-testid="sidebar-collapse"
+          aria-label="展开导航"
+          title="展开导航"
+          @click="sidebarCollapsed = false"
+        >
+          <PanelLeftOpen class="h-4 w-4" />
+        </Button>
+      </div>
       <SidebarNav
         v-if="!sidebarCollapsed"
+        :collapsible="true"
         :sessions="bridge.sessions.value"
         :active-session-id="bridge.activeSession.value?.id ?? null"
         :active-turn-count="bridge.activeSession.value ? displayTurns.length : null"
         :env-status="envStatus"
         :watchlist="watchlist.items.value"
         :history-grouping="historyGrouping"
+        @toggle-collapse="sidebarCollapsed = true"
         @update-history-grouping="historyGrouping = $event"
         @open-command="openCommand()"
         @add-symbol="openCommand('watchlist')"
         @remove-symbol="watchlist.remove"
-        @research-symbol="researchSymbol"
+        @research-symbol="openOrResearchSymbol"
+        @new-research-symbol="researchSymbol"
+        @compare-symbol="openCompare"
         @refresh-quotes="watchlist.refreshAll"
         @new-research="goHome"
         @select-session="selectSession"
+        @delete-session="handleDeleteSession"
         @refresh-sessions="bridge.listSessions().catch(() => [])"
         @open-onboarding="openOnboardingFromSidebar"
         @open-datasource-settings="openSettingsFromSidebar"
       />
-      <div v-if="!sidebarCollapsed" class="border-t p-4 xl:hidden"><AppearanceSettings /></div>
-      <Button v-if="sidebarCollapsed" size="icon" variant="ghost" class="mx-auto mt-3" aria-label="新建研究" @click="goHome"><Plus /></Button>
-      <Button v-if="sidebarCollapsed" size="icon" variant="ghost" class="mx-auto mt-1" aria-label="搜索研究" @click="openCommand()"><Search /></Button>
+      <Button v-if="sidebarCollapsed" size="icon" variant="ghost" class="mx-auto mt-3" aria-label="新建研究" title="新建研究" @click="goHome"><Plus class="h-4 w-4" /></Button>
+      <Button v-if="sidebarCollapsed" size="icon" variant="ghost" class="mx-auto mt-1" aria-label="搜索研究" title="搜索研究 (⌘K)" @click="openCommand()"><Search class="h-4 w-4" /></Button>
     </aside>
 
     <Sheet
@@ -1123,10 +1568,13 @@ onUnmounted(() => window.removeEventListener("keydown", commandShortcut));
           @open-command="openCommand()"
           @add-symbol="openCommand('watchlist')"
           @remove-symbol="watchlist.remove"
-          @research-symbol="researchSymbol"
+          @research-symbol="openOrResearchSymbol"
+          @new-research-symbol="researchSymbol"
+          @compare-symbol="openCompare"
           @refresh-quotes="watchlist.refreshAll"
           @new-research="goHome"
           @select-session="selectSession"
+          @delete-session="handleDeleteSession"
           @refresh-sessions="bridge.listSessions().catch(() => [])"
           @open-onboarding="openOnboardingFromSidebar"
           @open-datasource-settings="openSettingsFromSidebar"
@@ -1142,14 +1590,14 @@ onUnmounted(() => window.removeEventListener("keydown", commandShortcut));
         data-testid="research-home"
         class="flex-1 overflow-y-auto px-4 py-8 sm:px-8 lg:px-10"
       >
-        <div class="mx-auto flex min-h-full max-w-3xl flex-col justify-center space-y-6">
-          <div class="space-y-3">
-            <p class="text-xs font-semibold tracking-[.13em] text-primary">ANCHOR / 投研工作台</p>
-            <h1 class="research-heading text-3xl font-semibold tracking-tight text-foreground sm:text-4xl lg:text-[42px] lg:leading-tight">
-              想研究哪只标的或市场主题？
+        <div class="mx-auto flex min-h-full max-w-3xl flex-col justify-center space-y-7 py-4">
+          <div class="space-y-2.5 text-center sm:text-left">
+            <p class="text-[11px] font-semibold uppercase tracking-[0.16em] text-primary">ANCHOR · FINANCE RESEARCH</p>
+            <h1 class="research-heading text-3xl font-semibold tracking-tight text-foreground sm:text-4xl lg:text-[40px] lg:leading-[1.15]">
+              深度投研，有据可查
             </h1>
             <p class="max-w-xl text-sm leading-relaxed text-muted-foreground">
-              直接提出研究问题，由本机 AI 引擎查财报、算估值、评估风险，并提供可核查的证据引用。
+              输入美港股公司名或市场主题，自动采集行情与财报、测算估值与回撤风险，每条结论皆可点击溯源。
             </p>
           </div>
 
@@ -1198,7 +1646,7 @@ onUnmounted(() => window.removeEventListener("keydown", commandShortcut));
                   size="sm"
                   variant="outline"
                   class="h-7 shrink-0 text-xs"
-                  @click="onboardingOpen = true"
+                  @click="openSettingsTab('acp')"
                 >
                   <Compass class="h-3 w-3" />
                   本地引擎检测
@@ -1225,7 +1673,7 @@ onUnmounted(() => window.removeEventListener("keydown", commandShortcut));
               {{
                 preflightError
                   ? "本地引擎状态预检异常，可点击右侧重新检测。"
-                  : "建议配置 SEC EDGAR 合规访问标识，以解锁 10-K/10-Q 财报财务明细。"
+                  : "填写联系邮箱即可免费解锁美股 10-K/10-Q 官方财报明细（无需注册账号）。"
               }}
             </span>
             <div class="flex items-center gap-1.5">
@@ -1234,7 +1682,7 @@ onUnmounted(() => window.removeEventListener("keydown", commandShortcut));
                 size="sm"
                 variant="outline"
                 class="h-7 text-xs"
-                @click="onboardingOpen = true"
+                @click="openSettingsTab('acp')"
               >
                 本地引擎检测
               </Button>
@@ -1243,7 +1691,7 @@ onUnmounted(() => window.removeEventListener("keydown", commandShortcut));
                 size="sm"
                 variant="outline"
                 class="h-7 text-xs"
-                @click="settingsOpen = true"
+                @click="openSettingsTab('mcp')"
               >
                 配置数据源
               </Button>
@@ -1259,18 +1707,19 @@ onUnmounted(() => window.removeEventListener("keydown", commandShortcut));
             v-model:ticker="researchTicker"
             :skills="bridge.skills.value"
             :agent-options="agentOptions"
-            :config-label="requiresCatalog ? modelConfigLabel(catalog, modelId, effortId) : undefined"
+            :config-label="hasActiveCatalog ? modelConfigLabel(catalog, modelId, effortId) : undefined"
             :submitting="submittingSession"
             :show-ticker-input="true"
             :error="formError"
             popover-placement="bottom"
             submit-label="开始研究"
-            placeholder="例如：对 AAPL 做一次完整基本面与估值分析，或输入 / 选择 16 个金融研究技能"
-            :disabled="!selectionReady"
+            placeholder="例如：帮我分析英伟达或腾讯的基本面与估值，或输入 / 选择 16 个研究模板"
+            :submit-disabled="!selectionReady"
+            :engine-preparing="catalogBusy"
             @submit="handleCreateSession"
           >
             <template #engine-config>
-              <ModelSelector v-if="requiresCatalog" :catalog="catalog" :model-id="modelId" :effort-id="effortId" :busy="catalogBusy" :error="catalogError || preferenceError" @model="modelId = $event; refreshCatalog()" @effort="effortId = $event; catalogError = ''" @refresh="refreshCatalog" />
+              <ModelSelector v-if="hasActiveCatalog" :catalog="catalog" :model-id="modelId" :effort-id="effortId" :busy="catalogBusy" :error="catalogError || preferenceError" @model="handleSelectAgentModel(activeAgentKey, $event)" @effort="handleSelectAgentEffort(activeAgentKey, $event)" @refresh="refreshCatalog" />
               <button v-if="preferenceError" type="button" class="text-xs text-destructive" @click="savePreference().catch(() => {})">偏好保存失败，点击重试</button>
             </template>
           </ChatComposer>
@@ -1282,7 +1731,7 @@ onUnmounted(() => window.removeEventListener("keydown", commandShortcut));
               :key="example.title"
               type="button"
               :data-testid="`quick-example-${idx}`"
-              class="group flex flex-col items-start gap-1 rounded-lg border bg-card p-4 text-left transition-colors hover:border-primary/30 hover:bg-accent/60"
+              class="group flex flex-col items-start gap-1 rounded-xl border border-border/70 bg-card p-4 text-left shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-all hover:-translate-y-0.5 hover:border-primary/40 hover:shadow-md"
               @click="applyQuickExample(example)"
             >
               <div class="flex w-full items-center justify-between gap-1.5">
@@ -1322,47 +1771,64 @@ onUnmounted(() => window.removeEventListener("keydown", commandShortcut));
       >
         <header
           data-testid="conversation-header"
-          class="flex shrink-0 items-start justify-between gap-2 border-b bg-background/95 px-4 py-3 backdrop-blur sm:items-center sm:gap-3 sm:px-6 print:hidden"
+          class="flex min-h-14 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background/95 px-4 py-2 backdrop-blur sm:h-14 sm:gap-3 sm:px-6 print:hidden"
         >
-          <div class="min-w-0 flex-1 space-y-1">
-            <div class="flex flex-wrap items-center gap-2">
-              <Badge v-if="bridge.activeSession.value.ticker" variant="secondary" class="font-mono">
-                {{ sanitizeDisplayText(bridge.activeSession.value.ticker) }}
-              </Badge>
-              <h1 class="break-words text-base font-semibold tracking-tight text-foreground sm:text-lg">
-                {{ sanitizeDisplayText(bridge.activeSession.value.title) }}
-              </h1>
-            </div>
-
-            <div class="flex flex-wrap items-center gap-2">
+          <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1">
+            <Badge v-if="bridge.activeSession.value.ticker" variant="secondary" class="shrink-0 rounded-md font-mono text-xs font-semibold">
+              {{ sanitizeDisplayText(bridge.activeSession.value.ticker) }}
+            </Badge>
+            <h1 class="min-w-0 truncate text-sm font-semibold tracking-tight text-foreground sm:text-base">
+              {{ sanitizeDisplayText(bridge.activeSession.value.title) }}
+            </h1>
+            <div class="flex flex-wrap items-center gap-1.5">
               <Badge
                 :variant="sessionStatusVariant(bridge.sessionStatus.value)"
                 data-testid="session-status-badge"
-                class="text-xs font-normal"
+                class="rounded-full px-2 py-0 text-[11px] font-normal"
               >
                 {{ sessionStatusLabel(bridge.sessionStatus.value) }} ·
                 {{ bridge.activeSession.value.preferredAgent }}
               </Badge>
-              <Badge variant="outline" data-testid="ws-status-badge" class="text-xs font-normal">
+              <Badge
+                variant="outline"
+                data-testid="ws-status-badge"
+                class="rounded-full text-[11px] font-normal"
+                :class="
+                  bridge.sessionStatus.value !== 'RUNNING' && bridge.wsStatus.value === 'connected'
+                    ? 'border-transparent bg-transparent px-1 text-muted-foreground'
+                    : ''
+                "
+              >
                 {{ wsStatusLabel(bridge.wsStatus.value) }}
               </Badge>
-              <Badge variant="outline" class="text-xs font-normal">
+              <span class="text-[11px] text-muted-foreground">
                 {{ displayTurns.length }} 轮对话
-              </Badge>
+              </span>
             </div>
           </div>
 
-          <div class="flex shrink-0 flex-wrap items-center justify-end gap-2">
-            <Button v-if="activeTicker" variant="ghost" size="icon" class="size-8" :aria-label="watchlist.symbols.value.includes(activeTicker) ? '移除自选' : '加入自选'" :aria-pressed="watchlist.symbols.value.includes(activeTicker)" @click="watchlist.symbols.value.includes(activeTicker) ? watchlist.remove(activeTicker) : watchlist.add(activeTicker)"><Star class="size-4" :class="watchlist.symbols.value.includes(activeTicker) ? 'fill-current text-primary' : ''" /></Button>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <Button
+              v-if="activeTicker"
+              variant="outline"
+              size="sm"
+              class="h-8 gap-1 rounded-full border-border/70 px-2.5 text-xs"
+              :aria-label="watchlist.symbols.value.includes(activeTicker) ? '移除自选' : '加入自选'"
+              :aria-pressed="watchlist.symbols.value.includes(activeTicker)"
+              @click="watchlist.symbols.value.includes(activeTicker) ? watchlist.remove(activeTicker) : watchlist.add(activeTicker)"
+            >
+              <Star class="size-3.5" :class="watchlist.symbols.value.includes(activeTicker) ? 'fill-current text-primary' : 'text-muted-foreground'" />
+              <span class="hidden sm:inline">{{ watchlist.symbols.value.includes(activeTicker) ? '已自选' : '加自选' }}</span>
+            </Button>
             <Button
               variant="ghost"
               size="sm"
               data-testid="header-process-drawer-btn"
-              class="h-8 gap-1.5 text-xs"
+              class="h-8 gap-1.5 rounded-full px-2.5 text-xs text-muted-foreground hover:text-foreground"
               @click="openProcessDrawer()"
             >
               <Terminal class="h-3.5 w-3.5" />
-              <span>Trace</span>
+              <span class="hidden sm:inline">Trace</span>
             </Button>
 
             <Button
@@ -1371,11 +1837,12 @@ onUnmounted(() => window.removeEventListener("keydown", commandShortcut));
               variant="destructive"
               data-testid="header-cancel-session-btn"
               aria-label="停止分析"
-              class="h-8 gap-1 text-xs"
+              :disabled="cancellingSession"
+              class="h-8 gap-1 rounded-full px-3 text-xs"
               @click="handleCancelSession"
             >
-              <Square class="h-3.5 w-3.5" />
-              <span class="hidden sm:inline">停止分析</span>
+              <Square class="h-3 w-3" />
+              <span class="hidden sm:inline">{{ cancellingSession ? "正在停止..." : "停止分析" }}</span>
             </Button>
           </div>
         </header>
@@ -1435,15 +1902,16 @@ onUnmounted(() => window.removeEventListener("keydown", commandShortcut));
                   @click="handleResumeSession(resumeAgentId)"
                 >
                   <ArrowRightLeft class="h-3.5 w-3.5" />
-                  {{ resumeAgentId === bridge.activeSession.value?.preferredAgent ? '按原配置恢复' : `切换至 ${resumeAgentId} 从断点继续` }}
+                  {{ resumeAgentId === bridge.activeSession.value?.preferredAgent ? '重新运行研究' : `切换至 ${resumeAgentId} 从断点继续` }}
                 </Button>
                 <Button
+                  v-if="agentOptions.filter(a => a.available).length > 1"
                   size="sm"
                   variant="outline"
                   data-testid="resume-current-config-btn"
                   :disabled="resumingSession || !selectionReady"
                   @click="handleResumeSession(selectedAgentId, true)"
-                >使用当前输入区配置恢复</Button>
+                >使用当前配置重试</Button>
               </div>
             </div>
 
@@ -1470,10 +1938,31 @@ onUnmounted(() => window.removeEventListener("keydown", commandShortcut));
 
         <div
           data-testid="followup-composer-dock"
-          class="shrink-0 border-t bg-background/95 px-4 py-3 backdrop-blur sm:px-6 print:hidden"
+          class="shrink-0 border-t bg-background/95 px-3 py-2 backdrop-blur sm:px-6 sm:py-3 print:hidden"
         >
           <div class="mx-auto max-w-4xl">
-            <div v-if="canReevaluate" class="mb-1.5 flex justify-end"><Button variant="ghost" size="sm" class="h-7 gap-1 text-xs text-muted-foreground" data-testid="reevaluate-btn" @click="prepareReevaluation"><RefreshCw class="size-3.5" />重新评估</Button></div>
+            <div
+              v-if="suggestedFollowups.length || canReevaluate"
+              class="mb-2 flex flex-wrap items-center justify-between gap-1.5"
+            >
+              <div
+                v-if="suggestedFollowups.length"
+                data-testid="suggested-followups"
+                class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
+              >
+                <button
+                  v-for="(chip, idx) in suggestedFollowups.slice(0, 2)"
+                  :key="idx"
+                  type="button"
+                  :data-testid="'suggested-followup-' + idx"
+                  class="max-w-full truncate rounded-full border border-border/70 bg-muted/40 px-2.5 py-1 text-[11px] text-foreground/85 transition-colors hover:border-primary/40 hover:bg-primary/10 hover:text-primary"
+                  @click="applySuggestedFollowup(chip)"
+                >
+                  {{ chip }}
+                </button>
+              </div>
+              <Button v-if="canReevaluate" variant="ghost" size="sm" class="h-7 shrink-0 gap-1 rounded-full px-2.5 text-xs text-muted-foreground hover:text-foreground" data-testid="reevaluate-btn" @click="prepareReevaluation"><RefreshCw class="size-3.5" />重新评估</Button>
+            </div>
             <ChatComposer ref="followupComposerRef"
               v-model="followupPrompt"
               v-model:skill-id="followupSkillId"
@@ -1481,19 +1970,22 @@ onUnmounted(() => window.removeEventListener("keydown", commandShortcut));
               v-model:agent-id="selectedAgentId"
               :skills="bridge.skills.value"
               :agent-options="agentOptions"
-            :config-label="requiresCatalog ? modelConfigLabel(catalog, modelId, effortId) : undefined"
+              :config-label="hasActiveCatalog ? modelConfigLabel(catalog, modelId, effortId) : undefined"
               :is-running="bridge.sessionStatus.value === 'RUNNING'"
               :submitting="submittingTurn"
+              :cancelling="cancellingSession"
+              :compact="true"
               :error="turnError"
               popover-placement="top"
               submit-label="发送"
-              placeholder="继续追问，或输入 / 选择 16 个金融研究技能（Enter 发送，Shift+Enter 换行）"
+              placeholder="继续追问，或输入 / 选研究模板"
+              :submit-disabled="!selectionReady"
+              :engine-preparing="catalogBusy"
               @submit="handleCreateTurn"
-              :disabled="!selectionReady"
               @cancel="handleCancelSession"
             >
               <template #engine-config>
-                <ModelSelector v-if="requiresCatalog" :catalog="catalog" :model-id="modelId" :effort-id="effortId" :busy="catalogBusy" :error="catalogError || preferenceError" @model="modelId = $event; refreshCatalog()" @effort="effortId = $event; catalogError = ''" @refresh="refreshCatalog" />
+                <ModelSelector v-if="hasActiveCatalog" :catalog="catalog" :model-id="modelId" :effort-id="effortId" :busy="catalogBusy" :error="catalogError || preferenceError" @model="handleSelectAgentModel(activeAgentKey, $event)" @effort="handleSelectAgentEffort(activeAgentKey, $event)" @refresh="refreshCatalog" />
               <button v-if="preferenceError" type="button" class="text-xs text-destructive" @click="savePreference().catch(() => {})">偏好保存失败，点击重试</button>
               </template>
             </ChatComposer>
@@ -1501,8 +1993,14 @@ onUnmounted(() => window.removeEventListener("keydown", commandShortcut));
         </div>
       </div>
     </main>
-    <ResearchContext :environment="envStatus" @open-settings="openSettingsFromSidebar" @open-onboarding="openOnboardingFromSidebar" />
-    <Toaster :theme="theme" position="bottom-right" />
+    <ResearchContext :toc="reportToc" @jump="jumpToTocItem" />
+    <ReportCompareDialog
+      v-model:open="compareOpen"
+      :symbol="compareSymbol"
+      :sessions="compareSessions"
+      :read-session-detail="bridge.readSessionDetail"
+      @select-session="selectSession"
+    />
 
     <Sheet
       v-model:open="processDrawerOpen"
@@ -1534,25 +2032,7 @@ onUnmounted(() => window.removeEventListener("keydown", commandShortcut));
       v-model:open="citationDrawerOpen"
       :citation="selectedCitation"
     />
-
-    <OnboardingWizard
-      v-model:open="onboardingOpen"
-      :preflight="bridge.preflight.value"
-      :loading="bridge.isLoading.value"
-      :error="preflightError"
-      :connection-error="bridge.connectionError.value"
-      @refresh="retryConnection"
-      @open-datasource-settings="openSettingsFromOnboarding"
-      @toggle-engine="toggleEngine"
-    />
-
-    <DataSourceSettings
-      v-model:open="settingsOpen"
-      :datasources="bridge.datasources.value"
-      :saving="savingDatasources"
-      :error="datasourceError"
-      @save="handleSaveDatasources"
-      @refresh="bridge.getDatasources().catch(() => null)"
-    />
   </div>
+
+  <Toaster :theme="theme" position="bottom-right" />
 </template>

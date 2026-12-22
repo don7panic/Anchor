@@ -6,7 +6,7 @@ import {
   SecRateLimiter,
   fetchSecCompanyFacts,
   fetchSecFilings,
-} from "../src/mcp/providers/sec-edgar.js";
+} from "../src/mcp/providers/data-source-error.js";
 import {
   type YahooFinanceClient,
   fetchYahooPriceHistory,
@@ -37,6 +37,149 @@ function makeChartQuotes(count: number, startIso = "2025-01-01") {
 }
 
 describe("providers/yahoo", () => {
+  it("separates adjusted OHLC from provider prices and preserves gaps and session status", async () => {
+    const row = (date: string, close: number | null, adjclose: number | null) => ({
+      date: new Date(date),
+      close,
+      adjclose,
+      open: 100,
+      high: 120,
+      low: 80,
+      volume: 50,
+    });
+    const client: YahooFinanceClient = {
+      quote: vi.fn(),
+      chart: vi.fn().mockResolvedValue({
+        meta: {
+          symbol: "AAPL",
+          currency: "USD",
+          instrumentType: "EQUITY",
+          exchangeTimezoneName: "America/New_York",
+          dataGranularity: "1d",
+          regularMarketTime: new Date("2025-07-09T15:00:00Z"),
+          currentTradingPeriod: {
+            regular: {
+              start: new Date("2025-07-09T13:30:00Z"),
+              end: new Date("2025-07-09T20:00:00Z"),
+            },
+          },
+        },
+        quotes: [
+          row("2025-07-04T00:00:00Z", 100, 50), // July 3 at the exchange, before the holiday
+          row("2025-07-07T13:30:00Z", 50, null),
+          row("2025-07-08T13:30:00Z", null, null),
+          row("2025-07-09T13:30:00Z", 51, 51),
+        ],
+      }),
+    };
+    const options = { client, now: () => new Date("2025-07-09T15:00:00Z") };
+    const history = await fetchYahooPriceHistory("AAPL", options);
+    expect(history.dates).toEqual(["2025-07-03", "2025-07-07", "2025-07-09"]);
+    expect(history.closes).toEqual([100, 50, 51]);
+    expect(history.status).toEqual(["final", "provisional", "incomplete"]);
+    expect(history.adjusted).toMatchObject({
+      dates: ["2025-07-03", "2025-07-07", "2025-07-08"],
+      closes: [50, null, null],
+      opens: [50, null, null],
+      highs: [60, null, null],
+      lows: [40, null, null],
+      coverage: {
+        complete: null,
+        missingAdjustedDates: ["2025-07-07"],
+        missingObservationDates: ["2025-07-08"],
+        excludedDates: ["2025-07-09"],
+        possibleGapDates: ["2025-07-04"],
+      },
+    });
+    const delayed = await fetchYahooPriceHistory("AAPL", {
+      ...options,
+      now: () => new Date("2025-07-09T21:00:00Z"),
+    });
+    expect(delayed.adjusted?.dates).toEqual(history.adjusted?.dates);
+    expect(delayed.status).toEqual(["final", "provisional", "incomplete"]);
+    const chart = await client.chart("AAPL", { period1: "2025-07-01" });
+    const nextMorning = () => new Date("2025-07-10T12:00:00Z");
+    const stale = await fetchYahooPriceHistory("AAPL", { ...options, now: nextMorning });
+    expect(stale.adjusted).toEqual(delayed.adjusted);
+    expect(stale.status).toEqual(delayed.status);
+    const nextPeriod = await fetchYahooPriceHistory("AAPL", {
+      ...options,
+      now: nextMorning,
+      client: {
+        ...client,
+        chart: async () => ({
+          ...chart,
+          meta: {
+            ...chart.meta,
+            currentTradingPeriod: {
+              regular: {
+                start: new Date("2025-07-10T13:30:00Z"),
+                end: new Date("2025-07-10T20:00:00Z"),
+              },
+            },
+          },
+          quotes: [...chart.quotes, row("2025-07-10T13:30:00Z", 52, 52)],
+        }),
+      },
+    });
+    expect(nextPeriod.adjusted?.dates).toEqual(delayed.adjusted?.dates);
+    expect(nextPeriod.adjusted?.coverage.excludedDates).toEqual(["2025-07-09", "2025-07-10"]);
+    expect(nextPeriod.status).toEqual(["final", "provisional", "unknown", "unknown"]);
+    const closed = await fetchYahooPriceHistory("AAPL", {
+      ...options,
+      client: {
+        ...client,
+        chart: async () => ({
+          ...chart,
+          meta: { ...chart.meta, regularMarketTime: new Date("2025-07-09T20:00:00Z") },
+        }),
+      },
+      now: () => new Date("2025-07-09T21:00:00Z"),
+    });
+    expect(closed.adjusted?.status).toEqual(["final", "final", "final", "provisional"]);
+    expect(closed.adjusted?.closes.at(-1)).toBe(51);
+    const futureCutoff = await fetchYahooPriceHistory("AAPL", {
+      ...options,
+      now: () => new Date("2025-07-09T14:59:00Z"),
+    });
+    expect(futureCutoff.adjusted?.dates).toEqual([]);
+    expect(futureCutoff.adjusted?.coverage.excludedDates).toEqual([
+      "2025-07-03",
+      "2025-07-07",
+      "2025-07-08",
+      "2025-07-09",
+    ]);
+  });
+
+  it.each([
+    ["1d", 365],
+    ["5d", 73],
+    ["1wk", 52],
+    ["1mo", 12],
+    ["3mo", 4],
+  ] as const)("uses %s crypto frequency (%s)", async (interval, perYear) => {
+    const client: YahooFinanceClient = {
+      quote: vi.fn(),
+      chart: vi.fn().mockResolvedValue({
+        meta: {
+          symbol: "BTC-USD",
+          instrumentType: "CRYPTOCURRENCY",
+          exchangeTimezoneName: "UTC",
+          currency: "USD",
+        },
+        quotes: makeChartQuotes(2).map((row) => ({ ...row, adjclose: row.close })),
+      }),
+    };
+    const history = await fetchYahooPriceHistory("BTC-USD", {
+      client,
+      interval,
+      now: () => new Date("2025-03-01"),
+    });
+    expect(history.perYear).toBe(perYear);
+    expect(history.adjusted?.perYear).toBe(perYear);
+    expect(history.adjusted?.coverage.complete).toBeNull();
+  });
+
   it("limits symbol search and forwards cancellation to Yahoo market requests", async () => {
     const signal = new AbortController().signal;
     const quotes = [{ symbol: "AAPL", isYahooFinance: true }];
@@ -233,428 +376,5 @@ describe("providers/yahoo", () => {
     await expect(fetchYahooQuote("   ", { client: failingClient })).rejects.toBeInstanceOf(
       DataSourceError,
     );
-  });
-});
-
-describe("providers/sec-edgar", () => {
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
-  it("TC-MCP-05 (1): rejects missing or non-compliant User-Agent before issuing any fetch", async () => {
-    const fetchMock = vi.fn();
-
-    for (const invalidUa of [undefined, "", "   ", "Anchor\r\nInject: 1", "Mozilla/5.0"]) {
-      await expect(
-        fetchSecFilings("AAPL", {
-          userAgent: invalidUa,
-          fetchImpl: fetchMock,
-        }),
-      ).rejects.toMatchObject({
-        name: "DataSourceError",
-        code: "DATA_SOURCE_ERROR",
-        source: "sec-edgar",
-      });
-    }
-
-    await expect(fetchSecFilings("AAPL", { fetchImpl: fetchMock })).rejects.toThrow(
-      /User-Agent|数据源设置/,
-    );
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it("TC-MCP-05 (2): attaches User-Agent header and enforces <= 8 req/s rate limit across 12 concurrent calls", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(Date.now() - 60_000);
-
-    const userAgent = "AnchorResearch ops@example.com";
-    const callTimestamps: number[] = [];
-    const seenUserAgents: string[] = [];
-
-    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-      callTimestamps.push(Date.now());
-      const headers = new Headers(init?.headers);
-      seenUserAgents.push(headers.get("User-Agent") ?? "");
-
-      const url = String(input);
-      if (url.endsWith("company_tickers.json")) {
-        return jsonResponse({
-          "0": { cik_str: 320193, ticker: "AAPL", title: "Apple Inc." },
-        });
-      }
-      return jsonResponse({
-        cik: "0000320193",
-        name: "Apple Inc.",
-        tickers: ["AAPL"],
-        filings: {
-          recent: {
-            accessionNumber: ["0000320193-25-000001"],
-            filingDate: ["2025-11-01"],
-            reportDate: ["2025-09-27"],
-            form: ["10-K"],
-            primaryDocument: ["aapl-20250927.htm"],
-            primaryDocDescription: ["10-K"],
-          },
-        },
-      });
-    });
-
-    // Trigger 12 concurrent sec_filings requests within 50ms
-    const pending = Array.from(
-      { length: 12 },
-      (_, idx) =>
-        new Promise<Awaited<ReturnType<typeof fetchSecFilings>>>((resolve, reject) => {
-          setTimeout(() => {
-            fetchSecFilings("AAPL", {
-              userAgent,
-              fetchImpl: fetchMock,
-            }).then(resolve, reject);
-          }, idx * 4);
-        }),
-    );
-
-    // Advance virtual clock smoothly so rate limiter drains all 12 calls
-    for (let step = 0; step < 30; step++) {
-      await vi.advanceTimersByTimeAsync(100);
-    }
-
-    const results = await Promise.all(pending);
-    expect(results).toHaveLength(12);
-    // 1 company_tickers.json (deduped + cached) + 12 submissions calls = 13 fetches
-    expect(fetchMock).toHaveBeenCalledTimes(13);
-    expect(seenUserAgents.every((ua) => ua === userAgent)).toBe(true);
-
-    // Assert every continuous 1000ms window contains at most 8 outbound fetch calls
-    for (const start of callTimestamps) {
-      const inWindow = callTimestamps.filter((ts) => ts >= start && ts <= start + 1000);
-      expect(inWindow.length).toBeLessThanOrEqual(8);
-    }
-  });
-
-  it("enforces <= 8 req/s with injected virtual clock on SecRateLimiter", async () => {
-    let virtualNow = 10_000;
-    const limiter = new SecRateLimiter({
-      maxPerWindow: 8,
-      windowMs: 1000,
-      now: () => virtualNow,
-      sleep: async (ms) => {
-        virtualNow += ms;
-      },
-    });
-
-    const stamps: number[] = [];
-    await Promise.all(
-      Array.from({ length: 20 }, async () => {
-        await limiter.acquire();
-        stamps.push(virtualNow);
-      }),
-    );
-
-    expect(stamps).toHaveLength(20);
-    for (const start of stamps) {
-      const windowEnd = start + 1000;
-      const count = stamps.filter((t) => t >= start && t <= windowEnd).length;
-      expect(count).toBeLessThanOrEqual(8);
-    }
-  });
-
-  it("resolves ticker to CIK with in-memory cache and parses companyfacts + filings", async () => {
-    const userAgent = "AnchorResearch ops@example.com";
-    const tickerCache = new Map();
-    const limiter = new SecRateLimiter({
-      maxPerWindow: 8,
-      windowMs: 1000,
-      now: () => 0,
-      sleep: async () => {},
-    });
-
-    const fetchMock = vi.fn(async (input: string | URL | Request) => {
-      const url = String(input);
-      if (url === "https://www.sec.gov/files/company_tickers.json") {
-        return jsonResponse({
-          "0": { cik_str: 320193, ticker: "AAPL", title: "Apple Inc." },
-        });
-      }
-      if (url === "https://data.sec.gov/api/xbrl/companyfacts/CIK0000320193.json") {
-        return jsonResponse({
-          cik: 320193,
-          entityName: "Apple Inc.",
-          facts: {
-            "us-gaap": {
-              RevenueFromContractWithCustomerExcludingAssessedTax: {
-                label: "Revenue",
-                units: {
-                  USD: [
-                    {
-                      start: "2024-09-29",
-                      end: "2024-12-28",
-                      val: 124_300_000_000,
-                      accn: "0000320193-25-000008",
-                      fy: 2025,
-                      fp: "Q1",
-                      form: "10-Q",
-                      filed: "2025-01-31",
-                    },
-                    {
-                      start: "2023-10-01",
-                      end: "2024-09-28",
-                      val: 391_035_000_000,
-                      accn: "0000320193-24-000123",
-                      fy: 2024,
-                      fp: "FY",
-                      form: "10-K",
-                      filed: "2024-11-01",
-                    },
-                  ],
-                },
-              },
-              NetIncomeLoss: {
-                label: "Net Income",
-                units: {
-                  USD: [
-                    {
-                      end: "2024-09-28",
-                      val: 93_736_000_000,
-                      accn: "0000320193-24-000123",
-                      fy: 2024,
-                      fp: "FY",
-                      form: "10-K",
-                      filed: "2024-11-01",
-                    },
-                  ],
-                },
-              },
-              NetCashProvidedByUsedInOperatingActivities: {
-                label: "Operating Cash Flow",
-                units: {
-                  USD: [
-                    {
-                      end: "2024-09-28",
-                      val: 118_254_000_000,
-                      accn: "0000320193-24-000123",
-                      fy: 2024,
-                      fp: "FY",
-                      form: "10-K",
-                      filed: "2024-11-01",
-                    },
-                  ],
-                },
-              },
-              PaymentsToAcquirePropertyPlantAndEquipment: {
-                label: "CapEx",
-                units: {
-                  USD: [
-                    {
-                      end: "2024-09-28",
-                      val: 9_447_000_000,
-                      accn: "0000320193-24-000123",
-                      fy: 2024,
-                      fp: "FY",
-                      form: "10-K",
-                      filed: "2024-11-01",
-                    },
-                  ],
-                },
-              },
-              LongTermDebt: {
-                label: "Total Long-Term Debt",
-                units: {
-                  USD: [
-                    {
-                      end: "2024-12-28",
-                      val: 96_800_000_000,
-                      accn: "0000320193-25-000008",
-                      fy: 2025,
-                      fp: "Q1",
-                      form: "10-Q",
-                      filed: "2025-01-31",
-                    },
-                  ],
-                },
-              },
-              CashAndCashEquivalentsAtCarryingValue: {
-                label: "Cash",
-                units: {
-                  USD: [
-                    {
-                      end: "2024-12-28",
-                      val: 30_299_000_000,
-                      accn: "0000320193-25-000008",
-                      fy: 2025,
-                      fp: "Q1",
-                      form: "10-Q",
-                      filed: "2025-01-31",
-                    },
-                  ],
-                },
-              },
-            },
-          },
-        });
-      }
-      if (url === "https://data.sec.gov/submissions/CIK0000320193.json") {
-        return jsonResponse({
-          cik: "0000320193",
-          name: "Apple Inc.",
-          tickers: ["AAPL"],
-          filings: {
-            recent: {
-              accessionNumber: [
-                "0000320193-25-000010",
-                "0000320193-25-000008",
-                "0000320193-24-000123",
-                "0000320193-24-000100",
-              ],
-              filingDate: ["2025-02-10", "2025-01-31", "2024-11-01", "2024-10-15"],
-              reportDate: ["2025-02-10", "2024-12-28", "2024-09-28", "2024-10-15"],
-              form: ["4", "10-Q", "10-K", "8-K"],
-              primaryDocument: ["form4.xml", "aapl-20241228.htm", "aapl-20240928.htm", ""],
-              primaryDocDescription: ["4", "10-Q", "10-K", "8-K"],
-            },
-          },
-        });
-      }
-      return jsonResponse({}, 404);
-    });
-
-    const facts = await fetchSecCompanyFacts("aapl", {
-      userAgent,
-      fetchImpl: fetchMock,
-      rateLimiter: limiter,
-      tickerCache,
-    });
-
-    expect(facts.cik).toBe("0000320193");
-    expect(facts.ticker).toBe("AAPL");
-    expect(facts.entityName).toBe("Apple Inc.");
-    expect(facts.sourceUrl).toBe("https://www.sec.gov/edgar/browse/?CIK=0000320193");
-    expect(facts.apiUrl).toBe("https://data.sec.gov/api/xbrl/companyfacts/CIK0000320193.json");
-    // Annual 10-K preferred over 10-Q for flow metric (revenue)
-    expect(facts.metrics.revenue?.value).toBe(391_035_000_000);
-    expect(facts.metrics.revenue?.form).toBe("10-K");
-    expect(facts.metrics.revenue?.sourceUrl).toBe(
-      "https://www.sec.gov/Archives/edgar/data/320193/000032019324000123/0000320193-24-000123-index.htm",
-    );
-    expect(facts.metrics.netIncome?.value).toBe(93_736_000_000);
-    expect(facts.metrics.operatingCashFlow?.value).toBe(118_254_000_000);
-    expect(facts.metrics.capex?.value).toBe(9_447_000_000);
-    expect(facts.metrics.totalDebt?.value).toBe(96_800_000_000);
-    expect(facts.metrics.cash?.value).toBe(30_299_000_000);
-
-    // Second call uses in-memory ticker cache (no second company_tickers.json fetch)
-    const filings = await fetchSecFilings("AAPL", {
-      userAgent,
-      fetchImpl: fetchMock,
-      rateLimiter: limiter,
-      tickerCache,
-      limit: 5,
-    });
-
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-    expect(filings.filings).toHaveLength(3); // Form 4 filtered out
-    expect(filings.filings[0]).toEqual({
-      accessionNumber: "0000320193-25-000008",
-      form: "10-Q",
-      filingDate: "2025-01-31",
-      reportDate: "2024-12-28",
-      primaryDocument: "aapl-20241228.htm",
-      description: "10-Q",
-      url: "https://www.sec.gov/Archives/edgar/data/320193/000032019325000008/aapl-20241228.htm",
-    });
-    expect(filings.filings[2]?.url).toBe(
-      "https://www.sec.gov/Archives/edgar/data/320193/000032019324000100/0000320193-24-000100-index.htm",
-    );
-
-    // Direct CIK bypasses company_tickers.json even with empty cache
-    const directMock = vi.fn().mockResolvedValue(
-      jsonResponse({
-        cik: "0000320193",
-        name: "Apple Inc.",
-        tickers: ["AAPL"],
-        filings: { recent: { accessionNumber: [], filingDate: [], form: [] } },
-      }),
-    );
-    const directRes = await fetchSecFilings("320193", {
-      userAgent,
-      fetchImpl: directMock,
-      rateLimiter: limiter,
-    });
-    expect(directRes.cik).toBe("0000320193");
-    expect(directMock).toHaveBeenCalledTimes(1);
-    expect(directMock).toHaveBeenCalledWith(
-      "https://data.sec.gov/submissions/CIK0000320193.json",
-      expect.any(Object),
-    );
-  });
-
-  it("normalizes HTTP 429, 500, 403, unknown ticker, and network errors to DataSourceError", async () => {
-    const userAgent = "AnchorResearch ops@example.com";
-    const limiter = new SecRateLimiter({
-      maxPerWindow: 100,
-      windowMs: 1000,
-      now: () => 0,
-      sleep: async () => {},
-    });
-
-    const fetch429 = vi.fn().mockResolvedValue(jsonResponse({ error: "rate limit" }, 429));
-    await expect(
-      fetchSecFilings("0000320193", { userAgent, fetchImpl: fetch429, rateLimiter: limiter }),
-    ).rejects.toMatchObject({
-      name: "DataSourceError",
-      code: "DATA_SOURCE_ERROR",
-      source: "sec-edgar",
-      status: 429,
-    });
-
-    const fetch500 = vi.fn().mockResolvedValue(jsonResponse({ error: "internal" }, 500));
-    await expect(
-      fetchSecCompanyFacts("0000320193", { userAgent, fetchImpl: fetch500, rateLimiter: limiter }),
-    ).rejects.toMatchObject({
-      name: "DataSourceError",
-      code: "DATA_SOURCE_ERROR",
-      source: "sec-edgar",
-      status: 500,
-    });
-
-    const fetch403 = vi.fn().mockResolvedValue(jsonResponse({ error: "forbidden" }, 403));
-    await expect(
-      fetchSecFilings("0000320193", { userAgent, fetchImpl: fetch403, rateLimiter: limiter }),
-    ).rejects.toMatchObject({
-      name: "DataSourceError",
-      code: "DATA_SOURCE_ERROR",
-      source: "sec-edgar",
-      status: 403,
-    });
-
-    const fetchUnknownTicker = vi.fn().mockResolvedValue(
-      jsonResponse({
-        "0": { cik_str: 320193, ticker: "AAPL", title: "Apple Inc." },
-      }),
-    );
-    await expect(
-      fetchSecFilings("NOPE", {
-        userAgent,
-        fetchImpl: fetchUnknownTicker,
-        rateLimiter: limiter,
-      }),
-    ).rejects.toMatchObject({
-      name: "DataSourceError",
-      code: "DATA_SOURCE_ERROR",
-      source: "sec-edgar",
-      status: 404,
-    });
-
-    const fetchNetworkErr = vi.fn().mockRejectedValue(new Error("ECONNRESET"));
-    await expect(
-      fetchSecCompanyFacts("0000320193", {
-        userAgent,
-        fetchImpl: fetchNetworkErr,
-        rateLimiter: limiter,
-      }),
-    ).rejects.toMatchObject({
-      name: "DataSourceError",
-      code: "DATA_SOURCE_ERROR",
-      source: "sec-edgar",
-    });
   });
 });

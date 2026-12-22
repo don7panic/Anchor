@@ -7,8 +7,18 @@ import { sanitizeDisplayText } from "@/utils/export-report";
 import { formatDateTime } from "@/utils/format";
 import type { ResearchSession, SessionStatus } from "@anchor/shared";
 import dayjs from "dayjs";
-import { Anchor, Cpu, Plus, RefreshCw, Search, Settings2 } from "lucide-vue-next";
-import { computed } from "vue";
+import {
+  Anchor,
+  Database,
+  GitCompareArrows,
+  PanelLeftClose,
+  Plus,
+  RefreshCw,
+  Search,
+  Settings,
+  Trash2,
+} from "lucide-vue-next";
+import { computed, ref } from "vue";
 
 interface EnvStatusSummary {
   tone: "ok" | "warn" | "error";
@@ -23,6 +33,7 @@ interface Props {
   testIdPrefix?: string;
   watchlist?: readonly WatchlistItem[];
   historyGrouping?: "time" | "symbol";
+  collapsible?: boolean;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -30,21 +41,37 @@ const props = withDefaults(defineProps<Props>(), {
   testIdPrefix: "",
   watchlist: () => [],
   historyGrouping: "time",
+  collapsible: false,
 });
 
 const emit = defineEmits<{
+  toggleCollapse: [];
   newResearch: [];
   openCommand: [];
   addSymbol: [];
   removeSymbol: [symbol: string];
   researchSymbol: [symbol: string];
+  newResearchSymbol: [symbol: string];
+  compareSymbol: [symbol: string];
   refreshQuotes: [];
   updateHistoryGrouping: [grouping: "time" | "symbol"];
   selectSession: [id: string];
+  deleteSession: [id: string];
   refreshSessions: [];
   openOnboarding: [];
   openDatasourceSettings: [];
 }>();
+
+const confirmingDeleteId = ref<string | null>(null);
+
+function requestDelete(id: string): void {
+  if (confirmingDeleteId.value === id) {
+    confirmingDeleteId.value = null;
+    emit("deleteSession", id);
+    return;
+  }
+  confirmingDeleteId.value = id;
+}
 
 const grouped = computed(() => {
   const groups = new Map<string, ResearchSession[]>();
@@ -123,145 +150,235 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
 
 <template>
   <div class="flex min-h-0 flex-1 flex-col">
-    <div class="shrink-0 space-y-2 border-b px-3 pb-3 pt-2">
-      <div class="flex items-center gap-2.5">
+    <div class="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3">
+      <div class="flex min-w-0 items-center gap-2.5 px-1">
         <div
-          class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground"
+          class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-sm"
         >
-          <Anchor class="h-4 w-4" />
+          <Anchor class="h-3.5 w-3.5" />
         </div>
         <div class="min-w-0">
-          <p class="text-xl font-semibold tracking-tight text-foreground">Anchor</p>
-          <p class="truncate text-[11px] text-muted-foreground">金融研究工作台</p>
+          <p class="truncate text-sm font-semibold leading-tight tracking-tight text-foreground">Anchor</p>
+          <p class="truncate text-[9px] font-medium tracking-wider text-muted-foreground">FINANCE RESEARCH</p>
         </div>
       </div>
 
       <Button
+        v-if="collapsible"
+        variant="ghost"
+        size="icon"
+        class="h-8 w-8 shrink-0 text-muted-foreground hover:text-foreground"
+        data-testid="sidebar-collapse"
+        aria-label="收起导航"
+        title="收起导航"
+        @click="emit('toggleCollapse')"
+      >
+        <PanelLeftClose class="h-4 w-4" />
+      </Button>
+    </div>
+
+    <div class="shrink-0 space-y-1.5 border-b border-border/60 px-3 py-2.5">
+      <Button
         size="sm"
-        class="h-10 w-full justify-start gap-2"
+        class="h-9 w-full justify-start gap-2 rounded-lg text-xs font-medium shadow-sm"
         :data-testid="testId('new-research-btn')"
         @click="emit('newResearch')"
       >
-        <Plus class="h-4 w-4" />
+        <Plus class="h-3.5 w-3.5" />
         <span>新建研究</span>
       </Button>
-      <Button variant="outline" class="h-9 w-full justify-start gap-2 text-xs" :data-testid="testId('command-open')" @click="emit('openCommand')">
-        <Search class="size-4 text-muted-foreground" /><span>搜索研究</span><kbd class="ml-auto rounded border px-1 text-[10px] text-muted-foreground">⌘ / Ctrl K</kbd>
+      <Button
+        variant="outline"
+        class="h-8 w-full justify-start gap-2 rounded-lg border-border/70 bg-background/80 text-xs text-muted-foreground hover:text-foreground"
+        :data-testid="testId('command-open')"
+        @click="emit('openCommand')"
+      >
+        <Search class="size-3.5" />
+        <span>搜索标的与研报</span>
+        <kbd class="ml-auto rounded border border-border/70 bg-muted/60 px-1 py-0.5 font-mono text-[9px]">⌘K</kbd>
       </Button>
     </div>
 
     <div class="min-h-0 flex-1 overflow-y-auto">
-    <WatchlistPanel :items="watchlist" :test-id-prefix="testIdPrefix" @add="emit('addSymbol')" @remove="emit('removeSymbol', $event)" @research="emit('researchSymbol', $event)" @refresh="emit('refreshQuotes')" />
-    <div class="px-3 py-3">
-      <div class="mb-2 flex items-center justify-between px-1.5">
-        <span class="text-xs font-semibold tracking-wide text-muted-foreground">历史研究</span>
-        <button
-          type="button"
-          :data-testid="testId('refresh-sessions-btn')"
-          title="刷新历史研究列表"
-          class="rounded p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-          @click="emit('refreshSessions')"
-        >
-          <RefreshCw class="h-3.5 w-3.5" />
-        </button>
-      </div>
+      <WatchlistPanel
+        :items="watchlist"
+        :test-id-prefix="testIdPrefix"
+        @add="emit('addSymbol')"
+        @remove="emit('removeSymbol', $event)"
+        @research="emit('researchSymbol', $event)"
+        @new-research="emit('newResearchSymbol', $event)"
+        @refresh="emit('refreshQuotes')"
+      />
 
-      <div role="group" aria-label="历史分组方式" class="mb-2 flex gap-1 rounded-md border bg-background p-0.5">
-        <button v-for="group in (['time', 'symbol'] as const)" :key="group" type="button" class="flex-1 rounded px-1 py-1 text-[11px]" :class="historyGrouping === group ? 'bg-muted font-semibold text-foreground' : 'text-muted-foreground hover:text-foreground'" :aria-pressed="historyGrouping === group" :data-testid="testId('history-group-' + group)" @click="emit('updateHistoryGrouping', group)">{{ group === 'time' ? '按时间' : '按标的' }}</button>
-      </div>
-      <div
-        :data-testid="testId('session-list')"
-        class="space-y-2 pr-0.5"
-      >
-        <p
-          v-if="sessions.length === 0"
-          :data-testid="testId('session-list-empty')"
-          class="px-2 py-4 text-xs text-muted-foreground/80"
-        >
-          暂无历史研究会话
-        </p>
-
-        <section v-for="group in grouped" :key="group.label" class="space-y-0.5">
-        <h3 class="truncate px-2 py-1 text-[10px] font-medium text-muted-foreground">{{ sanitizeDisplayText(group.label) }}</h3>
-        <button
-          v-for="item in group.items"
-          :key="item.id"
-          type="button"
-          :data-testid="testId(`session-item-${item.id}`)"
-          class="group flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors"
-          :class="
-            activeSessionId === item.id
-              ? 'bg-card text-primary ring-1 ring-border'
-              : 'text-foreground/80 hover:bg-background/70 hover:text-foreground'
-          "
-          @click="emit('selectSession', item.id)"
-        >
-          <span
-            class="mt-1.5 h-2 w-2 shrink-0 rounded-full"
-            :class="statusDotClass(item.status)"
-          />
-          <div class="min-w-0 flex-1 space-y-0.5">
-            <div class="flex items-center justify-between gap-1.5">
-              <span class="truncate text-xs font-medium leading-snug">
-                {{ sanitizeDisplayText(item.title) || item.id }}
-              </span>
-              <Badge
-                v-if="item.ticker"
-                variant="secondary"
-                class="shrink-0 px-1 py-0 font-mono text-[10px] font-semibold"
+      <div class="px-3 py-2.5">
+        <div class="mb-2 flex items-center justify-between px-1.5">
+          <span class="text-[11px] font-semibold tracking-wide text-muted-foreground">研究记录</span>
+          <div class="flex items-center gap-1">
+            <div role="group" aria-label="历史分组方式" class="inline-flex rounded-md border border-border/70 bg-background p-0.5">
+              <button
+                v-for="group in (['time', 'symbol'] as const)"
+                :key="group"
+                type="button"
+                class="rounded px-1.5 py-0.5 text-[10px] transition-colors"
+                :class="historyGrouping === group ? 'bg-muted font-semibold text-foreground' : 'text-muted-foreground hover:text-foreground'"
+                :aria-pressed="historyGrouping === group"
+                :data-testid="testId('history-group-' + group)"
+                @click="emit('updateHistoryGrouping', group)"
               >
-                {{ sanitizeDisplayText(item.ticker) }}
-              </Badge>
+                {{ group === 'time' ? '按时间' : '按标的' }}
+              </button>
             </div>
-            <div class="flex items-center justify-between gap-1 text-[11px] text-muted-foreground">
-              <span class="truncate">
-                {{ statusShortLabel(item.status) }} · {{ sanitizeDisplayText(item.preferredAgent) }}
-              </span>
-              <span class="shrink-0 font-mono text-[10px]">
-                <template v-if="activeSessionId === item.id && activeTurnCount !== null && activeTurnCount > 0">
-                  {{ activeTurnCount }} 轮 ·
-                </template>
-                {{ formatDateTime(item.updatedAt, "MM/DD HH:mm") }}
-              </span>
-            </div>
+            <button
+              type="button"
+              :data-testid="testId('refresh-sessions-btn')"
+              title="刷新历史研究列表"
+              class="rounded p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              @click="emit('refreshSessions')"
+            >
+              <RefreshCw class="h-3 w-3" />
+            </button>
           </div>
-        </button>
-        </section>
+        </div>
+
+        <div :data-testid="testId('session-list')" class="space-y-2.5">
+          <p
+            v-if="sessions.length === 0"
+            :data-testid="testId('session-list-empty')"
+            class="px-2 py-4 text-xs text-muted-foreground"
+          >
+            暂无历史研究会话
+          </p>
+
+          <section v-for="group in grouped" :key="group.label" class="space-y-0.5">
+            <div class="flex items-center justify-between gap-1 px-1.5 py-0.5">
+              <h3 class="truncate text-[10px] font-medium text-muted-foreground">
+                {{ sanitizeDisplayText(group.label) }}
+              </h3>
+              <button
+                v-if="historyGrouping === 'symbol' && group.label !== '主题 / 组合研究' && group.items.filter(s => s.status === 'COMPLETED').length >= 2"
+                type="button"
+                :data-testid="'compare-symbol-' + group.label"
+                class="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-primary hover:bg-primary/10"
+                @click="emit('compareSymbol', group.label)"
+              >
+                <GitCompareArrows class="h-3 w-3" />
+                <span>对比</span>
+              </button>
+            </div>
+
+            <div
+              v-for="item in group.items"
+              :key="item.id"
+              class="group relative flex items-center rounded-lg transition-colors"
+              :class="
+                activeSessionId === item.id
+                  ? 'bg-card text-foreground shadow-sm ring-1 ring-border/70'
+                  : 'text-foreground/80 hover:bg-muted/70 hover:text-foreground'
+              "
+            >
+              <button
+                type="button"
+                :data-testid="testId(`session-item-${item.id}`)"
+                class="flex min-w-0 flex-1 items-start gap-2 rounded-lg px-2 py-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                @click="confirmingDeleteId = null; emit('selectSession', item.id)"
+              >
+                <span
+                  class="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full"
+                  :class="statusDotClass(item.status)"
+                />
+                <div class="min-w-0 flex-1 space-y-0.5">
+                  <div class="flex items-center justify-between gap-1.5">
+                    <span
+                      class="truncate text-xs font-medium leading-snug"
+                      :class="activeSessionId === item.id ? 'text-primary' : ''"
+                    >
+                      {{ sanitizeDisplayText(item.title) || item.id }}
+                    </span>
+                    <Badge
+                      v-if="item.ticker"
+                      variant="secondary"
+                      class="shrink-0 px-1 py-0 font-mono text-[9px] font-semibold"
+                    >
+                      {{ sanitizeDisplayText(item.ticker) }}
+                    </Badge>
+                  </div>
+                  <div class="flex items-center justify-between gap-1 text-[10px] text-muted-foreground">
+                    <span class="truncate">
+                      {{ statusShortLabel(item.status) }}
+                    </span>
+                    <span class="shrink-0 font-mono">
+                      <template v-if="activeSessionId === item.id && activeTurnCount !== null && activeTurnCount > 0">
+                        {{ activeTurnCount }} 轮 ·
+                      </template>
+                      {{ formatDateTime(item.updatedAt, "MM/DD HH:mm") }}
+                    </span>
+                  </div>
+                </div>
+              </button>
+
+              <div
+                class="flex shrink-0 items-center pr-1.5"
+                :class="confirmingDeleteId === item.id ? 'opacity-100' : 'opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100'"
+              >
+                <button
+                  v-if="confirmingDeleteId === item.id"
+                  type="button"
+                  :data-testid="testId(`confirm-delete-session-${item.id}`)"
+                  class="rounded bg-destructive px-1.5 py-0.5 text-[10px] font-medium text-destructive-foreground hover:bg-destructive/90"
+                  @click.stop="requestDelete(item.id)"
+                  @blur="confirmingDeleteId = null"
+                >
+                  确认删除
+                </button>
+                <button
+                  v-else
+                  type="button"
+                  :data-testid="testId(`delete-session-${item.id}`)"
+                  :aria-label="'删除研究 ' + sanitizeDisplayText(item.title)"
+                  title="删除会话"
+                  class="rounded p-1 text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
+                  @click.stop="requestDelete(item.id)"
+                >
+                  <Trash2 class="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          </section>
+        </div>
       </div>
     </div>
-    </div>
 
-    <div class="shrink-0 space-y-1.5 border-t p-3">
+    <div class="shrink-0 border-t border-border/60 p-2.5">
       <div
         :data-testid="testId('env-status-pill')"
-        class="flex items-center justify-between gap-1.5 rounded-md border bg-card px-2.5 py-2"
+        class="flex items-center gap-1"
       >
         <button
           type="button"
           :data-testid="testId('open-onboarding-btn')"
-          title="本地引擎检测"
-          class="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-0.5 text-left transition-colors hover:bg-muted/60"
+          title="打开工作台设置（ACP 引擎 / MCP 数据源 / 外观）"
+          class="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-foreground/90 transition-colors hover:bg-muted/80"
           @click="emit('openOnboarding')"
         >
+          <Settings class="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          <span class="truncate">设置</span>
           <span
-            class="h-2 w-2 shrink-0 rounded-full"
-            :class="envDotClass(envStatus.tone)"
-          />
-          <Cpu class="h-3 w-3 shrink-0 text-muted-foreground" />
-          <span class="truncate text-xs font-medium text-foreground">
-            {{ envStatus.label }}
+            class="ml-auto flex shrink-0 items-center gap-1.5 text-[10px] text-muted-foreground"
+          >
+            <span class="h-1.5 w-1.5 rounded-full" :class="envDotClass(envStatus.tone)" />
+            <span class="max-w-[78px] truncate">{{ envStatus.label }}</span>
           </span>
         </button>
 
         <button
           type="button"
           :data-testid="testId('open-datasource-settings-btn')"
-          title="数据源设置"
-          class="inline-flex shrink-0 items-center gap-1 rounded-md border border-transparent px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border hover:bg-muted hover:text-foreground"
+          aria-label="数据源设置"
+          title="数据源设置 (MCP)"
+          class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground"
           @click="emit('openDatasourceSettings')"
         >
-          <Settings2 class="h-3.5 w-3.5" />
-          <span>数据源设置</span>
+          <Database class="h-3.5 w-3.5" />
         </button>
       </div>
     </div>

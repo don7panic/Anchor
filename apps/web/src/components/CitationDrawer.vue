@@ -2,7 +2,8 @@
 import Badge from "@/components/ui/Badge.vue";
 import Sheet from "@/components/ui/Sheet.vue";
 import { sanitizeDisplayText, sanitizeUrl } from "@/utils/export-report";
-import { formatNumber, isDateOnly, isFiniteNumber } from "@/utils/format";
+import { humanizePayloadField } from "@/utils/finance-glossary";
+import { formatDateTime, formatNumber, isDateOnly, isFiniteNumber } from "@/utils/format";
 import type { CitationSource, EvidenceRecord } from "@anchor/shared";
 import { CalendarClock, Database, ExternalLink, ShieldAlert } from "lucide-vue-next";
 import { computed } from "vue";
@@ -38,7 +39,7 @@ const safeSource = computed(() =>
   props.citation ? sanitizeDisplayText(props.citation.source) : "",
 );
 
-const safeAsOf = computed(() => (props.citation ? sanitizeDisplayText(props.citation.asOf) : ""));
+const safeAsOf = computed(() => (props.citation ? formatDateTime(props.citation.asOf) : ""));
 
 const safeSummary = computed(() =>
   props.citation ? sanitizeDisplayText(props.citation.summary) : "",
@@ -58,12 +59,23 @@ const hasRejectedUrl = computed(() => {
 });
 
 const details = computed(() => {
-  const rows: { key: string; value: string; exact?: string }[] = [];
+  const rows: { key: string; label: string; value: string; exact?: string }[] = [];
+  const rawObj =
+    props.citation &&
+    "rawPayload" in props.citation &&
+    props.citation.rawPayload &&
+    typeof props.citation.rawPayload === "object"
+      ? (props.citation.rawPayload as Record<string, unknown>)
+      : null;
+  const currency = typeof rawObj?.currency === "string" ? rawObj.currency : undefined;
   function visit(value: unknown, key: string): void {
     if (rows.length >= 100) return;
-    if (typeof value === "number" || typeof value === "string")
-      rows.push({ key, value: String(value) });
-    else if (Array.isArray(value)) {
+    if (typeof value === "number" || typeof value === "string") {
+      const formatted = humanizePayloadField(key, value, currency);
+      if (!formatted.hidden) {
+        rows.push({ key, label: formatted.label, value: formatted.value });
+      }
+    } else if (Array.isArray(value)) {
       for (const [index, item] of value.entries()) visit(item, `${key}[${index}]`);
     } else if (value && typeof value === "object") {
       for (const [field, item] of Object.entries(value))
@@ -95,10 +107,15 @@ const details = computed(() => {
               continue;
             rows.push({
               key: line.column,
+              label: line.column,
               value: formatNumber(line.latest.value),
               exact: String(line.latest.value),
             });
-            rows.push({ key: `${line.column} 观测日期`, value: line.latest.date });
+            rows.push({
+              key: `${line.column} 观测日期`,
+              label: `${line.column} 观测日期`,
+              value: line.latest.date,
+            });
           }
         }
       }
@@ -161,10 +178,11 @@ const kindLabel = computed(() => {
         <div class="space-y-0.5">
           <dt class="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
             <CalendarClock class="h-3.5 w-3.5" />
-            <span>拉取时间 (asOf)</span>
+            <span>数据截止时间</span>
           </dt>
           <dd data-testid="citation-as-of" class="font-mono text-xs text-foreground">
-            {{ safeAsOf || "未记录" }}
+            <span>{{ safeAsOf || "未记录" }}</span>
+            <span v-if="citation.asOf && safeAsOf !== citation.asOf" class="ml-1.5 text-[10px] text-muted-foreground">({{ sanitizeDisplayText(citation.asOf) }})</span>
           </dd>
         </div>
       </dl>
@@ -180,10 +198,10 @@ const kindLabel = computed(() => {
       </div>
 
       <details class="rounded-md border p-3 text-sm" open>
-        <summary class="cursor-pointer font-medium">冻结数值（安全投影）</summary>
+        <summary class="cursor-pointer font-medium">关键冻结数值</summary>
         <dl v-if="details.length" data-testid="citation-values" class="mt-2 space-y-1">
           <div v-for="row in details" :key="row.key" class="flex flex-wrap justify-between gap-2 border-b py-1 break-all">
-            <dt>{{ row.key }}</dt><dd class="font-mono" :title="row.exact">{{ row.value }}</dd>
+            <dt class="text-muted-foreground" :title="row.key">{{ row.label }}</dt><dd class="font-mono font-medium tabular-nums" :title="row.exact">{{ row.value }}</dd>
           </div>
         </dl>
         <p v-else class="text-muted-foreground">此来源无可安全展示的结构化数值。</p>

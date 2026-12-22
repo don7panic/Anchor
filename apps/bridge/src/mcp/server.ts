@@ -6,11 +6,17 @@ import {
   createServer,
 } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { EvidenceRecord, NormalizedErrorCode, SpecialistRole } from "@anchor/shared";
+import type {
+  EvidenceRecord,
+  NormalizedErrorCode,
+  SpecialistRole,
+  ToolErrorCode,
+} from "@anchor/shared";
+import { marketSearchQuerySchema, marketSymbolSchema } from "@anchor/shared";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { SPECIALIST_ROLES, isSpecialistRole } from "../agents/specialists.js";
+import { SPECIALIST_ROLES, getSpecialist, isSpecialistRole } from "../agents/specialists.js";
 import type { AnchorRepository } from "../db/repository.js";
 import { SkillNotFoundError, listSkillCatalog, loadCatalogSkill } from "../skills/loader.js";
 import {
@@ -20,16 +26,46 @@ import {
   executeQuantTool,
   isQuantToolName,
 } from "./compute-tools.js";
-import { type PassthroughMcpProxy, ToolNotAllowedError } from "./passthrough-proxy.js";
+import type { LongportLifecycle } from "./longport-lifecycle.js";
 import {
-  DataSourceError,
-  type SecCompanyFactsResult,
-  type SecFilingsOptions,
-  type SecFilingsResult,
-  type SecRequestOptions,
-  fetchSecCompanyFacts,
-  fetchSecFilings,
-} from "./providers/sec-edgar.js";
+  type PassthroughMcpProxy,
+  type PassthroughRunContext,
+  ProxyRunInactiveError,
+  ToolNotAllowedError,
+} from "./passthrough-proxy.js";
+import {
+  type MacroSeriesOptions,
+  type MacroSeriesResult,
+  type MarketViewOptions,
+  type MarketViewResult,
+  fetchMacroSeries,
+  fetchYahooMarketView,
+} from "./providers/market-macro.js";
+import {
+  type PredictionMarketSearchOptions,
+  type PredictionMarketSearchResult,
+  fetchPolymarketPredictionMarkets,
+} from "./providers/polymarket.js";
+import { DataSourceError } from "./providers/data-source-error.js";
+const isDateString = (value: unknown): value is string => typeof value === "string" && /^\\d{4}-\\d{2}-\\d{2}$/.test(value);
+const isCurrencyCode = (value: unknown): value is string => typeof value === "string" && /^[A-Z]{3}$/.test(value);
+const isUnitString = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+import { compsRequest, fetchYahooComps, yahooCompsTitle } from "./providers/yahoo-comps.js";
+import {
+  fetchYahooCorporateActions,
+  fetchYahooInstruments,
+  fetchYahooNews,
+  validActionWindow,
+} from "./providers/yahoo-research.js";
+import {
+  YahooSummaryInvalidFieldError,
+  type YahooSummaryKind,
+  YahooSummaryNoDataError,
+  type YahooSummaryOptions,
+  fetchYahooSummary,
+  summaryTicker,
+  yahooSummaryTitle,
+} from "./providers/yahoo-summary.js";
 import {
   type YahooPriceHistoryOptions,
   type YahooPriceHistoryResult,
@@ -49,6 +85,7 @@ import {
 
 export const MAX_MCP_PREVIEW_BYTES = 12 * 1024;
 export const DEFAULT_MAX_TOOL_CALLS = 30;
+export const DEFAULT_MAX_DATA_REQUESTS = 6;
 const MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_RUN_AGENT_BRIEF_CHARS = 4000;
 const MAX_RUN_AGENT_EVIDENCE_IDS = 8;
@@ -89,6 +126,7 @@ export interface McpToolCalledEvent {
   durationMs?: number | undefined;
   evidenceId?: string | undefined;
   error?: string | undefined;
+  errorCode?: ToolErrorCode | undefined;
 }
 
 export interface McpDataSourceErrorEvent {
@@ -106,6 +144,7 @@ export interface RunAgentRequest {
   runId: string;
   sessionId: string;
   turnId?: string | undefined;
+  generation?: number | undefined;
   agent: SpecialistRole;
   brief: string;
   task: string;
@@ -126,8 +165,9 @@ export type RunAgentHandler = (request: RunAgentRequest) => Promise<RunAgentResu
 export interface BuiltinDataProviders {
   yahooQuote?: (ticker: string, options?: YahooProviderOptions) => Promise<unknown>;
   yahooPriceHistory?: (ticker: string, options?: YahooPriceHistoryOptions) => Promise<unknown>;
-  secCompanyFacts?: (tickerOrCik: string, options?: SecRequestOptions) => Promise<unknown>;
-  secFilings?: (tickerOrCik: string, options?: SecFilingsOptions) => Promise<unknown>;
+  marketView?: (options?: MarketViewOptions) => Promise<unknown>;
+  macroSeries?: (options: MacroSeriesOptions) => Promise<unknown>;
+  predictionMarkets?: (options: PredictionMarketSearchOptions) => Promise<unknown>;
 }
 
 export interface AnchorMcpHttpServerOptions {
@@ -137,11 +177,11 @@ export interface AnchorMcpHttpServerOptions {
   maxToolCalls?: number | undefined;
   skillsDir?: string | undefined;
   yahooProviderOptions?: YahooProviderOptions | undefined;
-  secRequestOptions?: SecRequestOptions | undefined;
-  getSecUserAgent?: (() => string | null | undefined) | undefined;
+  yahooSummaryOptions?: YahooSummaryOptions | undefined;
   providers?: BuiltinDataProviders | undefined;
   passthroughProxy?: PassthroughMcpProxy | undefined;
   passthroughProxies?: readonly PassthroughMcpProxy[] | undefined;
+  longport?: LongportLifecycle | undefined;
   onEvidenceRecorded?: ((record: EvidenceRecord) => void) | undefined;
   onToolCalled?: ((event: McpToolCalledEvent) => void) | undefined;
   onDataSourceError?: ((event: McpDataSourceErrorEvent) => void) | undefined;
@@ -151,20 +191,103 @@ export interface AnchorMcpHttpServerOptions {
 
 export interface RegisterRunOptions {
   catalogOnly?: boolean;
+  terminalReadOnly?: boolean;
+  terminalNoTools?: boolean;
   maxToolCalls?: number | undefined;
+  sharedBudget?: { used: number; limit: number; softLimit?: number | undefined } | undefined;
   allowDelegation?: boolean | undefined;
+  specialistRole?: SpecialistRole | undefined;
   turnId?: string | undefined;
+  generation?: number | undefined;
 }
+
+type RunLifecycleState = "active" | "cancelled" | "expired";
 
 interface RunContext {
   catalogOnly: boolean;
+  terminalReadOnly: boolean;
+  terminalNoTools: boolean;
   runId: string;
   sessionId: string;
-  turnId?: string | undefined;
+  readonly turnId?: string | undefined;
+  readonly generation: number;
+  lifecycle: RunLifecycleState;
   allowDelegation: boolean;
+  specialistRole?: SpecialistRole | undefined;
+  specialistToolAllowlist?: ReadonlySet<string> | undefined;
   toolsListed: boolean;
   toolCallCount: number;
   maxToolCalls: number;
+  sharedBudget?: { used: number; limit: number; softLimit?: number | undefined } | undefined;
+  dataRequestConcurrency: DataRequestConcurrencyController;
+}
+
+interface DataRequestWaiter {
+  runId: string;
+  resolve: (release: () => void) => void;
+  reject: (error: unknown) => void;
+}
+
+class DataRequestConcurrencyController {
+  private inFlight = 0;
+  private readonly queue: DataRequestWaiter[] = [];
+
+  constructor(private readonly limit: number) {}
+
+  acquire(runId: string): Promise<() => void> {
+    if (this.inFlight < this.limit) {
+      this.inFlight += 1;
+      return Promise.resolve(this.createRelease());
+    }
+    return new Promise<() => void>((resolve, reject) => {
+      this.queue.push({ runId, resolve, reject });
+    });
+  }
+
+  cancel(runId: string, error: unknown): void {
+    const retained: DataRequestWaiter[] = [];
+    for (const waiter of this.queue) {
+      if (waiter.runId === runId) waiter.reject(error);
+      else retained.push(waiter);
+    }
+    this.queue.splice(0, this.queue.length, ...retained);
+  }
+
+  private createRelease(): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.inFlight -= 1;
+      this.drain();
+    };
+  }
+
+  private drain(): void {
+    while (this.inFlight < this.limit && this.queue.length > 0) {
+      const waiter = this.queue.shift() as DataRequestWaiter;
+      this.inFlight += 1;
+      waiter.resolve(this.createRelease());
+    }
+  }
+}
+
+class RunLifecycleError extends Error {
+  constructor(
+    readonly errorCode: "RUN_CANCELLED" | "RUN_EXPIRED",
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export class RunAgentLifecycleError extends Error {
+  constructor(
+    readonly errorCode: "RUN_CANCELLED" | "RUN_EXPIRED",
+    message: string,
+  ) {
+    super(message);
+  }
 }
 
 interface ToolCallTextResult {
@@ -178,7 +301,36 @@ interface InternalToolExecution {
   evidenceId?: string | undefined;
   failed: boolean;
   errorMessage?: string | undefined;
+  errorCode?: ToolErrorCode | undefined;
 }
+
+interface ScreenInputRow {
+  ciks: string[];
+  name: string | null;
+  symbols: string[];
+  value: number | null;
+  unit: string | null;
+  unit_group: string | null;
+  period_start: string | null;
+  period_end: string | null;
+  derivation: string | null;
+  missing_because: string | null;
+  accession: string | null;
+}
+
+const MARKET_SYMBOL_RE = /^[A-Z0-9^=._-]{1,20}$/;
+const MARKET_PRESET_NAMES = ["major_indices", "sector_etfs", "fx_commodity"] as const;
+const MACRO_SERIES_IDS = [
+  "CUSR0000SA0",
+  "LNS14000000",
+  "DGS1",
+  "DGS2",
+  "DGS5",
+  "DGS7",
+  "DGS10",
+  "DGS20",
+  "DGS30",
+] as const;
 
 const BUILTIN_TOOLS: readonly McpToolDefinition[] = [
   {
@@ -196,7 +348,7 @@ const BUILTIN_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "yahoo_price_history",
     description:
-      "Fetch historical OHLCV price series from Yahoo Finance (dates and closes aligned for quant_* tools). Automatically persisted as ev_<8hex>.",
+      'Fetch Yahoo Finance provider OHLCV plus independent split/dividend-adjusted research bars at "adjusted" (dates, closes, highs, lows, status, coverage, currency, interval, perYear). Use {"ref":"ev_<8hex>","path":"adjusted"} for risk, portfolios and indicators or matching adjusted.dates/adjusted.closes slices. Null adjusted prices are gaps; incomplete bars are excluded; coverage remains unknown. Original closes are for chart/quote comparisons. Automatically persisted as ev_<8hex>.',
     inputSchema: {
       type: "object",
       properties: {
@@ -214,37 +366,153 @@ const BUILTIN_TOOLS: readonly McpToolDefinition[] = [
     },
   },
   {
-    name: "sec_company_facts",
+    name: "yahoo_profile",
     description:
-      "Fetch structured SEC EDGAR XBRL company facts (revenue, net income, operating cash flow, capex, debt, cash) with SEC source URLs. Automatically persisted as ev_<8hex>.",
+      "Fetch bounded Yahoo Finance company profile, valuation and financial snapshots. Check module currency, coverage.missing and collectedAt; observedAt is unknown. Automatically persisted as ev_<8hex>.",
+    inputSchema: {
+      type: "object",
+      properties: { ticker: { type: "string", maxLength: 32 } },
+      required: ["ticker"],
+    },
+  },
+  {
+    name: "yahoo_estimates",
+    description:
+      "Fetch Yahoo Finance analyst EPS/revenue estimates, revisions, targets, recommendations, surprises and earnings calendar. Use explicit forecast endDate, currency, methodology, units, collectedAt and coverage.missing; observedAt is unknown. Automatically persisted as ev_<8hex>.",
+    inputSchema: {
+      type: "object",
+      properties: { ticker: { type: "string", maxLength: 32 } },
+      required: ["ticker"],
+    },
+  },
+  {
+    name: "yahoo_find_instrument",
+    description:
+      "Search Yahoo Finance instrument identity (up to 12 candidates); verify the exchange and symbol before fetching financial data. Search results are observed at collection time, coverage unknown. Automatically recorded as evidence.",
+    inputSchema: {
+      type: "object",
+      properties: { query: { type: "string", minLength: 1, maxLength: 80 } },
+      required: ["query"],
+    },
+  },
+  {
+    name: "yahoo_news",
+    description:
+      "Search up to 20 Yahoo Finance news headlines with publisher, original public Yahoo article link, actual publication time and related symbols when available. Full text, historical pagination, sentiment and causal impact are unavailable. Search may return unrelated or no articles. Automatically recorded as evidence.",
+    inputSchema: {
+      type: "object",
+      properties: { query: { type: "string", minLength: 1, maxLength: 80 } },
+      required: ["query"],
+    },
+  },
+  {
+    name: "yahoo_corporate_actions",
+    description:
+      "Fetch Yahoo chart dividends and vendor-reported price adjustment events in a UTC request window [startDate, endDate), at most 3660 days and 100 events per type. Uses vendor event timestamps, exchange-local dates, chart currency and vendor-reported dividend amount (payment date and original declared amount unverified). The legacy splits array and splitRatio preserve Yahoo events.splits ratios; these may reflect spin-offs or other adjustments, actual legal action type is unverified. Coverage unknown. Do not add dividends again to split/dividend-adjusted price returns. Automatically recorded as evidence.",
     inputSchema: {
       type: "object",
       properties: {
-        tickerOrCik: {
-          type: "string",
-          description: "US stock ticker (e.g. AAPL) or 10-digit CIK.",
+        ticker: { type: "string", maxLength: 32 },
+        startDate: { type: "string", format: "date" },
+        endDate: { type: "string", format: "date" },
+      },
+      required: ["ticker", "startDate", "endDate"],
+    },
+  },
+  {
+    name: "yahoo_comps",
+    description:
+      "Compare an equity with 3–8 user-specified distinct peers using fixed Yahoo valuation fields. Per-metric valid counts, median, range and target premium percent; see sample currencies, periods, exclusions and coverage. Automatically persisted as ev_<8hex>.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ticker: { type: "string", maxLength: 32 },
+        peers: {
+          type: "array",
+          minItems: 3,
+          maxItems: 8,
+          items: { type: "string", maxLength: 32 },
         },
-        ticker: { type: "string", description: "Alias for tickerOrCik." },
-        cik: { type: "string", description: "Alias for tickerOrCik." },
+      },
+      required: ["ticker", "peers"],
+    },
+  },
+  {
+    name: "yahoo_ownership",
+    description:
+      "Fetch bounded Yahoo institution/fund holder reports, major holder breakdown and insider transactions. Use reportDate/startDate and explicit units; major holder observation date and value currency may be unknown. Limited provider coverage, not complete 13F/Form 4 history. Automatically persisted as ev_<8hex>.",
+    inputSchema: {
+      type: "object",
+      properties: { ticker: { type: "string", maxLength: 32 } },
+      required: ["ticker"],
+    },
+  },
+  {
+    name: "markets",
+    description:
+      "Fetch a bounded Yahoo market cross-section for explicit symbols, one of major_indices, sector_etfs or fx_commodity, or a bounded Yahoo screener. The sample and coverage are explicit and do not represent the full market. Automatically persisted as ev_<8hex>.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        symbols: { type: "array", items: { type: "string" }, maxItems: 50 },
+        preset: { type: "string", enum: ["major_indices", "sector_etfs", "fx_commodity"] },
+        screener: { type: "string", maxLength: 40 },
+        limit: { type: "integer", minimum: 1, maximum: 50 },
       },
     },
   },
   {
-    name: "sec_filings",
+    name: "prediction_markets",
     description:
-      "Fetch recent SEC EDGAR filings (10-K, 10-Q, 8-K) with direct archive URLs. Automatically persisted as ev_<8hex>.",
+      "Search bounded open Polymarket prediction markets through the public Gamma API. Results retain market identity, event title, question, expiry, observed time, bounded odds, source URL, public links, coverage gaps and the page range. Closed, expired, duplicate, malformed or invalid-odds records are disclosed as data gaps.",
     inputSchema: {
       type: "object",
       properties: {
-        tickerOrCik: {
-          type: "string",
-          description: "US stock ticker (e.g. AAPL) or 10-digit CIK.",
-        },
-        ticker: { type: "string", description: "Alias for tickerOrCik." },
-        cik: { type: "string", description: "Alias for tickerOrCik." },
-        forms: { type: "array", items: { type: "string" } },
-        limit: { type: "number" },
+        query: { type: "string", minLength: 2, maxLength: 100 },
+        limit: { type: "integer", minimum: 1, maximum: 20, default: 10 },
+        offset: { type: "integer", minimum: 0, maximum: 10000, default: 0 },
       },
+      required: ["query"],
+    },
+  },
+  {
+    name: "macro_series",
+    description:
+      "Fetch a bounded public BLS CPI or unemployment series, or a Treasury constant-maturity yield series such as DGS10. Each observation retains frequency, unit, observation date, release-time knowledge and source coverage. Automatically persisted as ev_<8hex>.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        seriesId: {
+          type: "string",
+          enum: ["CUSR0000SA0", "LNS14000000", "DGS1", "DGS2", "DGS5", "DGS10", "DGS30"],
+        },
+        startYear: { type: "integer", minimum: 1900, maximum: 9999 },
+        endYear: { type: "integer", minimum: 1900, maximum: 9999 },
+        limit: { type: "integer", minimum: 1, maximum: 366 },
+      },
+      required: ["seriesId"],
+    },
+  },
+  {
+    name: "screen",
+    description:
+      "Run a bounded sector financial screen from Longbridge annual statement evidence already recorded in this session. Rows require the same fiscal period, currency and metric unit before they are passed to quant_screen.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        evidenceIds: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 50 },
+        evidence: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 50 },
+        metric: {
+          type: "string",
+          description: "Longbridge statement metric key, for example revenue or netIncome.",
+        },
+        periodEnd: { type: "string", format: "date" },
+        priorPeriodEnd: { type: "string", format: "date" },
+        rankBy: { type: "string", enum: ["value", "change_pct", "change"] },
+        order: { type: "string", enum: ["desc", "asc"] },
+        limit: { type: "integer", minimum: 1, maximum: 50 },
+      },
+      required: ["evidenceIds", "metric"],
     },
   },
   ...QUANT_TOOL_DEFINITIONS,
@@ -330,6 +598,44 @@ const BUILTIN_TOOL_NAMES = new Set([
   ...BUILTIN_TOOLS.map((tool) => tool.name),
   RUN_AGENT_TOOL_DEFINITION.name,
 ]);
+
+const EVIDENCE_TOOL_NAMES = ["get_evidence", "list_evidence"] as const;
+
+function usesDataRequestSlot(toolName: string): boolean {
+  return (
+    toolName !== "get_evidence" &&
+    toolName !== "list_evidence" &&
+    toolName !== "use_skill" &&
+    toolName !== "run_agent"
+  );
+}
+
+const SPECIALIST_LONGPORT_TOOLS: Readonly<Record<SpecialistRole, readonly string[]>> = {
+  equity: ["longport_quote", "longport_static_info", "longport_financial_report_latest"],
+  macro: ["longport_quote", "longport_candlesticks", "longport_intraday"],
+  quant: ["longport_quote", "longport_candlesticks", "longport_intraday"],
+  risk: [
+    "longport_quote",
+    "longport_financial_report_latest",
+    "longport_candlesticks",
+    "longport_intraday",
+  ],
+};
+
+function createSpecialistToolAllowlist(role: SpecialistRole): ReadonlySet<string> {
+  return new Set([
+    ...getSpecialist(role).recommendedTools.filter(
+      (toolName) => toolName !== "run_agent" && toolName !== "use_skill",
+    ),
+    ...SPECIALIST_LONGPORT_TOOLS[role],
+    ...EVIDENCE_TOOL_NAMES,
+    ...QUANT_TOOL_DEFINITIONS.map((tool) => tool.name),
+  ]);
+}
+
+function isToolAllowedForRun(run: RunContext, toolName: string): boolean {
+  return run.specialistToolAllowlist?.has(toolName) ?? true;
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -510,6 +816,10 @@ export class AnchorMcpHttpServer {
   private readonly defaultMaxToolCalls: number;
   private readonly now: () => string;
   private readonly runs = new Map<string, RunContext>();
+  private readonly sharedConcurrencyControllers = new WeakMap<
+    object,
+    DataRequestConcurrencyController
+  >();
   private readonly proxies: PassthroughMcpProxy[];
   private onRunAgentHandler: RunAgentHandler | undefined;
   private httpServer: HttpServer | undefined;
@@ -535,22 +845,71 @@ export class AnchorMcpHttpServer {
   /** Registers a research session with a cryptographically random 128-bit hex `runId`. */
   registerRun(sessionId: string, options?: RegisterRunOptions): string {
     const runId = randomBytes(16).toString("hex");
+    const concurrencyKey = options?.sharedBudget ?? {};
+    const dataRequestConcurrency =
+      this.sharedConcurrencyControllers.get(concurrencyKey) ??
+      new DataRequestConcurrencyController(DEFAULT_MAX_DATA_REQUESTS);
+    this.sharedConcurrencyControllers.set(concurrencyKey, dataRequestConcurrency);
     this.runs.set(runId, {
       runId,
       sessionId,
       ...(options?.turnId !== undefined ? { turnId: options.turnId } : {}),
+      generation: options?.generation ?? 0,
+      lifecycle: "active",
       catalogOnly: options?.catalogOnly ?? false,
+      terminalReadOnly: options?.terminalReadOnly ?? false,
+      terminalNoTools: options?.terminalNoTools ?? false,
       allowDelegation: options?.allowDelegation ?? true,
+      ...(options?.specialistRole !== undefined
+        ? {
+            specialistRole: options.specialistRole,
+            specialistToolAllowlist: createSpecialistToolAllowlist(options.specialistRole),
+          }
+        : {}),
       toolsListed: false,
       toolCallCount: 0,
       maxToolCalls: options?.maxToolCalls ?? this.defaultMaxToolCalls,
+      ...(options?.sharedBudget !== undefined ? { sharedBudget: options.sharedBudget } : {}),
+      dataRequestConcurrency,
     });
     return runId;
   }
 
   /** Unregisters a `runId`, invalidating its `/mcp/:runId` capability URL immediately. */
   unregisterRun(runId: string): boolean {
+    const run = this.runs.get(runId);
+    if (run === undefined) return false;
+    run.lifecycle = "expired";
+    run.dataRequestConcurrency.cancel(
+      runId,
+      new RunLifecycleError(
+        "RUN_EXPIRED",
+        "MCP run expired while waiting for a data request slot.",
+      ),
+    );
     return this.runs.delete(runId);
+  }
+
+  /** Switches one live run to evidence-only mode without changing its lifecycle. */
+  setRunTerminalReadOnly(runId: string): boolean {
+    const run = this.runs.get(runId);
+    if (run === undefined || run.lifecycle !== "active") return false;
+    run.terminalReadOnly = true;
+    return true;
+  }
+
+  cancelRun(runId: string): boolean {
+    const run = this.runs.get(runId);
+    if (run === undefined) return false;
+    run.lifecycle = "cancelled";
+    run.dataRequestConcurrency.cancel(
+      runId,
+      new RunLifecycleError(
+        "RUN_CANCELLED",
+        "MCP run was cancelled while waiting for a data request slot.",
+      ),
+    );
+    return true;
   }
 
   /** Returns the `sessionId` associated with an active `runId`, if registered. */
@@ -788,15 +1147,35 @@ export class AnchorMcpHttpServer {
         run.toolsListed = true;
         return { tools: [] };
       }
-      const tools: Array<Record<string, unknown>> = BUILTIN_TOOLS.map((tool) => ({ ...tool }));
-      if (run.allowDelegation) {
+      if (run.terminalNoTools) {
+        run.toolsListed = true;
+        return { tools: [] };
+      }
+      if (run.terminalReadOnly) {
+        run.toolsListed = true;
+        return {
+          tools: BUILTIN_TOOLS.filter((tool) =>
+            EVIDENCE_TOOL_NAMES.includes(tool.name as (typeof EVIDENCE_TOOL_NAMES)[number]),
+          ).map((tool) => ({ ...tool })),
+        };
+      }
+      const tools: Array<Record<string, unknown>> = BUILTIN_TOOLS.filter((tool) =>
+        isToolAllowedForRun(run, tool.name),
+      ).map((tool) => ({ ...tool }));
+      if (run.allowDelegation && isToolAllowedForRun(run, RUN_AGENT_TOOL_DEFINITION.name)) {
         tools.push({ ...RUN_AGENT_TOOL_DEFINITION });
       }
       for (const proxy of this.proxies) {
-        const upstreamTools = await proxy.listAllowedTools();
-        for (const upstreamTool of upstreamTools) {
-          tools.push({ ...upstreamTool });
+        try {
+          const proxyTools = await proxy.listAllowedTools();
+          tools.push(...proxyTools.filter((tool) => isToolAllowedForRun(run, tool.name)));
+        } catch {
+          // An optional directory cannot disable the built-in tools.
         }
+      }
+      if (this.options.longport) {
+        const longportTools = await this.options.longport.listTools();
+        tools.push(...longportTools.filter((tool) => isToolAllowedForRun(run, tool.name)));
       }
       run.toolsListed = true;
       return { tools };
@@ -808,6 +1187,53 @@ export class AnchorMcpHttpServer {
       // Independent of the secret MCP run URL and the quota counter (including rejected attempts).
       const callId = randomUUID();
       const rawArgs = isPlainRecord(request.params.arguments) ? request.params.arguments : {};
+      const lifecycle = this.getRunLifecycleError(run);
+      if (lifecycle !== undefined) {
+        return this.lifecycleFailure(run, toolName, callId, lifecycle);
+      }
+
+      if (
+        run.terminalNoTools
+      ) {
+        const message = "No tools are available in the terminal wrap-up phase.";
+        this.options.onToolCalled?.({ runId: run.runId, sessionId: run.sessionId, ...(run.turnId !== undefined ? { turnId: run.turnId } : {}), toolName, callId, callCount: run.toolCallCount, status: "failed", error: message, errorCode: "TOOL_NOT_ALLOWED" });
+        return textResult({ error: message, code: "TOOL_NOT_ALLOWED", toolName }, true);
+      }
+
+      if (
+        run.terminalReadOnly &&
+        !EVIDENCE_TOOL_NAMES.includes(toolName as (typeof EVIDENCE_TOOL_NAMES)[number])
+      ) {
+        const message = `Tool "${toolName}" is not allowed in terminal read-only mode.`;
+        this.options.onToolCalled?.({
+          runId: run.runId,
+          sessionId: run.sessionId,
+          ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
+          toolName,
+          callCount: run.toolCallCount,
+          callId,
+          status: "failed",
+          error: message,
+          errorCode: "TOOL_NOT_ALLOWED",
+        });
+        return textResult({ error: message, code: "TOOL_NOT_ALLOWED", toolName }, true);
+      }
+
+      if (!isToolAllowedForRun(run, toolName)) {
+        const message = `Tool "${toolName}" is not allowed for specialist role "${run.specialistRole}".`;
+        this.options.onToolCalled?.({
+          runId: run.runId,
+          sessionId: run.sessionId,
+          ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
+          toolName,
+          callCount: run.toolCallCount,
+          callId,
+          status: "failed",
+          error: message,
+          errorCode: "TOOL_NOT_ALLOWED",
+        });
+        return textResult({ error: message, code: "TOOL_NOT_ALLOWED", toolName }, true);
+      }
 
       if (run.toolCallCount >= run.maxToolCalls) {
         const limitMessage = `Tool call limit exceeded (${run.maxToolCalls} calls max per run).`;
@@ -820,6 +1246,7 @@ export class AnchorMcpHttpServer {
           callId,
           status: "failed",
           error: limitMessage,
+          errorCode: "LOCAL_RUNTIME_ERROR",
         });
         return textResult(
           {
@@ -830,38 +1257,180 @@ export class AnchorMcpHttpServer {
         );
       }
 
-      run.toolCallCount += 1;
-      const callCount = run.toolCallCount;
-      const startedAt = Date.now();
-      this.options.onToolCalled?.({
-        runId: run.runId,
-        sessionId: run.sessionId,
-        ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
-        toolName,
-        callCount,
-        callId,
-        status: "started",
-      });
+      if (run.sharedBudget !== undefined && run.sharedBudget.used >= run.sharedBudget.limit) {
+        const limitMessage = `Shared tool call budget exceeded (${run.sharedBudget.limit} calls max).`;
+        this.options.onToolCalled?.({
+          runId: run.runId,
+          sessionId: run.sessionId,
+          ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
+          toolName,
+          callCount: run.toolCallCount,
+          callId,
+          status: "failed",
+          error: limitMessage,
+          errorCode: "TOOL_BUDGET_EXCEEDED",
+        });
+        return textResult(
+          {
+            errorCode: "TOOL_BUDGET_EXCEEDED",
+            error: limitMessage,
+          },
+          true,
+        );
+      }
 
-      const execution = await this.dispatchToolCall(run, toolName, rawArgs);
-      const durationMs = Math.max(0, Date.now() - startedAt);
-      this.options.onToolCalled?.({
-        runId: run.runId,
-        sessionId: run.sessionId,
-        ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
-        toolName,
-        callCount,
-        callId,
-        status: execution.failed ? "failed" : "succeeded",
-        durationMs,
-        ...(execution.evidenceId !== undefined ? { evidenceId: execution.evidenceId } : {}),
-        ...(execution.errorMessage !== undefined ? { error: execution.errorMessage } : {}),
-      });
+      if (
+        run.sharedBudget?.softLimit !== undefined &&
+        run.sharedBudget.softLimit > 0 &&
+        run.sharedBudget.used >= run.sharedBudget.softLimit &&
+        !EVIDENCE_TOOL_NAMES.includes(toolName as (typeof EVIDENCE_TOOL_NAMES)[number])
+      ) {
+        const limitMessage = `Shared tool call soft limit reached (${run.sharedBudget.softLimit} calls). Only evidence reads are allowed.`;
+        this.options.onToolCalled?.({
+          runId: run.runId,
+          sessionId: run.sessionId,
+          ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
+          toolName,
+          callCount: run.toolCallCount,
+          callId,
+          status: "failed",
+          error: limitMessage,
+          errorCode: "TOOL_BUDGET_SOFT_LIMIT",
+        });
+        return textResult(
+          {
+            errorCode: "TOOL_BUDGET_SOFT_LIMIT",
+            error: limitMessage,
+          },
+          true,
+        );
+      }
 
-      return execution.result;
+      let releaseDataRequest: (() => void) | undefined;
+      if (usesDataRequestSlot(toolName)) {
+        try {
+          releaseDataRequest = await run.dataRequestConcurrency.acquire(run.runId);
+        } catch (error) {
+          if (error instanceof RunLifecycleError) {
+            return this.lifecycleFailure(run, toolName, callId, error);
+          }
+          throw error;
+        }
+      }
+
+      try {
+        const queuedLifecycle = this.getRunLifecycleError(run);
+        if (queuedLifecycle !== undefined) {
+          return this.lifecycleFailure(run, toolName, callId, queuedLifecycle);
+        }
+
+        if (run.toolCallCount >= run.maxToolCalls) {
+          return textResult(
+            { errorCode: "LOCAL_RUNTIME_ERROR", error: "Tool call limit exceeded." },
+            true,
+          );
+        }
+        if (run.sharedBudget !== undefined && run.sharedBudget.used >= run.sharedBudget.limit) {
+          return textResult(
+            { errorCode: "TOOL_BUDGET_EXCEEDED", error: "Shared tool call budget exceeded." },
+            true,
+          );
+        }
+        if (
+          run.sharedBudget?.softLimit !== undefined &&
+          run.sharedBudget.softLimit > 0 &&
+          run.sharedBudget.used >= run.sharedBudget.softLimit &&
+          !EVIDENCE_TOOL_NAMES.includes(toolName as (typeof EVIDENCE_TOOL_NAMES)[number])
+        ) {
+          return textResult(
+            { errorCode: "TOOL_BUDGET_SOFT_LIMIT", error: "Shared tool call soft limit reached." },
+            true,
+          );
+        }
+
+        if (run.sharedBudget !== undefined) run.sharedBudget.used += 1;
+
+        run.toolCallCount += 1;
+        const callCount = run.toolCallCount;
+        const startedAt = Date.now();
+        this.options.onToolCalled?.({
+          runId: run.runId,
+          sessionId: run.sessionId,
+          ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
+          toolName,
+          callCount,
+          callId,
+          status: "started",
+        });
+
+        let execution: InternalToolExecution;
+        try {
+          execution = await this.dispatchToolCall(run, toolName, rawArgs);
+        } catch (error) {
+          if (!(error instanceof RunLifecycleError)) throw error;
+          return this.lifecycleFailure(run, toolName, callId, error);
+        }
+
+        const completedLifecycle = this.getRunLifecycleError(run);
+        if (completedLifecycle !== undefined) {
+          return this.lifecycleFailure(run, toolName, callId, completedLifecycle);
+        }
+        const durationMs = Math.max(0, Date.now() - startedAt);
+        this.options.onToolCalled?.({
+          runId: run.runId,
+          sessionId: run.sessionId,
+          ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
+          toolName,
+          callCount,
+          callId,
+          status: execution.failed ? "failed" : "succeeded",
+          durationMs,
+          ...(execution.evidenceId !== undefined ? { evidenceId: execution.evidenceId } : {}),
+          ...(execution.errorMessage !== undefined ? { error: execution.errorMessage } : {}),
+          ...(execution.failed ? { errorCode: execution.errorCode ?? "LOCAL_RUNTIME_ERROR" } : {}),
+        });
+
+        return execution.result;
+      } finally {
+        releaseDataRequest?.();
+      }
     });
 
     return server;
+  }
+
+  private getRunLifecycleError(run: RunContext): RunLifecycleError | undefined {
+    const registered = this.runs.get(run.runId);
+    if (registered !== run || run.lifecycle !== "active") {
+      return new RunLifecycleError(
+        run.lifecycle === "cancelled" ? "RUN_CANCELLED" : "RUN_EXPIRED",
+        run.lifecycle === "cancelled"
+          ? "MCP run was cancelled before the provider completed."
+          : "MCP run expired before the provider completed.",
+      );
+    }
+    return undefined;
+  }
+
+  private lifecycleFailure(
+    run: RunContext,
+    toolName: string,
+    callId: string,
+    error: RunLifecycleError,
+  ): ToolCallTextResult {
+    const message = error.message;
+    this.options.onToolCalled?.({
+      runId: run.runId,
+      sessionId: run.sessionId,
+      ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
+      toolName,
+      callCount: run.toolCallCount,
+      callId,
+      status: "failed",
+      error: message,
+      errorCode: error.errorCode,
+    });
+    return textResult({ error: message, errorCode: error.errorCode }, true);
   }
 
   private async dispatchToolCall(
@@ -878,10 +1447,27 @@ export class AnchorMcpHttpServer {
         return await this.handleYahooQuote(run, rawArgs);
       case "yahoo_price_history":
         return await this.handleYahooPriceHistory(run, rawArgs);
-      case "sec_company_facts":
-        return await this.handleSecCompanyFacts(run, rawArgs);
-      case "sec_filings":
-        return await this.handleSecFilings(run, rawArgs);
+      case "yahoo_profile":
+        return await this.handleYahooSummary(run, rawArgs, "profile");
+      case "yahoo_estimates":
+        return await this.handleYahooSummary(run, rawArgs, "estimates");
+      case "yahoo_find_instrument":
+      case "yahoo_news":
+        return await this.handleYahooSearch(run, toolName, rawArgs);
+      case "yahoo_corporate_actions":
+        return await this.handleYahooCorporateActions(run, rawArgs);
+      case "yahoo_ownership":
+        return await this.handleYahooSummary(run, rawArgs, "ownership");
+      case "yahoo_comps":
+        return await this.handleYahooComps(run, rawArgs);
+      case "markets":
+        return await this.handleMarkets(run, rawArgs);
+      case "prediction_markets":
+        return await this.handlePredictionMarkets(run, rawArgs);
+      case "macro_series":
+        return await this.handleMacroSeries(run, rawArgs);
+      case "screen":
+        return await this.handleScreen(run, rawArgs);
       case "use_skill":
         return this.handleUseSkill(rawArgs);
       case "run_agent":
@@ -902,7 +1488,10 @@ export class AnchorMcpHttpServer {
     title: string,
     payload: unknown,
     fallbackUrl?: string | null,
+    coverageGapId?: string,
   ): InternalToolExecution {
+    const lifecycle = this.getRunLifecycleError(run);
+    if (lifecycle !== undefined) throw lifecycle;
     const asOf = extractPayloadFieldString(payload, "asOf") ?? this.now();
     const url = extractPayloadFieldString(payload, "sourceUrl") ?? fallbackUrl ?? null;
     const byteLength = Buffer.byteLength(JSON.stringify(payload) ?? "null", "utf8");
@@ -926,6 +1515,7 @@ export class AnchorMcpHttpServer {
         source: record.source,
         asOf: record.asOf,
         ...(record.url ? { url: record.url } : {}),
+        ...(coverageGapId ? { coverageGapId } : {}),
       },
       payload,
       record.evidenceId,
@@ -945,7 +1535,11 @@ export class AnchorMcpHttpServer {
     source: string,
     args: Record<string, unknown>,
     error: unknown,
+    pagination?: { nextAfter: string | null },
+    partial = false,
   ): InternalToolExecution {
+    const lifecycle = this.getRunLifecycleError(run);
+    if (lifecycle !== undefined) throw lifecycle;
     const timestamp = this.now();
     const isDataSourceErr = error instanceof DataSourceError;
     const message = error instanceof Error ? error.message : String(error);
@@ -960,8 +1554,10 @@ export class AnchorMcpHttpServer {
       errorCode: "DATA_SOURCE_ERROR" as const,
       error: message,
       guidance,
+      ...(partial ? { partial: true } : {}),
       ...(status !== undefined ? { status } : {}),
       asOf: timestamp,
+      ...pagination,
     };
 
     const record = this.options.repository.recordEvidence({
@@ -995,6 +1591,8 @@ export class AnchorMcpHttpServer {
         asOf: record.asOf,
         error: message,
         guidance,
+        ...(partial ? { partial: true } : {}),
+        ...pagination,
       },
       rawPayload,
       record.evidenceId,
@@ -1006,7 +1604,603 @@ export class AnchorMcpHttpServer {
       evidenceId: record.evidenceId,
       failed: true,
       errorMessage: message,
+      errorCode: "DATA_SOURCE_ERROR",
     };
+  }
+
+  private async handleYahooComps(
+    run: RunContext,
+    rawArgs: Record<string, unknown>,
+  ): Promise<InternalToolExecution> {
+    const request = compsRequest(rawArgs.ticker, rawArgs.peers);
+    if (!request)
+      return {
+        result: textResult(
+          { error: "Provide a valid target ticker and 3–8 distinct non-target peers" },
+          true,
+        ),
+        failed: true,
+        errorMessage: "Invalid comparable company request",
+      };
+    const tool = "yahoo_comps";
+    const source = "yahoo:comps";
+    const payload = await fetchYahooComps(request, this.options.yahooSummaryOptions);
+    const target = payload.samples[0];
+    const hasTarget =
+      target?.profile?.quoteType === "EQUITY" &&
+      payload.metrics.some((metric) => metric.target.value !== null);
+    const gap = this.recordDataGap(
+      run,
+      tool,
+      source,
+      {
+        ticker: request.ticker,
+        peers: request.peers,
+        missing: payload.coverage.missing,
+        failures: payload.samples
+          .filter((sample) => sample.failure)
+          .map(({ ticker, failure, httpStatus }) => ({ ticker, failure, httpStatus })),
+      },
+      new DataSourceError({
+        source: "yahoo",
+        message: hasTarget
+          ? "Yahoo Finance 可比估值存在覆盖或口径缺口。"
+          : "Yahoo Finance 目标标的无有效可比估值。",
+        guidance: "请核对标的、币种、财期及有效样本；缺失时披露限制。",
+      }),
+      undefined,
+      hasTarget,
+    );
+    if (!hasTarget) return gap;
+    return this.recordAndFormatDataTool(
+      run,
+      tool,
+      source,
+      yahooCompsTitle(request.ticker),
+      { ...payload, coverageGapId: gap.evidenceId },
+      undefined,
+      gap.evidenceId,
+    );
+  }
+
+  private async handleMarkets(
+    run: RunContext,
+    rawArgs: Record<string, unknown>,
+  ): Promise<InternalToolExecution> {
+    const tool = "markets";
+    const source = "yahoo:markets";
+    const preset = rawArgs.preset;
+    const symbols = rawArgs.symbols;
+    const screener = rawArgs.screener;
+    const limit = rawArgs.limit;
+    const normalizedSymbols = Array.isArray(symbols)
+      ? symbols.map((symbol) => (typeof symbol === "string" ? symbol.trim().toUpperCase() : null))
+      : null;
+    const validPreset =
+      preset === undefined ||
+      (typeof preset === "string" && (MARKET_PRESET_NAMES as readonly string[]).includes(preset));
+    const validLimit =
+      limit === undefined ||
+      (typeof limit === "number" && Number.isInteger(limit) && limit >= 1 && limit <= 50);
+    const validSymbols =
+      normalizedSymbols !== null &&
+      normalizedSymbols.length <= 50 &&
+      normalizedSymbols.every((symbol) => symbol !== null && MARKET_SYMBOL_RE.test(symbol));
+    const validScreener =
+      screener === undefined ||
+      (typeof screener === "string" && screener.length >= 1 && screener.length <= 40);
+    if ((symbols !== undefined && !validSymbols) || !validPreset || !validScreener || !validLimit) {
+      return {
+        result: textResult({ error: "Invalid markets arguments", code: "INVALID_ARGUMENTS" }, true),
+        failed: true,
+        errorMessage: "Invalid markets arguments",
+      };
+    }
+    try {
+      const provider =
+        this.options.providers?.marketView ??
+        ((options?: MarketViewOptions): Promise<unknown> => fetchYahooMarketView(options));
+      const marketOptions: MarketViewOptions = {
+        ...(normalizedSymbols ? { symbols: [...new Set(normalizedSymbols)] as string[] } : {}),
+        ...(typeof preset === "string"
+          ? { preset: preset as "major_indices" | "sector_etfs" | "fx_commodity" }
+          : {}),
+        ...(typeof screener === "string" ? { screener } : {}),
+        ...(typeof limit === "number" ? { limit } : {}),
+        ...this.options.yahooProviderOptions,
+      };
+      const payload = await provider(marketOptions);
+      const result = payload as MarketViewResult;
+      let gapId: string | undefined;
+      if (result.coverage?.missingSymbols?.length) {
+        const gap = this.recordDataGap(
+          run,
+          tool,
+          source,
+          rawArgs,
+          new DataSourceError({
+            source: "yahoo",
+            message: `Yahoo 未返回 ${result.coverage.missingSymbols.length} 个市场样本。`,
+            guidance: "市场结果为部分覆盖，请按 missingSymbols 解释样本范围。",
+          }),
+          undefined,
+          true,
+        );
+        gapId = gap.evidenceId;
+      }
+      return this.recordAndFormatDataTool(
+        run,
+        tool,
+        source,
+        "Yahoo Finance Market View",
+        { ...result, ...(gapId ? { coverageGapId: gapId } : {}) },
+        undefined,
+        gapId,
+      );
+    } catch (error) {
+      return this.recordDataGap(run, tool, source, rawArgs, error);
+    }
+  }
+
+  private async handleMacroSeries(
+    run: RunContext,
+    rawArgs: Record<string, unknown>,
+  ): Promise<InternalToolExecution> {
+    const tool = "macro_series";
+    const source = "macro:series";
+    const seriesId = rawArgs.seriesId;
+    const startYear = rawArgs.startYear;
+    const endYear = rawArgs.endYear;
+    const limit = rawArgs.limit;
+    const validYear = (value: unknown) =>
+      value === undefined ||
+      (typeof value === "number" && Number.isInteger(value) && value >= 1900 && value <= 9999);
+    const validSeriesId =
+      typeof seriesId === "string" &&
+      (MACRO_SERIES_IDS as readonly string[]).includes(seriesId.trim());
+    const validLimit =
+      limit === undefined ||
+      (typeof limit === "number" && Number.isInteger(limit) && limit >= 1 && limit <= 366);
+    if (
+      !validSeriesId ||
+      !validYear(startYear) ||
+      !validYear(endYear) ||
+      (typeof startYear === "number" && typeof endYear === "number" && startYear > endYear) ||
+      !validLimit
+    ) {
+      return {
+        result: textResult(
+          { error: "Invalid macro_series arguments", code: "INVALID_ARGUMENTS" },
+          true,
+        ),
+        failed: true,
+        errorMessage: "Invalid macro_series arguments",
+      };
+    }
+    try {
+      const provider =
+        this.options.providers?.macroSeries ??
+        ((options: MacroSeriesOptions): Promise<MacroSeriesResult> => fetchMacroSeries(options));
+      const payload = await provider({
+        seriesId: seriesId.trim(),
+        ...(typeof rawArgs.startYear === "number" ? { startYear: rawArgs.startYear } : {}),
+        ...(typeof rawArgs.endYear === "number" ? { endYear: rawArgs.endYear } : {}),
+        ...(typeof rawArgs.limit === "number" ? { limit: rawArgs.limit } : {}),
+      });
+      const result = payload as MacroSeriesResult;
+      if (!result.periods?.length) {
+        return this.recordDataGap(
+          run,
+          tool,
+          source,
+          rawArgs,
+          new DataSourceError({
+            source: result.source,
+            message: `宏观序列 ${seriesId} 无有效观测。`,
+            guidance: "请检查序列 ID 或公开数据源覆盖。",
+          }),
+        );
+      }
+      return this.recordAndFormatDataTool(
+        run,
+        tool,
+        source,
+        `Macro Series: ${seriesId.trim()}`,
+        result,
+      );
+    } catch (error) {
+      return this.recordDataGap(run, tool, source, rawArgs, error);
+    }
+  }
+
+  private async handlePredictionMarkets(
+    run: RunContext,
+    rawArgs: Record<string, unknown>,
+  ): Promise<InternalToolExecution> {
+    const tool = "prediction_markets";
+    const source = "polymarket:prediction_markets";
+    const query = typeof rawArgs.query === "string" ? rawArgs.query.trim() : "";
+    const limit = rawArgs.limit;
+    const offset = rawArgs.offset;
+    if (
+      query.length < 2 ||
+      query.length > 100 ||
+      (limit !== undefined &&
+        (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 20)) ||
+      (offset !== undefined &&
+        (typeof offset !== "number" || !Number.isInteger(offset) || offset < 0 || offset > 10_000))
+    ) {
+      return {
+        result: textResult(
+          { error: "Invalid prediction_markets arguments", code: "INVALID_ARGUMENTS" },
+          true,
+        ),
+        failed: true,
+        errorMessage: "Invalid prediction_markets arguments",
+      };
+    }
+    try {
+      const provider =
+        this.options.providers?.predictionMarkets ??
+        ((options: PredictionMarketSearchOptions): Promise<unknown> =>
+          fetchPolymarketPredictionMarkets(options));
+      const payload = (await provider({
+        query,
+        ...(typeof limit === "number" ? { limit } : {}),
+        ...(typeof offset === "number" ? { offset } : {}),
+      })) as PredictionMarketSearchResult;
+      if (!Array.isArray(payload.markets) || payload.markets.length === 0) {
+        return this.recordDataGap(
+          run,
+          tool,
+          source,
+          rawArgs,
+          new DataSourceError({
+            source: "polymarket",
+            message: "Polymarket returned no readable open markets.",
+            guidance: "Try another query or disclose the public prediction-market coverage gap.",
+          }),
+        );
+      }
+      let coverageGapId: string | undefined;
+      const coverage = payload.coverage;
+      if (coverage && (coverage.dropped > 0 || coverage.gaps?.length > 0)) {
+        const gap = this.recordDataGap(
+          run,
+          tool,
+          source,
+          rawArgs,
+          new DataSourceError({
+            source: "polymarket",
+            message: "Polymarket returned partial prediction-market coverage.",
+            guidance: "Use coverage.gaps and coverage.dropped when interpreting the open markets.",
+          }),
+          coverage.page?.nextOffset === null || coverage.page?.nextOffset === undefined
+            ? undefined
+            : { nextAfter: String(coverage.page.nextOffset) },
+          true,
+        );
+        coverageGapId = gap.evidenceId;
+      }
+      return this.recordAndFormatDataTool(
+        run,
+        tool,
+        source,
+        `Polymarket Prediction Markets: ${query}`,
+        { ...payload, ...(coverageGapId ? { coverageGapId } : {}) },
+        undefined,
+        coverageGapId,
+      );
+    } catch (error) {
+      return this.recordDataGap(run, tool, source, rawArgs, error);
+    }
+  }
+
+  private async handleScreen(
+    run: RunContext,
+    rawArgs: Record<string, unknown>,
+  ): Promise<InternalToolExecution> {
+    const rawIds = rawArgs.evidenceIds ?? rawArgs.evidence;
+    const metric = typeof rawArgs.metric === "string" ? rawArgs.metric.trim() : "";
+    if (!Array.isArray(rawIds) || rawIds.length === 0 || !metric) {
+      return {
+        result: textResult(
+          { error: "screen requires evidenceIds and metric", code: "INVALID_ARGUMENTS" },
+          true,
+        ),
+        failed: true,
+        errorMessage: "Invalid screen arguments",
+      };
+    }
+    const evidenceIds = [
+      ...new Set(
+        rawIds.filter((id): id is string => typeof id === "string" && EVIDENCE_ID_RE.test(id)),
+      ),
+    ];
+    if (evidenceIds.length !== rawIds.length || evidenceIds.length > 50) {
+      return {
+        result: textResult(
+          {
+            error: "screen evidenceIds must be up to 50 ev_<8hex> IDs",
+            code: "INVALID_EVIDENCE_ID",
+          },
+          true,
+        ),
+        failed: true,
+        errorMessage: "Invalid screen evidence IDs",
+      };
+    }
+    const periodEnd = typeof rawArgs.periodEnd === "string" ? rawArgs.periodEnd : undefined;
+    const priorPeriodEnd =
+      typeof rawArgs.priorPeriodEnd === "string" ? rawArgs.priorPeriodEnd : undefined;
+    if (
+      (periodEnd !== undefined && !isDateString(periodEnd)) ||
+      (priorPeriodEnd !== undefined && !isDateString(priorPeriodEnd))
+    ) {
+      return {
+        result: textResult(
+          { error: "periodEnd and priorPeriodEnd must be YYYY-MM-DD", code: "INVALID_ARGUMENTS" },
+          true,
+        ),
+        failed: true,
+        errorMessage: "Invalid screen period",
+      };
+    }
+
+    const current: ScreenInputRow[] = [];
+    const prior: ScreenInputRow[] = [];
+    const usableEvidenceIds: string[] = [];
+    const exclusions: Array<Record<string, unknown>> = [];
+    let currentEnd = periodEnd;
+    try {
+      const candidates: Array<{
+        row: ScreenInputRow;
+        evidenceId: string;
+        end: string;
+        fiscalPeriod: unknown;
+      }> = [];
+      for (const evidenceId of evidenceIds) {
+        const record = this.options.repository.getEvidence(run.sessionId, evidenceId);
+        if (!record || record.kind !== "data" || record.source !== "longport:statements") continue;
+        const payload = isPlainRecord(record.rawPayload) ? record.rawPayload : {};
+        if (payload.periodType !== "annual" || !Array.isArray(payload.periods)) continue;
+        const cik =
+          typeof payload.cik === "string" && /^\d{10}$/.test(payload.cik) ? payload.cik : null;
+        const ticker = typeof payload.ticker === "string" ? payload.ticker : null;
+        if (!cik) {
+          exclusions.push({ evidenceId, reason: "invalid_cik", cik: payload.cik ?? null });
+          continue;
+        }
+        for (const period of payload.periods) {
+          if (!isPlainRecord(period) || typeof period.end !== "string") continue;
+          const metrics = isPlainRecord(period.metrics) ? period.metrics : {};
+          const selected = isPlainRecord(metrics[metric]) ? metrics[metric] : null;
+          const value =
+            selected && typeof selected.value === "number" && Number.isFinite(selected.value)
+              ? selected.value
+              : null;
+          const unit = selected && typeof selected.unit === "string" ? selected.unit : null;
+          const currency = typeof period.currency === "string" ? period.currency : null;
+          if (!isCurrencyCode(currency) || !isUnitString(unit)) {
+            exclusions.push({
+              evidenceId,
+              periodEnd: period.end,
+              reason: !isCurrencyCode(currency) ? "invalid_currency" : "invalid_unit",
+              currency,
+              unit,
+            });
+            continue;
+          }
+          const sources = selected && Array.isArray(selected.sources) ? selected.sources : [];
+          const accession =
+            isPlainRecord(sources[0]) && typeof sources[0].accessionNumber === "string"
+              ? sources[0].accessionNumber
+              : null;
+          const row = {
+            ciks: cik ? [cik] : [],
+            name: ticker,
+            symbols: ticker ? [ticker] : [],
+            value,
+            unit,
+            unit_group: currency && unit ? `${currency}:${unit}` : null,
+            period_start: typeof period.start === "string" ? period.start : null,
+            period_end: period.end,
+            derivation: selected && typeof selected.method === "string" ? selected.method : null,
+            missing_because:
+              value === null ? "metric missing or period currency/unit unconfirmed" : null,
+            accession,
+          };
+          candidates.push({ row, evidenceId, end: period.end, fiscalPeriod: period.fiscalPeriod });
+        }
+      }
+      if (!candidates.length)
+        throw new DataSourceError({
+          source: "longport:financial_report",
+          message: "当前 session 没有可用于 screen 的 Longbridge annual evidence。",
+          guidance: "先调用 longport_financial_report 获取年度 evidence，再传入其 evidenceId。",
+        });
+      currentEnd ??= candidates
+        .map((item) => item.end)
+        .sort()
+        .at(-1);
+      const currentCandidates = candidates.filter((item) => item.end === currentEnd);
+      const currentPeriods = new Map<string, unknown>();
+      const currentUnits = new Map<string, string>();
+      for (const item of currentCandidates) {
+        const cik = item.row.ciks[0];
+        if (!cik || item.row.unit_group === null) continue;
+        const expectedUnitGroup = currentUnits.get(cik);
+        if (expectedUnitGroup !== undefined && expectedUnitGroup !== item.row.unit_group) {
+          exclusions.push({
+            evidenceId: item.evidenceId,
+            periodEnd: item.end,
+            reason: "current_currency_unit_mismatch",
+            cik,
+            unitGroup: item.row.unit_group,
+            expectedUnitGroup,
+          });
+          continue;
+        }
+        currentUnits.set(cik, item.row.unit_group);
+        currentPeriods.set(cik, item.fiscalPeriod);
+        if (item.row.value !== null) current.push(item.row);
+        usableEvidenceIds.push(item.evidenceId);
+      }
+      const targetPriorEnd =
+        priorPeriodEnd ??
+        candidates
+          .filter((item) => item.end < (currentEnd ?? ""))
+          .map((item) => item.end)
+          .sort()
+          .at(-1);
+      if (targetPriorEnd) {
+        for (const item of candidates.filter((candidate) => candidate.end === targetPriorEnd)) {
+          const cik = item.row.ciks[0];
+          const currentFiscalPeriod = cik ? currentPeriods.get(cik) : undefined;
+          const expectedUnitGroup = cik ? currentUnits.get(cik) : undefined;
+          if (!cik || currentFiscalPeriod === undefined) {
+            exclusions.push({
+              evidenceId: item.evidenceId,
+              periodEnd: item.end,
+              reason: "prior_cik_not_in_current_period",
+              cik: cik ?? null,
+            });
+            continue;
+          }
+          if (expectedUnitGroup !== item.row.unit_group) {
+            exclusions.push({
+              evidenceId: item.evidenceId,
+              periodEnd: item.end,
+              reason: "prior_currency_unit_mismatch",
+              cik,
+              unitGroup: item.row.unit_group,
+              expectedUnitGroup,
+            });
+            continue;
+          }
+          if (
+            currentFiscalPeriod === item.fiscalPeriod &&
+            item.row.unit_group !== null &&
+            item.row.value !== null
+          ) {
+            prior.push(item.row);
+            usableEvidenceIds.push(item.evidenceId);
+          } else {
+            exclusions.push({
+              evidenceId: item.evidenceId,
+              periodEnd: item.end,
+              reason: "prior_fiscal_period_mismatch",
+              cik,
+            });
+          }
+        }
+      }
+      if (exclusions.length) {
+        throw new DataSourceError({
+          source: "longport:statements",
+          message: `screen 排除了 ${exclusions.length} 条身份、币种或单位不合规的 Longbridge 行。`,
+          guidance: "请提供合法 10 位 CIK，且当前/上一期使用相同 CIK、currency 和 unit。",
+        });
+      }
+      const execution = await executeQuantTool(
+        "quant_screen",
+        {
+          rows: current,
+          ...(prior.length ? { priorRows: prior } : {}),
+          rankBy: rawArgs.rankBy ?? "value",
+          order: rawArgs.order ?? "desc",
+          limit: rawArgs.limit ?? 20,
+        },
+        createRepositoryReferenceSource(this.options.repository, run.sessionId),
+      );
+      if (!execution.ok) {
+        return {
+          result: textResult({ error: execution.error, code: execution.code }, true),
+          failed: true,
+          errorMessage: execution.error,
+        };
+      }
+      return this.recordComputeResult(
+        run,
+        execution.source,
+        execution.title,
+        {
+          ...execution.computed,
+          periodEnd: currentEnd ?? null,
+          inputEvidenceIds: [...new Set(usableEvidenceIds)],
+        },
+        [...new Set(usableEvidenceIds)],
+      );
+    } catch (error) {
+      return this.recordDataGap(
+        run,
+        "screen",
+        "longport:screen",
+        { ...rawArgs, ...(exclusions.length ? { exclusions } : {}) },
+        error,
+      );
+    }
+  }
+
+  private async handleYahooSummary(
+    run: RunContext,
+    rawArgs: Record<string, unknown>,
+    kind: YahooSummaryKind,
+  ): Promise<InternalToolExecution> {
+    const ticker = summaryTicker(rawArgs.ticker);
+    const tool = `yahoo_${kind}`;
+    const source = `yahoo:${kind}`;
+    if (!ticker)
+      return {
+        result: textResult({ error: "Invalid Yahoo ticker" }, true),
+        failed: true,
+        errorMessage: "Invalid ticker",
+      };
+    try {
+      const payload = await fetchYahooSummary(ticker, kind, this.options.yahooSummaryOptions);
+      const gap = payload.coverage.missing.length
+        ? this.recordDataGap(
+            run,
+            tool,
+            source,
+            { ticker, missing: payload.coverage.missing },
+            new DataSourceError({
+              source: "yahoo",
+              message: "Yahoo Finance 部分字段缺失或无效。",
+              guidance: "请披露有效数据之外的覆盖缺口。",
+            }),
+            undefined,
+            true,
+          )
+        : undefined;
+      return this.recordAndFormatDataTool(
+        run,
+        tool,
+        source,
+        yahooSummaryTitle(ticker, kind),
+        { ...payload, ...(gap?.evidenceId ? { coverageGapId: gap.evidenceId } : {}) },
+        undefined,
+        gap?.evidenceId,
+      );
+    } catch (error) {
+      return this.recordDataGap(
+        run,
+        tool,
+        source,
+        error instanceof YahooSummaryNoDataError
+          ? { ticker, missing: error.coverage.missing, analystCounts: error.analystCounts }
+          : error instanceof YahooSummaryInvalidFieldError
+            ? { ticker, invalidField: error.fieldPath, expected: error.expected }
+            : { ticker },
+        error instanceof DataSourceError
+          ? error
+          : new DataSourceError({
+              source: "yahoo",
+              message: "Yahoo Finance 响应处理失败。",
+              guidance: "请稍后重试或检查数据源。",
+            }),
+      );
+    }
   }
 
   private async handleYahooQuote(
@@ -1108,113 +2302,88 @@ export class AnchorMcpHttpServer {
     }
   }
 
-  private resolveSecTarget(rawArgs: Record<string, unknown>): string {
-    const candidate = rawArgs.tickerOrCik ?? rawArgs.ticker ?? rawArgs.cik;
-    return typeof candidate === "string" ? candidate.trim() : "";
-  }
-
-  private buildSecOptions(): SecRequestOptions {
-    const dynamicUa = this.options.getSecUserAgent?.();
-    return {
-      ...this.options.secRequestOptions,
-      ...(dynamicUa !== undefined ? { userAgent: dynamicUa } : {}),
-    };
-  }
-
-  private async handleSecCompanyFacts(
+  private async handleYahooSearch(
     run: RunContext,
+    toolName: "yahoo_find_instrument" | "yahoo_news",
     rawArgs: Record<string, unknown>,
   ): Promise<InternalToolExecution> {
-    const target = this.resolveSecTarget(rawArgs);
-    if (!target) {
+    const query = marketSearchQuerySchema.safeParse(rawArgs.query);
+    if (!query.success) {
       return {
-        result: textResult(
-          { error: 'sec_company_facts requires "tickerOrCik" (or "ticker"/"cik").' },
-          true,
-        ),
+        result: textResult({ error: "Expected a valid query (1–80 characters)." }, true),
         failed: true,
-        errorMessage: "Missing tickerOrCik",
+        errorMessage: "Invalid query",
       };
     }
-
+    const news = toolName === "yahoo_news";
+    const source = news ? "yahoo:news" : "yahoo:find_instrument";
     try {
-      const fn =
-        this.options.providers?.secCompanyFacts ??
-        ((t: string, opts?: SecRequestOptions): Promise<SecCompanyFactsResult> =>
-          fetchSecCompanyFacts(t, opts));
-      const payload = await fn(target, this.buildSecOptions());
+      const payload = await (news ? fetchYahooNews : fetchYahooInstruments)(
+        query.data,
+        this.options.yahooProviderOptions,
+      );
       return this.recordAndFormatDataTool(
         run,
-        "sec_company_facts",
-        "sec:company_facts",
-        `SEC EDGAR Company Facts: ${target.toUpperCase()}`,
+        toolName,
+        source,
+        news ? "Yahoo Finance News Metadata" : "Yahoo Finance Instrument Search",
         payload,
       );
     } catch (error) {
-      return this.recordDataGap(run, "sec_company_facts", "sec:company_facts", rawArgs, error);
+      return this.recordDataGap(run, toolName, source, { query: query.data }, error);
     }
   }
 
-  private async handleSecFilings(
+  private async handleYahooCorporateActions(
     run: RunContext,
     rawArgs: Record<string, unknown>,
   ): Promise<InternalToolExecution> {
-    const target = this.resolveSecTarget(rawArgs);
-    if (!target) {
+    const ticker = marketSymbolSchema.safeParse(
+      typeof rawArgs.ticker === "string" ? rawArgs.ticker.trim().toUpperCase() : rawArgs.ticker,
+    );
+    const { startDate, endDate } = rawArgs;
+    if (
+      !ticker.success ||
+      typeof startDate !== "string" ||
+      typeof endDate !== "string" ||
+      !validActionWindow(startDate, endDate)
+    ) {
       return {
         result: textResult(
-          { error: 'sec_filings requires "tickerOrCik" (or "ticker"/"cik").' },
+          {
+            error:
+              "Expected ticker and valid YYYY-MM-DD startDate/endDate (start inclusive, end exclusive, at most 3660 days).",
+          },
           true,
         ),
         failed: true,
-        errorMessage: "Missing tickerOrCik",
+        errorMessage: "Invalid corporate action query",
       };
     }
-
-    let forms: string[] | undefined;
-    if (rawArgs.forms !== undefined) {
-      const parsedForms = parseStringArray(rawArgs.forms, "forms");
-      if ("error" in parsedForms) {
-        return {
-          result: textResult({ error: parsedForms.error }, true),
-          failed: true,
-          errorMessage: parsedForms.error,
-        };
-      }
-      forms = parsedForms;
-    }
-
-    let limit: number | undefined;
-    if (rawArgs.limit !== undefined) {
-      if (!isFiniteNumber(rawArgs.limit) || rawArgs.limit <= 0) {
-        return {
-          result: textResult({ error: '"limit" must be a positive number.' }, true),
-          failed: true,
-          errorMessage: "Invalid limit",
-        };
-      }
-      limit = rawArgs.limit;
-    }
-
+    const toolName = "yahoo_corporate_actions";
+    const source = "yahoo:corporate_actions";
     try {
-      const fn =
-        this.options.providers?.secFilings ??
-        ((t: string, opts?: SecFilingsOptions): Promise<SecFilingsResult> =>
-          fetchSecFilings(t, opts));
-      const payload = await fn(target, {
-        ...this.buildSecOptions(),
-        ...(forms !== undefined ? { forms } : {}),
-        ...(limit !== undefined ? { limit } : {}),
-      });
+      const payload = await fetchYahooCorporateActions(
+        ticker.data,
+        startDate,
+        endDate,
+        this.options.yahooProviderOptions,
+      );
       return this.recordAndFormatDataTool(
         run,
-        "sec_filings",
-        "sec:filings",
-        `SEC EDGAR Filings: ${target.toUpperCase()}`,
+        toolName,
+        source,
+        `Yahoo Finance Corporate Actions: ${ticker.data}`,
         payload,
       );
     } catch (error) {
-      return this.recordDataGap(run, "sec_filings", "sec:filings", rawArgs, error);
+      return this.recordDataGap(
+        run,
+        toolName,
+        source,
+        { ticker: ticker.data, startDate, endDate },
+        error,
+      );
     }
   }
 
@@ -1226,6 +2395,8 @@ export class AnchorMcpHttpServer {
     inputEvidenceIds: string[],
     riskPriceHistoryEvidenceId?: string,
   ): InternalToolExecution {
+    const lifecycle = this.getRunLifecycleError(run);
+    if (lifecycle !== undefined) throw lifecycle;
     const timestamp = this.now();
     const rawPayload = {
       ...computed,
@@ -1503,11 +2674,34 @@ export class AnchorMcpHttpServer {
         failed: false,
       };
     } catch (error) {
+      if (error instanceof RunAgentLifecycleError) {
+        return {
+          result: textResult(
+            { error: error.message, code: error.errorCode, errorCode: error.errorCode },
+            true,
+          ),
+          failed: true,
+          errorMessage: error.message,
+          errorCode: error.errorCode,
+        };
+      }
       const message = error instanceof Error ? error.message : String(error);
+      const lifecycleCode = /^(RUN_CANCELLED|RUN_EXPIRED):/.exec(message)?.[1] as
+        | "RUN_CANCELLED"
+        | "RUN_EXPIRED"
+        | undefined;
       return {
-        result: textResult({ error: message, code: "AGENT_EXECUTION_ERROR" }, true),
+        result: textResult(
+          {
+            error: message,
+            code: lifecycleCode ?? "AGENT_EXECUTION_ERROR",
+            ...(lifecycleCode ? { errorCode: lifecycleCode } : {}),
+          },
+          true,
+        ),
         failed: true,
         errorMessage: message,
+        ...(lifecycleCode ? { errorCode: lifecycleCode } : {}),
       };
     }
   }
@@ -1633,7 +2827,9 @@ export class AnchorMcpHttpServer {
     toolName: string,
     rawArgs: Record<string, unknown>,
   ): Promise<InternalToolExecution> {
-    if (BUILTIN_TOOL_NAMES.has(toolName) || this.proxies.length === 0) {
+    const managedProxy = this.options.longport?.activeProxy;
+    const proxies = [...this.proxies, ...(managedProxy ? [managedProxy] : [])];
+    if (BUILTIN_TOOL_NAMES.has(toolName) || proxies.length === 0) {
       return {
         result: textResult({ error: `Unknown tool "${toolName}".`, code: "UNKNOWN_TOOL" }, true),
         failed: true,
@@ -1642,13 +2838,31 @@ export class AnchorMcpHttpServer {
     }
 
     let lastNotAllowed: ToolNotAllowedError | undefined;
-    for (const proxy of this.proxies) {
+    for (const proxy of proxies) {
       try {
         const proxyResult = await proxy.callTool(
           run.sessionId,
           toolName,
           rawArgs,
           this.options.onEvidenceRecorded,
+          Object.freeze({
+            sessionId: run.sessionId,
+            runId: run.runId,
+            ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
+            generation: run.generation,
+          }) satisfies PassthroughRunContext,
+          (requestContext) => {
+            const lifecycle = this.getRunContextError(run);
+            if (
+              requestContext.sessionId !== run.sessionId ||
+              requestContext.runId !== run.runId ||
+              requestContext.turnId !== run.turnId ||
+              requestContext.generation !== run.generation
+            ) {
+              throw new ProxyRunInactiveError("RUN_EXPIRED");
+            }
+            if (lifecycle !== undefined) throw new ProxyRunInactiveError(lifecycle.errorCode);
+          },
         );
         return {
           result: textResult(proxyResult.previewText, proxyResult.isError),
@@ -1657,11 +2871,19 @@ export class AnchorMcpHttpServer {
           ...(proxyResult.isError ? { errorMessage: proxyResult.record.summary } : {}),
         };
       } catch (error) {
+        if (error instanceof ProxyRunInactiveError) {
+          return {
+            result: textResult({ error: error.message, errorCode: error.errorCode }, true),
+            failed: true,
+            errorMessage: error.message,
+            errorCode: error.errorCode,
+          };
+        }
         if (error instanceof ToolNotAllowedError) {
           lastNotAllowed = error;
           continue;
         }
-        const message = error instanceof Error ? error.message : String(error);
+        const message = "外部数据源不可用，请检查数据源配置。";
         return {
           result: textResult({ error: message }, true),
           failed: true,
@@ -1682,6 +2904,7 @@ export class AnchorMcpHttpServer {
         ),
         failed: true,
         errorMessage: lastNotAllowed.message,
+        errorCode: "TOOL_NOT_ALLOWED",
       };
     }
 
@@ -1690,5 +2913,18 @@ export class AnchorMcpHttpServer {
       failed: true,
       errorMessage: `Unknown tool ${toolName}`,
     };
+  }
+
+  private getRunContextError(run: RunContext): RunLifecycleError | undefined {
+    const lifecycle = this.getRunLifecycleError(run);
+    if (lifecycle !== undefined) return lifecycle;
+    const current = this.runs.get(run.runId);
+    if (current !== run || current.turnId !== run.turnId || current.generation !== run.generation) {
+      return new RunLifecycleError(
+        "RUN_EXPIRED",
+        "MCP run no longer belongs to the active turn generation.",
+      );
+    }
+    return undefined;
   }
 }

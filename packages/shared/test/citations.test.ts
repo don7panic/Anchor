@@ -17,7 +17,7 @@ function makeEvidence(evidenceId: string, overrides: Partial<EvidenceRecord> = {
     evidenceId,
     sessionId: "sess_test_1",
     kind: "data",
-    source: "SEC EDGAR",
+    source: "Longbridge",
     title: `Evidence ${evidenceId}`,
     asOf: "2026-12-19T00:00:00Z",
     summary: `Summary for ${evidenceId}`,
@@ -55,7 +55,7 @@ describe("citations (TC-CIT-01..04)", () => {
     expect(firstSource).toBeDefined();
     if (firstSource) {
       expect(sourceLine(firstSource)).toBe(
-        "[1] Revenue Growth (SEC EDGAR, as of 2026-12-19T00:00:00Z)",
+        "[1] Revenue Growth (Longbridge, as of 2026-12-19T00:00:00Z)",
       );
     }
   });

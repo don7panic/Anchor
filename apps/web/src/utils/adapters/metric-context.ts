@@ -32,19 +32,7 @@ function evidenceSymbol(
   if (record.kind !== "data") return undefined;
   const snapshot = snapshots.find((item) => item.evidenceId === record.evidenceId);
   if (snapshot) return snapshot.symbol;
-  if (record.source !== "sec:company_facts") return undefined;
-  const payload = object(record.rawPayload);
-  const ticker = payload?.ticker;
-  const cik = payload?.cik;
-  // SEC's resolved ticker is available for ticker requests. A CIK alone does not establish a trading symbol.
-  return typeof ticker === "string" &&
-    /^[A-Z][A-Z0-9.\-]{0,15}$/.test(ticker) &&
-    typeof cik === "string" &&
-    /^\d{10}$/.test(cik) &&
-    record.url === `https://www.sec.gov/edgar/browse/?CIK=${cik}` &&
-    record.title === `SEC EDGAR Company Facts: ${ticker}`
-    ? ticker
-    : undefined;
+  return undefined;
 }
 
 /** Attribute each metric to its own audited observation, never the session ticker. */
@@ -55,14 +43,7 @@ export function metricView(
 ): MetricView {
   const record = records.get(metric.evidenceId);
   const payload = object(record?.rawPayload);
-  const financial = record?.kind === "data" && record.source === "sec:company_facts";
-  const candidate = financial ? object(object(payload?.metrics)?.[metric.label]) : undefined;
-  const fact =
-    candidate?.value === metric.value &&
-    candidate.unit === metric.unit &&
-    candidate.end === metric.asOf
-      ? candidate
-      : undefined;
+  const financial = false;
   // Compute references identify inputs only; they do not establish the metric's subject.
   const ids =
     record?.kind === "compute" && Array.isArray(payload?.inputEvidenceIds)
@@ -73,8 +54,8 @@ export function metricView(
     return input ? evidenceSymbol(input, snapshots) : undefined;
   });
   const computation = record?.kind === "compute" ? payload : undefined;
-  const fy = fact?.fy;
-  const fp = fact?.fp;
+  const fy = undefined;
+  const fp = undefined;
   return {
     ...metric,
     symbol: record ? evidenceSymbol(record, snapshots) : undefined,
@@ -85,10 +66,10 @@ export function metricView(
       record?.kind === "compute" &&
       (ids.length === 0 || inputSymbols.some((symbol) => symbol === undefined)),
     financial,
-    start: date(financial ? fact?.start : computation?.from),
-    end: date(financial ? fact?.end : computation?.to),
+    start: date(computation?.from),
+    end: date(computation?.to),
     fy: typeof fy === "number" && Number.isInteger(fy) && fy >= 1900 && fy <= 9999 ? fy : undefined,
     fp: typeof fp === "string" && /^(?:FY|Q[1-4]|H[12]|M[1-9]|M1[0-2])$/.test(fp) ? fp : undefined,
-    filed: date(fact?.filed),
+    filed: undefined,
   };
 }

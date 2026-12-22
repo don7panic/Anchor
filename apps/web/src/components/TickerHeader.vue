@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import MetricTooltip from "@/components/MetricTooltip.vue";
 import PriceChart from "@/components/PriceChart.vue";
 import ReportReferences from "@/components/ReportReferences.vue";
 import { type MarketGroup, selectMarketHistory } from "@/utils/adapters/research-report";
@@ -49,7 +50,7 @@ const metrics = computed(() => {
         <button v-for="market in markets" :key="keyOf(market)" type="button" :aria-pressed="selected === market" class="rounded border px-2 py-1 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" :class="selected === market ? 'bg-primary text-primary-foreground' : 'bg-card'" @click="selectedKey = keyOf(market)">{{ market.symbol }} · {{ market.currency }}</button>
       </div>
     </div>
-    <div v-if="selected" class="grid min-w-0 gap-3" :class="history ? 'sm:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)]' : ''">
+    <div v-if="selected" class="grid min-w-0 gap-4" :class="history ? 'lg:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)]' : ''">
       <div class="min-w-0 space-y-2">
         <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
           <h2 data-testid="ticker-symbol" class="text-xl font-bold tracking-tight">{{ selected.symbol }}</h2>
@@ -62,13 +63,13 @@ const metrics = computed(() => {
           <span v-if="!quote" class="text-xs text-muted-foreground">报价未覆盖</span>
         </div>
         <dl class="flex flex-wrap gap-x-4 gap-y-1.5">
-          <div v-for="metric in metrics" :key="metric.label"><dt class="text-[11px] text-muted-foreground">{{ metric.label }}</dt><dd class="mt-0.5 text-xs font-semibold">{{ metric.value }}</dd></div>
+          <div v-for="metric in metrics" :key="metric.label"><dt class="text-[11px] text-muted-foreground"><MetricTooltip :label="metric.label" /></dt><dd class="mt-0.5 text-xs font-semibold tabular-nums">{{ metric.value }}</dd></div>
         </dl>
         <p v-if="quote" class="flex flex-wrap items-center gap-x-1 text-[11px] text-muted-foreground">报价截止 {{ formatDateTime(quote.asOf) }} <ReportReferences :ids="[quote.evidenceId]" :sources="sources" @select="emit('selectCitation', $event)" /></p>
       </div>
-      <div v-if="history" :key="keyOf(selected)" data-testid="frozen-market-history" class="min-w-0 border-t pt-2 sm:border-l sm:border-t-0 sm:pl-3 sm:pt-0">
-        <PriceChart :points="history.series" :as-of="history.asOf" :currency="history.currency" :period="period" @update:period="period = $event" compact />
-        <p class="mt-1 flex flex-wrap items-center gap-x-1 text-[11px] text-muted-foreground">历史行情截止 {{ formatDateTime(history.asOf) }} <ReportReferences :ids="[history.evidenceId]" :sources="sources" @select="emit('selectCitation', $event)" /></p>
+      <div v-if="history" :key="keyOf(selected)" data-testid="frozen-market-history" class="min-w-0 border-t border-border/60 pt-3 lg:border-l lg:border-t-0 lg:pl-4 lg:pt-0">
+        <PriceChart :points="history.series" :as-of="history.marketDate ?? history.asOf" :currency="history.currency" :period="period" @update:period="period = $event" compact />
+        <p class="mt-1 flex flex-wrap items-center gap-x-1 text-[11px] text-muted-foreground">历史行情截止 {{ formatDateTime(history.asOf) }}<template v-if="history.priceBasis === 'provider_close'"> · Yahoo 原始返回收盘价</template> <ReportReferences :ids="[history.evidenceId]" :sources="sources" @select="emit('selectCitation', $event)" /></p>
       </div>
       <p v-else class="text-xs text-muted-foreground">历史走势未覆盖</p>
     </div>

@@ -703,7 +703,7 @@ describe("quant_* security hardening & invalid input rejection", () => {
       );
       expect(forbiddenRes.ok).toBe(false);
       if (!forbiddenRes.ok) {
-        expect(forbiddenRes.code).toBe("INVALID_ARGUMENTS");
+        expect(forbiddenRes.code).toBe("INVALID_REFERENCE");
       }
     }
 

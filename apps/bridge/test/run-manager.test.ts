@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { EvidenceRecord, SessionTurn, WorkbenchEvent } from "@anchor/shared";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LocalAgentProfile } from "../src/acp/agent-profiles.js";
 import { AUTO_OVERVIEW_REQUIREMENT } from "../src/acp/final-report.js";
 import type { AcpRunResult, AcpSessionRunnerOptions } from "../src/acp/session-runner.js";
@@ -73,6 +73,35 @@ function makeEvidenceRecord(index: number, summary: string): EvidenceRecord {
     asOf: "2026-12-19T12:00:00.000Z",
     summary,
     rawPayload: { index },
+  };
+}
+
+async function callMcpJsonRpc(
+  endpoint: string,
+  payload: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify(payload),
+  });
+  return (await response.json()) as Record<string, unknown>;
+}
+
+function parseToolResult(rpcResponse: Record<string, unknown>): {
+  isError: boolean;
+  parsed: Record<string, unknown>;
+} {
+  const result = (rpcResponse.result ?? {}) as {
+    content?: Array<{ type: string; text?: string }>;
+    isError?: boolean;
+  };
+  return {
+    isError: Boolean(result.isError),
+    parsed: JSON.parse(result.content?.[0]?.text ?? "{}") as Record<string, unknown>,
   };
 }
 
@@ -190,18 +219,18 @@ describe("buildPriorTurnsContext & truncateSpecialistBrief", () => {
     expect(Buffer.byteLength(full, "utf8")).toBeLessThanOrEqual(MAX_PRIOR_TURNS_CONTEXT_BYTES);
 
     // Many turns exceeding 2 KB budget should omit earlier turns and keep the latest
-    const manyTurns = Array.from({ length: 20 }, (_, i) =>
+    const manyTurns = Array.from({ length: 40 }, (_, i) =>
       makeTurnRecord(
         i + 1,
         "COMPLETED",
         `Question number ${i + 1} about AAPL financials and peers`,
-        `Detailed answer for turn ${i + 1}: `.repeat(10),
+        `Detailed answer for turn ${i + 1}: `.repeat(40),
       ),
     );
     const bounded = buildPriorTurnsContext(manyTurns, MAX_PRIOR_TURNS_CONTEXT_BYTES);
     expect(Buffer.byteLength(bounded, "utf8")).toBeLessThanOrEqual(MAX_PRIOR_TURNS_CONTEXT_BYTES);
     expect(bounded).toContain("omitted");
-    expect(bounded).toContain("### Turn 20 (auto)");
+    expect(bounded).toContain("### Turn 40 (auto)");
 
     // Tiny budget truncates latest turn safely
     const tiny = buildPriorTurnsContext(manyTurns, 24);
@@ -277,6 +306,93 @@ describe("RunManager & AcpSessionRunner integration", () => {
     await mcpServer.close();
     repository.close();
     rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("rejects approved plans from other sessions, non-Plan turns, stale plans, failed plans, and oversized UTF-8 markdown", () => {
+    const createTurnWithReport = (input: {
+      id: string;
+      sessionId: string;
+      mode?: "auto" | "plan";
+      status?: SessionTurn["status"];
+      markdown?: string;
+    }) => {
+      const turn = repository.createTurn({
+        id: input.id,
+        sessionId: input.sessionId,
+        prompt: "Draft or execute a research plan",
+        mode: input.mode ?? "plan",
+        agentId: "agy",
+        status: input.status ?? "COMPLETED",
+      });
+      const snapshot = repository.saveReportSnapshot(input.sessionId, {
+        schemaVersion: 1,
+        sessionId: input.sessionId,
+        title: input.id,
+        markdown: input.markdown ?? "# Approved plan\\n\\n1. Collect evidence.",
+        frozenEvidence: [],
+        audit: { validCitations: [], missingCitations: [], unusedEvidenceIds: [] },
+        generatedAt: "2026-12-19T12:00:00.000Z",
+      });
+      repository.updateTurnStatus(turn.id, input.status ?? "COMPLETED", {
+        reportSnapshotId: snapshot.id,
+        completedAt: "2026-12-19T12:01:00.000Z",
+      });
+      return turn.id;
+    };
+
+    const session = repository.createSession({
+      title: "Approved plan guards",
+      preferredAgent: "agy",
+    });
+    const otherSession = repository.createSession({
+      title: "Other session",
+      preferredAgent: "agy",
+    });
+    const stalePlanId = createTurnWithReport({ id: "plan-stale", sessionId: session.id });
+    const latestPlanId = createTurnWithReport({ id: "plan-latest", sessionId: session.id });
+    const otherSessionPlanId = createTurnWithReport({
+      id: "plan-other-session",
+      sessionId: otherSession.id,
+    });
+    const autoTurnId = createTurnWithReport({
+      id: "turn-auto",
+      sessionId: session.id,
+      mode: "auto",
+    });
+    const failedPlanId = createTurnWithReport({
+      id: "plan-failed",
+      sessionId: session.id,
+      status: "FAILED",
+    });
+    const oversizedPlanId = createTurnWithReport({
+      id: "plan-oversized",
+      sessionId: session.id,
+      markdown: "计划".repeat(20_000),
+    });
+
+    expect(() =>
+      runManager.startTurn(session.id, {
+        prompt: "Execute",
+        approvedPlanTurnId: otherSessionPlanId,
+      }),
+    ).toThrow("must belong to the requested session");
+    expect(() =>
+      runManager.startTurn(session.id, { prompt: "Execute", approvedPlanTurnId: autoTurnId }),
+    ).toThrow("must reference a Plan turn");
+    expect(() =>
+      runManager.startTurn(session.id, { prompt: "Execute", approvedPlanTurnId: stalePlanId }),
+    ).toThrow("must reference the latest Plan turn");
+    expect(() =>
+      runManager.startTurn(session.id, { prompt: "Execute", approvedPlanTurnId: failedPlanId }),
+    ).toThrow("must reference a completed Plan turn");
+    expect(() =>
+      runManager.startTurn(session.id, {
+        prompt: "Execute",
+        approvedPlanTurnId: oversizedPlanId,
+      }),
+    ).toThrow("exceeds the 32KB UTF-8 limit");
+    expect(repository.listTurns(session.id)).toHaveLength(5);
+    expect(repository.getTurn(latestPlanId)?.status).toBe("COMPLETED");
   });
 
   it("sets Full Access only for resolved Codex ACP main, specialist and retry runners", async () => {
@@ -366,6 +482,184 @@ describe("RunManager & AcpSessionRunner integration", () => {
     } finally {
       finishMain(result);
       await runManager.shutdown();
+    }
+  });
+
+  it("passes each specialist role through the run-manager MCP allowlist", async () => {
+    const roles = ["equity", "macro", "quant", "risk"] as const;
+    const checks: Array<{ role: string; listed: boolean; called: boolean }> = [];
+    let finishMain!: (result: AcpRunResult) => void;
+    const session = repository.createSession({
+      title: "Specialist allowlist",
+      preferredAgent: "agy",
+    });
+    const evidence = repository.recordEvidence({
+      sessionId: session.id,
+      kind: "data",
+      source: "fixture",
+      title: "Specialist allowlist fixture",
+      asOf: "2026-12-19T12:00:00.000Z",
+      summary: "Specialist allowlist fixture",
+      rawPayload: { fixture: true },
+    });
+
+    runManager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      createRunner: (options) => {
+        const role = options.extraEnv?.ANCHOR_SPECIALIST_ROLE;
+        if (role === undefined) {
+          return {
+            run: async () =>
+              new Promise<AcpRunResult>((resolve) => {
+                finishMain = resolve;
+              }),
+            terminate: async () => {},
+          };
+        }
+
+        return {
+          run: async () => {
+            const listed = await callMcpJsonRpc(options.mcpUrl, {
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/list",
+              params: {},
+            });
+            const tools = ((listed.result as { tools?: Array<{ name: string }> })?.tools ?? []).map(
+              (tool) => tool.name,
+            );
+            expect(tools).toContain("yahoo_quote");
+            expect(tools).not.toContain("run_agent");
+            expect(tools).not.toContain("use_skill");
+
+            const called = parseToolResult(
+              await callMcpJsonRpc(options.mcpUrl, {
+                jsonrpc: "2.0",
+                id: 2,
+                method: "tools/call",
+                params: { name: "yahoo_quote", arguments: { ticker: "AAPL" } },
+              }),
+            );
+            expect(called.isError).toBe(false);
+            checks.push({ role, listed: tools.includes("yahoo_quote"), called: true });
+
+            return {
+              acpSessionId: `specialist-${role}`,
+              stopReason: "end_turn",
+              finalMessage: `# ${role} report [${evidence.evidenceId}]`,
+              stderr: "",
+              initializeResponse: { protocolVersion: 1 },
+              newSessionResponse: { sessionId: `specialist-${role}` },
+            };
+          },
+          terminate: async () => {},
+        };
+      },
+    });
+
+    const main = runManager.startRun(session.id, { prompt: "Run specialists", mode: "auto" });
+
+    try {
+      for (const role of roles) {
+        await runManager.runSpecialist({
+          runId: main.runId,
+          sessionId: session.id,
+          agent: role,
+          brief: `Check ${role}`,
+          task: `Check ${role}`,
+          evidenceIds: [evidence.evidenceId],
+        });
+      }
+      expect(checks).toEqual(roles.map((role) => ({ role, listed: true, called: true })));
+    } finally {
+      finishMain({
+        acpSessionId: "main",
+        stopReason: "end_turn",
+        finalMessage: `# Main report [${evidence.evidenceId}]`,
+        stderr: "",
+        initializeResponse: { protocolVersion: 1 },
+        newSessionResponse: { sessionId: "main" },
+      });
+      await main.done;
+    }
+  });
+
+  it("creates launchTurn shared budgets with a four-read evidence reserve", async () => {
+    const registered: Array<{
+      sessionId: string;
+      options?: Parameters<AnchorMcpHttpServer["registerRun"]>[1];
+    }> = [];
+    const originalRegisterRun = mcpServer.registerRun.bind(mcpServer);
+    const registerSpy = vi
+      .spyOn(mcpServer, "registerRun")
+      .mockImplementation((sessionId, options) => {
+        registered.push({ sessionId, options });
+        return originalRegisterRun(sessionId, options);
+      });
+
+    const manager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      createRunner: () => ({
+        run: async () => {
+          const evidence = repository.listEvidence(registered.at(-1)?.sessionId ?? "")[0];
+          if (evidence === undefined) throw new Error("Missing budget probe evidence");
+          return {
+            acpSessionId: "budget-probe",
+            stopReason: "end_turn",
+            finalMessage: `# Budget probe report\n\nEvidence remains available [${evidence.evidenceId}].`,
+            stderr: "",
+            initializeResponse: { protocolVersion: 1 },
+            newSessionResponse: { sessionId: "budget-probe" },
+          };
+        },
+        terminate: async () => {},
+      }),
+    });
+
+    const runProbe = async (maxToolCalls: number | undefined) => {
+      const session = repository.createSession({
+        title: "Shared budget probe",
+        preferredAgent: "agy",
+      });
+      repository.recordEvidence({
+        sessionId: session.id,
+        kind: "data",
+        source: "fixture",
+        title: "Budget probe evidence",
+        asOf: "2026-12-19",
+        summary: "Budget probe evidence",
+        rawPayload: { probe: true },
+        createdAt: "2026-12-19T00:00:00.000Z",
+      });
+      const handle = manager.startTurn(session.id, {
+        prompt: "Probe shared budget limits",
+        ...(maxToolCalls !== undefined ? { maxToolCalls } : {}),
+      });
+      const result = await handle.done;
+      expect(result.status).toBe("COMPLETED");
+    };
+
+    try {
+      await runProbe(undefined);
+      await runProbe(3);
+
+      expect(registered[0]?.options?.sharedBudget).toEqual({
+        used: 0,
+        limit: DEFAULT_MAX_TOOL_CALLS,
+        softLimit: 26,
+      });
+      expect(registered[1]?.options?.sharedBudget).toEqual({
+        used: 0,
+        limit: DEFAULT_MAX_TOOL_CALLS,
+        softLimit: 0,
+      });
+    } finally {
+      registerSpy.mockRestore();
+      await manager.shutdown();
     }
   });
 
@@ -627,6 +921,401 @@ describe("RunManager & AcpSessionRunner integration", () => {
     expect(repository.getSession(session.id)?.status).toBe("FAILED");
   });
 
+  it("claims cancellation terminal state only once", async () => {
+    let finishRunner!: (result: AcpRunResult) => void;
+    let terminateCalls = 0;
+    const session = repository.createSession({
+      title: "Single terminal claim",
+      preferredAgent: "agy",
+    });
+
+    runManager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      createRunner: () => ({
+        run: async () =>
+          new Promise<AcpRunResult>((resolve) => {
+            finishRunner = resolve;
+          }),
+        terminate: async () => {
+          terminateCalls += 1;
+          finishRunner({
+            acpSessionId: "single-terminal-claim",
+            stopReason: "end_turn",
+            finalMessage: "# Interrupted",
+            stderr: "",
+            initializeResponse: { protocolVersion: 1 },
+            newSessionResponse: { sessionId: "single-terminal-claim" },
+          });
+        },
+      }),
+    });
+
+    const handle = runManager.startRun(session.id, { prompt: "Wait" });
+    const firstCancel = runManager.cancelRun(session.id);
+    const secondCancel = await runManager.cancelRun(session.id);
+
+    expect(secondCancel).toBe(false);
+    expect(await firstCancel).toBe(true);
+    expect((await handle.done).status).toBe("INTERRUPTED");
+    expect(terminateCalls).toBe(1);
+  });
+
+  it("terminates timeout and tool-budget runs only once across abort and finally", async () => {
+    type RunnerRecord = {
+      terminateCount: number;
+      resolve: (result: AcpRunResult) => void;
+    };
+    const runners: RunnerRecord[] = [];
+    const manager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      createRunner: () => {
+        const record = {
+          terminateCount: 0,
+          resolve: undefined as RunnerRecord["resolve"] | undefined,
+        };
+        const runner: AcpSessionRunnerLike = {
+          run: async () =>
+            new Promise<AcpRunResult>((resolve) => {
+              record.resolve = resolve;
+            }),
+          terminate: async () => {
+            record.terminateCount += 1;
+            record.resolve?.({
+              acpSessionId: "aborted-run",
+              stopReason: "cancelled",
+              finalMessage: "",
+              stderr: "",
+              initializeResponse: { protocolVersion: 1 },
+              newSessionResponse: { sessionId: "aborted-run" },
+            });
+          },
+        };
+        runners.push(record as RunnerRecord);
+        return runner;
+      },
+    });
+
+    const timeoutSession = repository.createSession({
+      title: "Timeout termination",
+      preferredAgent: "agy",
+    });
+    const timeoutHandle = manager.startRun(timeoutSession.id, {
+      prompt: "timeout",
+      runTimeoutMs: 10,
+    });
+    expect((await timeoutHandle.done).status).toBe("FAILED");
+    expect(runners[0]?.terminateCount).toBe(1);
+
+    const budgetSession = repository.createSession({
+      title: "Budget termination",
+      preferredAgent: "agy",
+    });
+    const budgetHandle = manager.startRun(budgetSession.id, { prompt: "budget" });
+    manager.handleToolCalled({
+      runId: budgetHandle.runId,
+      sessionId: budgetSession.id,
+      turnId: budgetHandle.turnId,
+      toolName: "yahoo_quote",
+      callCount: 31,
+      callId: "budget-termination",
+      status: "failed",
+      errorCode: "TOOL_BUDGET_EXCEEDED",
+    });
+    expect((await budgetHandle.done).status).toBe("FAILED");
+    expect(runners[1]?.terminateCount).toBe(1);
+    expect(manager.getActiveRunCount()).toBe(0);
+  });
+
+  it("RP-04B recovers a soft-limited run in one read-only terminal generation", async () => {
+    const session = repository.createSession({
+      title: "Terminal recovery",
+      ticker: "AAPL",
+      preferredAgent: "agy",
+    });
+    const seed = repository.recordEvidence({
+      sessionId: session.id,
+      kind: "data",
+      source: "fixture",
+      title: "Terminal seed",
+      asOf: "2026-12-19T12:00:00.000Z",
+      summary: "Existing terminal evidence",
+      rawPayload: { value: 42 },
+    });
+    const registrations: Array<{
+      runId: string;
+      options?: Parameters<AnchorMcpHttpServer["registerRun"]>[1];
+    }> = [];
+    const originalRegisterRun = mcpServer.registerRun.bind(mcpServer);
+    const registerSpy = vi
+      .spyOn(mcpServer, "registerRun")
+      .mockImplementation((sessionId, options) => {
+        const runId = originalRegisterRun(sessionId, options);
+        registrations.push({ runId, options });
+        return runId;
+      });
+    let resolvePrimaryRun!: (result: AcpRunResult) => void;
+    let primaryTerminatedBeforeRunReady = false;
+    let primaryTerminationCount = 0;
+    let runnerCount = 0;
+    let terminalRunCalls = 0;
+    let quoteCalls = 0;
+
+    const manager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      onEvent: (event) => events.push(event),
+      createRunner: (options) => {
+        runnerCount += 1;
+        if (runnerCount === 1) {
+          return {
+            run: async () => {
+              const listed = await callMcpJsonRpc(options.mcpUrl, {
+                jsonrpc: "2.0",
+                id: 1,
+                method: "tools/list",
+                params: {},
+              });
+              const tools = (
+                (listed.result as { tools?: Array<{ name: string }> })?.tools ?? []
+              ).map((tool) => tool.name);
+              expect(tools).toContain("yahoo_quote");
+              expect(tools).not.toContain("run_agent");
+
+              const firstQuote = await callMcpJsonRpc(options.mcpUrl, {
+                jsonrpc: "2.0",
+                id: 2,
+                method: "tools/call",
+                params: { name: "yahoo_quote", arguments: { ticker: "AAPL" } },
+              });
+              expect(parseToolResult(firstQuote).isError).toBe(false);
+              quoteCalls += 1;
+
+              const softRejected = await callMcpJsonRpc(options.mcpUrl, {
+                jsonrpc: "2.0",
+                id: 3,
+                method: "tools/call",
+                params: { name: "yahoo_quote", arguments: { ticker: "AAPL" } },
+              });
+              expect(parseToolResult(softRejected).parsed.errorCode).toBe("TOOL_BUDGET_SOFT_LIMIT");
+
+              return await new Promise<AcpRunResult>((resolve) => {
+                resolvePrimaryRun = resolve;
+                if (primaryTerminatedBeforeRunReady) {
+                  resolvePrimaryRun({
+                    acpSessionId: "primary-terminal",
+                    stopReason: "cancelled",
+                    finalMessage: "",
+                    stderr: "",
+                    initializeResponse: { protocolVersion: 1 },
+                    newSessionResponse: { sessionId: "primary-terminal" },
+                  });
+                }
+              });
+            },
+            terminate: async () => {
+              primaryTerminationCount += 1;
+              if (resolvePrimaryRun === undefined) {
+                primaryTerminatedBeforeRunReady = true;
+                return;
+              }
+              resolvePrimaryRun({
+                acpSessionId: "primary-terminal",
+                stopReason: "cancelled",
+                finalMessage: "",
+                stderr: "",
+                initializeResponse: { protocolVersion: 1 },
+                newSessionResponse: { sessionId: "primary-terminal" },
+              });
+            },
+          };
+        }
+
+        return {
+          run: async () => {
+            terminalRunCalls += 1;
+            const listed = await callMcpJsonRpc(options.mcpUrl, {
+              jsonrpc: "2.0",
+              id: 4,
+              method: "tools/list",
+              params: {},
+            });
+            const tools = ((listed.result as { tools?: Array<{ name: string }> })?.tools ?? []).map(
+              (tool) => tool.name,
+            );
+            expect(tools).toEqual(["get_evidence", "list_evidence"]);
+
+            const listedEvidence = await callMcpJsonRpc(options.mcpUrl, {
+              jsonrpc: "2.0",
+              id: 5,
+              method: "tools/call",
+              params: { name: "list_evidence", arguments: {} },
+            });
+            expect(parseToolResult(listedEvidence).parsed.count).toBe(2);
+            return {
+              acpSessionId: "terminal-only",
+              stopReason: "end_turn",
+              finalMessage: `# Terminal report [${seed.evidenceId}]`,
+              stderr: "",
+              initializeResponse: { protocolVersion: 1 },
+              newSessionResponse: { sessionId: "terminal-only" },
+            };
+          },
+          terminate: async () => {},
+        };
+      },
+    });
+    runManager = manager;
+
+    try {
+      const handle = manager.startRun(session.id, {
+        prompt: "Complete the report from collected evidence",
+        mode: "plan",
+        maxToolCalls: 5,
+        runTimeoutMs: 2_000,
+      });
+      const result = await handle.done;
+      expect(result.status).toBe("COMPLETED");
+      expect(primaryTerminationCount).toBe(1);
+      expect(runnerCount).toBe(2);
+      expect(terminalRunCalls).toBe(1);
+      expect(quoteCalls).toBe(1);
+      expect(registrations).toHaveLength(2);
+      expect(registrations[1]?.options?.terminalReadOnly).toBe(true);
+      expect(registrations[1]?.options?.allowDelegation).toBe(false);
+      expect(registrations[1]?.options?.turnId).toBe(registrations[0]?.options?.turnId);
+      expect(registrations[1]?.options?.generation).toBe(registrations[0]?.options?.generation);
+      expect(registrations[1]?.options?.sharedBudget).toBe(registrations[0]?.options?.sharedBudget);
+      expect(registrations[0]?.options?.sharedBudget?.used).toBe(2);
+      expect(mcpServer.getSessionIdForRun(registrations[0]?.runId ?? "")).toBe(session.id);
+      expect(result.reportId).toBeTruthy();
+      expect(events.filter((event) => event.type === "run.completed")).toHaveLength(1);
+    } finally {
+      registerSpy.mockRestore();
+      await manager.shutdown();
+    }
+  });
+
+  it("RP-04B starts terminal recovery from the absolute deadline reserve", async () => {
+    const session = repository.createSession({
+      title: "Deadline reserve",
+      preferredAgent: "agy",
+    });
+    let runnerCount = 0;
+    const manager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      createRunner: () => {
+        runnerCount += 1;
+        if (runnerCount === 1) {
+          let resolvePrimaryRun!: (result: AcpRunResult) => void;
+          return {
+            run: async () =>
+              new Promise<AcpRunResult>((resolve) => {
+                resolvePrimaryRun = resolve;
+              }),
+            terminate: async () => {
+              resolvePrimaryRun({
+                acpSessionId: "deadline-primary",
+                stopReason: "cancelled",
+                finalMessage: "",
+                stderr: "",
+                initializeResponse: { protocolVersion: 1 },
+                newSessionResponse: { sessionId: "deadline-primary" },
+              });
+            },
+          };
+        }
+        return {
+          run: async () => ({
+            acpSessionId: "deadline-terminal",
+            stopReason: "end_turn",
+            finalMessage: "# Deadline terminal",
+            stderr: "",
+            initializeResponse: { protocolVersion: 1 },
+            newSessionResponse: { sessionId: "deadline-terminal" },
+          }),
+          terminate: async () => {},
+        };
+      },
+    });
+
+    const handle = manager.startRun(session.id, {
+      prompt: "Finish from existing evidence",
+      mode: "plan",
+      runTimeoutMs: 80,
+    });
+    const result = await handle.done;
+    expect(result.status).toBe("COMPLETED");
+    expect(runnerCount).toBe(2);
+  });
+
+  it("preserves successful and cancelled run results through terminal cleanup", async () => {
+    const createResult = (sessionId: string): AcpRunResult => ({
+      acpSessionId: sessionId,
+      stopReason: "end_turn",
+      finalMessage: "# Result",
+      stderr: "",
+      initializeResponse: { protocolVersion: 1 },
+      newSessionResponse: { sessionId },
+    });
+    let resolveCancelled!: (result: AcpRunResult) => void;
+    let runCount = 0;
+    const manager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      createRunner: () => {
+        runCount += 1;
+        if (runCount === 1) {
+          return {
+            run: async () => createResult("successful-result"),
+            terminate: async () => {},
+          };
+        }
+        return {
+          run: async () =>
+            new Promise<AcpRunResult>((resolve) => {
+              resolveCancelled = resolve;
+            }),
+          terminate: async () => {
+            resolveCancelled(createResult("cancelled-result"));
+          },
+        };
+      },
+    });
+
+    const successfulSession = repository.createSession({
+      title: "Successful result",
+      preferredAgent: "agy",
+    });
+    const successful = await manager.startRun(successfulSession.id, {
+      prompt: "Complete",
+      mode: "plan",
+    }).done;
+    expect(successful.status).toBe("COMPLETED");
+    expect(successful.sessionId).toBe(successfulSession.id);
+
+    const cancelledSession = repository.createSession({
+      title: "Cancelled result",
+      preferredAgent: "agy",
+    });
+    const cancelledHandle = manager.startRun(cancelledSession.id, {
+      prompt: "Cancel",
+      mode: "plan",
+    });
+    await manager.cancelRun(cancelledSession.id);
+    const cancelled = await cancelledHandle.done;
+    expect(cancelled.status).toBe("INTERRUPTED");
+    expect(cancelled.sessionId).toBe(cancelledSession.id);
+    await manager.shutdown();
+  });
+
   it("TC-SEC-07: kills detached process group (including SIGTERM-ignoring grandchild) on cancelRun and cleans 0700 workdir", async () => {
     const session = repository.createSession({
       title: "Grandchild Cleanup Test",
@@ -736,6 +1425,23 @@ describe("RunManager & AcpSessionRunner integration", () => {
       callId: "call-1",
       status: "started",
     });
+    runManager.handleToolCalled({
+      runId: "run-1",
+      sessionId: s1.id,
+      toolName: "yahoo_quote",
+      callCount: 1,
+      callId: "call-budget",
+      status: "failed",
+      error: "localized budget message",
+      errorCode: "TOOL_BUDGET_EXCEEDED",
+    });
+    const propagatedBudgetEvent = events.find(
+      (event) => event.type === "tool.called" && event.callId === "call-budget",
+    );
+    expect(propagatedBudgetEvent?.type).toBe("tool.called");
+    if (propagatedBudgetEvent?.type === "tool.called") {
+      expect(propagatedBudgetEvent.errorCode).toBe("TOOL_BUDGET_EXCEEDED");
+    }
 
     // Test DATA_SOURCE_ERROR, non-Error throw, active-run conflict, shutdown, and aborted-but-resolved runner
     let resolvePending!: (value: AcpRunResult) => void;
@@ -764,7 +1470,7 @@ describe("RunManager & AcpSessionRunner integration", () => {
       createRunner: (_opts: AcpSessionRunnerOptions): AcpSessionRunnerLike => ({
         run: async () => {
           if (runnerMode === "data_source") {
-            throw new Error("DATA_SOURCE_ERROR: sec_filings rate limited");
+            throw new Error("DATA_SOURCE_ERROR: longport_filings rate limited");
           }
           if (runnerMode === "non_error") {
             throw "plain string runtime failure";
@@ -821,9 +1527,19 @@ describe("RunManager & AcpSessionRunner integration", () => {
     expect(() => customManager.startRun(s2.id, { prompt: "duplicate" })).toThrow(
       "already has an active run",
     );
-    await customManager.cancelRun(s2.id);
+    customManager.handleToolCalled({
+      runId: activeHandle.runId,
+      sessionId: s2.id,
+      toolName: "yahoo_quote",
+      callCount: 31,
+      callId: "shared-budget-limit",
+      status: "failed",
+      error: "localized shared budget message",
+      errorCode: "TOOL_BUDGET_EXCEEDED",
+    });
     const abortedResolved = await activeHandle.done;
-    expect(abortedResolved.status).toBe("INTERRUPTED");
+    expect(abortedResolved.status).toBe("FAILED");
+    expect(abortedResolved.errorCode).toBe("LOCAL_RUNTIME_ERROR");
 
     // 4. shutdown() cancels all active runs
     runnerMode = "hang_for_shutdown";
@@ -921,6 +1637,102 @@ describe("RunManager & AcpSessionRunner integration", () => {
     expect(persistedTurn?.status).toBe("COMPLETED");
     expect(persistedTurn?.report).not.toBeNull();
   }, 15_000);
+
+  it("rejects a late specialist report after parent cancellation without affecting a new turn", async () => {
+    const session = repository.createSession({
+      title: "Late specialist isolation",
+      ticker: "AAPL",
+      preferredAgent: "agy",
+    });
+    let parentCount = 0;
+    let resolveParent!: (result: AcpRunResult) => void;
+    let resolveSpecialist!: (result: AcpRunResult) => void;
+    let specialistStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      specialistStarted = resolve;
+    });
+
+    runManager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      createRunner: (options): AcpSessionRunnerLike => {
+        if (options.extraEnv?.ANCHOR_SPECIALIST_ROLE !== undefined) {
+          specialistStarted();
+          return {
+            run: async () =>
+              new Promise<AcpRunResult>((resolve) => {
+                resolveSpecialist = resolve;
+              }),
+            terminate: async () => {},
+          };
+        }
+        parentCount += 1;
+        return {
+          run: async () =>
+            new Promise<AcpRunResult>((resolve) => {
+              resolveParent = resolve;
+            }),
+          terminate: async () => {},
+        };
+      },
+    });
+    mcpServer.setOnRunAgent((request) => runManager.runSpecialist(request));
+
+    const first = runManager.startTurn(session.id, { prompt: "first", mode: "auto" });
+    const late = runManager.runSpecialist({
+      runId: first.runId,
+      sessionId: session.id,
+      turnId: first.turnId,
+      agent: "quant",
+      brief: "delayed report",
+      task: "delayed report",
+      evidenceIds: [],
+    });
+    await started;
+    await runManager.cancelRun(session.id);
+    resolveParent({
+      acpSessionId: "parent-1",
+      stopReason: "cancelled",
+      finalMessage: "",
+      stderr: "",
+      initializeResponse: { protocolVersion: 1 },
+      newSessionResponse: { sessionId: "parent-1" },
+    });
+    expect((await first.done).status).toBe("INTERRUPTED");
+
+    const second = runManager.startTurn(session.id, { prompt: "second", mode: "plan" });
+    resolveSpecialist({
+      acpSessionId: "specialist-1",
+      stopReason: "end_turn",
+      finalMessage: "# Late report",
+      stderr: "",
+      initializeResponse: { protocolVersion: 1 },
+      newSessionResponse: { sessionId: "specialist-1" },
+    });
+    await expect(late).rejects.toThrow(/^RUN_EXPIRED:/);
+    expect(repository.listEvidence(session.id).filter((e) => e.kind === "agent_report")).toEqual(
+      [],
+    );
+    expect(
+      events.some(
+        (event) =>
+          event.type === "specialist.status" &&
+          event.status === "completed" &&
+          event.turnId === first.turnId,
+      ),
+    ).toBe(false);
+
+    resolveParent({
+      acpSessionId: `parent-${parentCount}`,
+      stopReason: "end_turn",
+      finalMessage: "# Second report",
+      stderr: "",
+      initializeResponse: { protocolVersion: 1 },
+      newSessionResponse: { sessionId: `parent-${parentCount}` },
+    });
+    expect((await second.done).status).toBe("COMPLETED");
+  });
 
   it("TC-P2-MCP-AGENT-04: cancelRun cascades kill(-pid) to all running specialists, grandchildren, queued tasks, and cleans 0700 dirs", async () => {
     const session = repository.createSession({

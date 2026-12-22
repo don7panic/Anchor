@@ -19,6 +19,13 @@ import { type ScreenRow, screenOf } from "./compute/screen.js";
 import { type Series, align, simpleReturns } from "./compute/series.js";
 import { type DcfInputs, type WaccInputs, dcfOf, waccOf } from "./compute/valuation.js";
 import {
+  type PriceInput,
+  compatibilityError,
+  containsPriceReference,
+  preparePriceInput,
+  recordOf,
+} from "./price-inputs.js";
+import {
   type ReferenceErrorCode,
   ReferenceResolutionError,
   type ReferenceSource,
@@ -80,11 +87,38 @@ export const QUANT_TOOL_DEFINITIONS: readonly QuantToolDefinition[] = [
   {
     name: "quant_dcf",
     description:
-      'Deterministic DCF valuation (mode="dcf", default) or CAPM WACC (mode="wacc"). Any numeric input may be passed by reference as {"ref":"ev_<8hex>","path":"..."}. Persisted as compute evidence.',
+      'Deterministic DCF (mode="dcf", default) or CAPM WACC (mode="wacc"). Evidence DCF takes whole Longbridge annual cash_flow and balance_sheet references plus period_end and tax_rate_pct; other direct inputs are explicit assumptions. Legacy numeric inputs support reference paths. Persisted as compute evidence.',
     inputSchema: {
       type: "object",
       properties: {
         mode: { type: "string", enum: ["dcf", "wacc"] },
+        cash_flow: {
+          description: 'Whole native annual Longbridge cash_flow evidence, {"ref":"ev_<8hex>"}.',
+        },
+        balance_sheet: {
+          description: 'Whole native annual Longbridge balance_sheet evidence, {"ref":"ev_<8hex>"}.',
+        },
+        period_end: { description: "Explicit matching fiscal year-end (YYYY-MM-DD)." },
+        interest_classification: {
+          enum: ["operating", "financing"],
+          description:
+            "Explicit assumption overriding automatic interest classification. Required when classification cannot be proved, unless base or flows are explicitly assumed.",
+        },
+        interest_paid: {
+          description:
+            "Explicit cash interest amount assumption, only with interest_classification.",
+        },
+        shares_as_of: {
+          description: "Observation date of assumed outstanding shares (YYYY-MM-DD).",
+        },
+        market_cap_as_of: {
+          description:
+            "Observation date for assumed market cap; native Yahoo marketCap reference supplies its own date.",
+        },
+        equity_value_as_of: {
+          description: "Observation date for assumed WACC equity market value.",
+        },
+        debt_value_as_of: { description: "Observation date for assumed WACC debt market value." },
         flows: { description: "Projected annual cash flows array or evidence reference." },
         base: { description: "Base cash flow number or evidence reference." },
         stages: { description: "Growth stages array [{ years, growth_pct }]." },
@@ -99,7 +133,10 @@ export const QUANT_TOOL_DEFINITIONS: readonly QuantToolDefinition[] = [
         beta: { description: "WACC: equity beta." },
         equity_risk_premium_pct: { description: "WACC: equity risk premium in percent." },
         cost_of_debt_pct: { description: "WACC: pre-tax cost of debt in percent." },
-        tax_rate_pct: { description: "WACC: effective tax rate in percent." },
+        tax_rate_pct: {
+          description:
+            "Effective tax rate in percent; required in evidence DCF even with direct discount_pct.",
+        },
         equity_value: { description: "WACC: market value of equity." },
         debt_value: { description: "WACC: market value of debt." },
       },
@@ -1359,6 +1396,220 @@ export async function executeQuantTool(
     return failInvalid("Tool arguments must resolve to an object.");
   }
 
+  // Normalize only the effective price inputs, leaving general expressions and financial tools intact.
+  const metadata: PriceInput[] = [];
+  const preparedSeries: Record<string, unknown>[] = [];
+  const args = resolvedValue;
+  const daily = ["quant_risk", "quant_portfolio_risk", "quant_optimize_portfolio"].includes(
+    toolName,
+  );
+  const returns =
+    !(toolName === "quant_correlation" && args.of === "levels") &&
+    !(
+      toolName === "quant_series" &&
+      (args.operation === "align" || (args.operation === undefined && args.series !== undefined))
+    );
+  const prepare = (
+    raw: unknown,
+    value: unknown,
+    opts: { bars?: boolean; undated?: boolean } = {},
+  ) => {
+    const result = preparePriceInput(raw, value, source, { daily, returns, ...opts });
+    if ("error" in result) throw new Error(result.error);
+    metadata.push(result.metadata);
+    preparedSeries.push(result.value);
+    return result.value;
+  };
+  try {
+    if (toolName === "quant_risk") {
+      if (args.asset !== undefined && args.benchmark !== undefined)
+        args.asset = prepare(normalizedArgs.asset, args.asset);
+      else if (args.series !== undefined) args.series = prepare(normalizedArgs.series, args.series);
+      else Object.assign(args, prepare(normalizedArgs, args));
+      if (args.benchmark !== undefined)
+        args.benchmark = prepare(normalizedArgs.benchmark, args.benchmark);
+    } else if (toolName === "quant_indicators") {
+      if (args.bars !== undefined)
+        args.bars = prepare(normalizedArgs.bars, args.bars, { bars: true });
+      else Object.assign(args, prepare(normalizedArgs, args, { bars: true }));
+    } else if (toolName === "quant_portfolio_risk" && Array.isArray(args.holdings)) {
+      if (
+        !Array.isArray(normalizedArgs.holdings) &&
+        containsPriceReference(normalizedArgs.holdings, source)
+      )
+        return failInvalid("Use individual verified price references for holdings");
+      const rawHoldings = Array.isArray(normalizedArgs.holdings)
+        ? normalizedArgs.holdings
+        : args.holdings;
+      args.holdings = args.holdings.map((holding, i) => {
+        const item = recordOf(holding);
+        const raw = recordOf(rawHoldings[i]);
+        if (typeof raw?.ref === "string" && containsPriceReference(raw, source))
+          throw new Error("Use individual verified price references for holdings");
+        return item && raw ? { ...item, series: prepare(raw.series, item.series) } : holding;
+      });
+      // Portfolio risk is calculated on the holdings' own intersection, before
+      // the optional benchmark is used for a second, relative calculation.
+      const holdingsSeries = preparedSeries.slice();
+      if (args.benchmark !== undefined)
+        args.benchmark = prepare(normalizedArgs.benchmark, args.benchmark);
+      const holdingsDates = comparableDates(holdingsSeries, metadata);
+      if (holdingsDates.error) return failInvalid(holdingsDates.error);
+      if (args.benchmark !== undefined && holdingsDates.dates) {
+        const benchmark = preparedSeries.at(-1);
+        if (benchmark && differentObservedDates([holdingsDates.dates, observedDates(benchmark)]))
+          return failInvalid(
+            "Portfolio and benchmark have different observed trading dates in their comparison window",
+          );
+      }
+    } else if (
+      ["quant_series", "quant_correlation", "quant_optimize_portfolio"].includes(toolName)
+    ) {
+      if (
+        toolName === "quant_series" &&
+        (args.operation === "simple_returns" ||
+          (args.operation === undefined && args.series === undefined))
+      ) {
+        Object.assign(args, prepare(normalizedArgs, args, { undated: true }));
+      } else if (Array.isArray(args.series)) {
+        if (Array.isArray(normalizedArgs.series)) {
+          const rawSeries = normalizedArgs.series;
+          args.series = args.series.map((series, i) => prepare(rawSeries[i], series));
+        } else if (containsPriceReference(normalizedArgs.series, source)) {
+          return failInvalid("Use individual verified price references for each series");
+        }
+      }
+    }
+    const incompatible = compatibilityError(metadata);
+    if (incompatible) return failInvalid(incompatible);
+    if (
+      (daily || (returns && ["quant_series", "quant_correlation"].includes(toolName))) &&
+      toolName !== "quant_portfolio_risk"
+    ) {
+      const calendar = comparableDates(preparedSeries, metadata);
+      if (calendar.error) return failInvalid(calendar.error);
+    }
+  } catch (error) {
+    return failInvalid(error instanceof Error ? error.message : String(error));
+  }
+
+  const result = await executeResolvedQuantTool(
+    toolName,
+    args,
+    inputEvidenceIds,
+    normalizedArgs,
+    options,
+  );
+  if (!result.ok || metadata.length === 0) return result;
+  const riskInput =
+    toolName === "quant_risk" && args.benchmark === undefined ? metadata[0] : undefined;
+  const alignedPriceInputs =
+    toolName === "quant_series" &&
+    Array.isArray(result.computed.columns) &&
+    Array.isArray(result.computed.dates)
+      ? alignedInputMetadata(preparedSeries, metadata, result.computed.dates)
+      : undefined;
+  const provenanceIds = metadata.flatMap((input) => (input.evidenceId ? [input.evidenceId] : []));
+  return {
+    ...result,
+    inputEvidenceIds: [...new Set([...result.inputEvidenceIds, ...provenanceIds])],
+    computed: {
+      ...result.computed,
+      priceInputs: metadata,
+      ...(alignedPriceInputs ? { alignedPriceInputs } : {}),
+    },
+    ...(riskInput?.priceBasis === "split_dividend_adjusted" && riskInput.evidenceId
+      ? { riskPriceHistoryEvidenceId: riskInput.evidenceId }
+      : {}),
+  };
+}
+
+function differentObservedDates(calendars: readonly string[][]): boolean {
+  const start =
+    calendars
+      .map((dates) => dates[0] ?? "")
+      .sort()
+      .at(-1) ?? "";
+  const end = calendars.map((dates) => dates.at(-1) ?? "").sort()[0] ?? "";
+  return (
+    new Set(
+      calendars.map((dates) => dates.filter((date) => date >= start && date <= end).join(",")),
+    ).size > 1
+  );
+}
+
+function comparableDates(
+  series: readonly Record<string, unknown>[],
+  metadata: readonly PriceInput[],
+): { dates?: string[]; error?: string } {
+  const confirmed = metadata.some((input) => input.priceBasis === "split_dividend_adjusted");
+  if (!confirmed) return {};
+  // Check the actual holding intersection, including dated legacy/manual inputs.
+  const calendars = series.map(observedDates);
+  if (differentObservedDates(calendars))
+    return {
+      error:
+        "Daily series have different observed trading dates in their overlapping window; align comparable sessions before annualizing risk",
+    };
+  const parsed: PriceSeries[] = [];
+  for (const one of series) {
+    const price = parsePriceSeriesObject(one, "asset", "series");
+    if ("error" in price) return { error: price.error };
+    parsed.push(price);
+  }
+  const aligned = align(parsed);
+  if ("error" in aligned) return aligned;
+  return aligned.dates ? { dates: aligned.dates } : {};
+}
+
+function observedDates(one: Record<string, unknown>): string[] {
+  const dates = one.dates;
+  const values = one.values ?? one.prices ?? one.closes;
+  if (!Array.isArray(dates) || !Array.isArray(values)) return [];
+  return dates
+    .filter(
+      (date, i): date is string =>
+        typeof date === "string" && typeof values[i] === "number" && Number.isFinite(values[i]),
+    )
+    .sort();
+}
+
+function alignedInputMetadata(
+  series: readonly Record<string, unknown>[],
+  metadata: readonly PriceInput[],
+  dates: string[],
+) {
+  const sharedDates = new Set(dates);
+  const first = dates[0] ?? "";
+  const last = dates.at(-1) ?? "";
+  const dropped = series.some(
+    (one) =>
+      Array.isArray(one.dates) &&
+      one.dates.some((date) => date >= first && date <= last && !sharedDates.has(date)),
+  );
+  const earlierDrop = metadata.some((entry) => entry.alignmentDroppedDates === true);
+  return series.map((one, i) => {
+    const original = Array.isArray(one.dates) ? one.dates : [];
+    const byDate = new Map(original.map((date, index) => [date, index]));
+    const status = Array.isArray(one.status) ? one.status : undefined;
+    const entry = metadata[i];
+    return {
+      ...entry,
+      observationCount: dates.length,
+      alignmentDroppedDates: dropped || earlierDrop,
+      coverage: { possibleGapDates: entry?.possibleGapDates ?? [] },
+      ...(status ? { status: dates.map((date) => status[byDate.get(date) ?? -1]) } : {}),
+    };
+  });
+}
+
+async function executeResolvedQuantTool(
+  toolName: QuantToolName,
+  resolvedValue: Record<string, unknown>,
+  inputEvidenceIds: string[],
+  normalizedArgs: Record<string, unknown>,
+  options?: ExecuteQuantToolOptions,
+): Promise<QuantToolExecutionResult> {
   switch (toolName) {
     case "quant_dcf":
       return executeQuantDcf(resolvedValue, inputEvidenceIds);

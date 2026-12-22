@@ -47,8 +47,8 @@ describe("skills/loader", () => {
       expect.arrayContaining([
         "yahoo_quote",
         "yahoo_price_history",
-        "sec_company_facts",
-        "sec_filings",
+        "longport_financial_report_key_metrics",
+        "longport_filings",
         "quant_series",
         "quant_risk",
         "quant_dcf",
@@ -75,7 +75,7 @@ describe("skills/loader", () => {
   it("injects priorEvidenceManifest when provided for cross-engine resume", () => {
     const manifest = [
       "- ev_1a2b3c4d | yahoo_quote | 2026-12-19 | AAPL spot quote $225.50",
-      "- ev_5e6f7a8b | sec_company_facts | 2026-12-19 | AAPL FY2025 10-K facts",
+      "- ev_5e6f7a8b | longport_financial_report_key_metrics | 2026-12-19 | AAPL FY2025 10-K facts",
     ].join("\n");
 
     const prompt = renderSkillPrompt("company-snapshot", {

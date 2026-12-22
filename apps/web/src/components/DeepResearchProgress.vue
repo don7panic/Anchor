@@ -8,7 +8,7 @@ import { turnProgress } from "@/utils/adapters/research-progress";
 import { sanitizeDisplayText } from "@/utils/export-report";
 import type { SessionTurn, WorkbenchEvent } from "@anchor/shared";
 import { CheckCircle2, ChevronDown, Loader2, PauseCircle, Users, XCircle } from "lucide-vue-next";
-import { computed, ref, watch } from "vue";
+import { computed, onUnmounted, ref, watch } from "vue";
 
 const props = defineProps<{
   turn: SessionTurn;
@@ -20,13 +20,39 @@ const emit = defineEmits<{
   selectEvidence: [evidenceId: string, specialist?: SpecialistActivityState];
 }>();
 const processOpen = ref(props.turn.status !== "COMPLETED");
+const nowTick = ref(Date.now());
+let elapsedTimer: ReturnType<typeof setInterval> | undefined;
+function syncElapsedTimer(status: SessionTurn["status"]) {
+  if (elapsedTimer) {
+    clearInterval(elapsedTimer);
+    elapsedTimer = undefined;
+  }
+  if (status === "RUNNING") {
+    nowTick.value = Date.now();
+    elapsedTimer = setInterval(() => {
+      nowTick.value = Date.now();
+    }, 1000);
+  }
+}
+syncElapsedTimer(props.turn.status);
 watch(
   () => props.turn.status,
   (next, previous) => {
+    syncElapsedTimer(next);
     if (next === "COMPLETED") processOpen.value = false;
     else if (next !== previous) processOpen.value = true;
   },
 );
+onUnmounted(() => {
+  if (elapsedTimer) clearInterval(elapsedTimer);
+});
+const elapsedLabel = computed(() => {
+  if (props.turn.status !== "RUNNING") return "";
+  const started = Date.parse(props.turn.createdAt);
+  if (!Number.isFinite(started)) return "";
+  const sec = Math.max(0, Math.floor((nowTick.value - started) / 1000));
+  return sec >= 60 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${sec}s`;
+});
 const progress = computed(() => turnProgress(props.turn, props.events, props.sessionTurns));
 const specialistRuns = computed(() => progress.value.specialists);
 const processSummaryText = computed(() => progress.value.summary);
@@ -37,9 +63,9 @@ function handleSpecialistViewEvidence(id: string, specialist: SpecialistActivity
 
 <template>
   <div
-      data-testid="turn-process-panel"
-      class="rounded-2xl border bg-card/60 px-4 py-2.5 shadow-sm"
-    >
+    data-testid="turn-process-panel"
+    class="rounded-xl border border-border/70 bg-muted/25 px-3.5 py-2 transition-colors hover:bg-muted/40"
+  >
       <Collapsible v-model:open="processOpen">
         <template #trigger="{ open: triggerOpen }">
           <div
@@ -68,6 +94,13 @@ function handleSpecialistViewEvidence(id: string, specialist: SpecialistActivity
             </div>
 
             <div class="flex shrink-0 items-center gap-2">
+              <span
+                v-if="elapsedLabel"
+                data-testid="turn-elapsed-timer"
+                class="font-mono text-[11px] tabular-nums text-primary"
+              >
+                {{ elapsedLabel }}
+              </span>
               <Badge variant="outline" class="px-1.5 py-0 text-[10px] font-normal">
                 {{ sanitizeDisplayText(turn.agentId) }}
               </Badge>
@@ -109,6 +142,22 @@ function handleSpecialistViewEvidence(id: string, specialist: SpecialistActivity
             :run-error="stream?.runError ?? null"
             @select-evidence="id => emit('selectEvidence', id)"
           />
+
+          <div
+            v-if="turn.status === 'RUNNING'"
+            data-testid="turn-live-skeleton"
+            class="space-y-2 rounded-xl border border-border/60 bg-card/60 p-3.5"
+          >
+            <div class="flex items-center gap-2 text-xs text-muted-foreground">
+              <Loader2 class="h-3.5 w-3.5 animate-spin text-primary" />
+              <span>正在实时核验数据并组织结构化研报，完成后将自动呈现…</span>
+            </div>
+            <div class="space-y-1.5 pt-1">
+              <div class="h-2.5 w-3/4 animate-pulse rounded bg-muted" />
+              <div class="h-2.5 w-11/12 animate-pulse rounded bg-muted/80" />
+              <div class="h-2.5 w-2/3 animate-pulse rounded bg-muted/60" />
+            </div>
+          </div>
         </div>
       </Collapsible>
     </div>

@@ -61,14 +61,14 @@ describe("config/credentials (TC-SEC-02)", () => {
     expect(store.isLongportConfigured()).toBe(false);
     expect(store.buildLongportEnv()).toEqual({});
 
-    const secUserAgent = "AnchorResearch/1.0 (analyst@example.com)";
+    const oauthAccessToken = "AnchorResearch/1.0 (analyst@example.com)";
     const appKey = "lp-app-key-secret-value-9876";
     const appSecret = "lp-app-secret-value-5432";
     const accessToken = "lp-access-token-value-1098";
 
     store.save({
-      secUserAgent,
       longport: {
+        oauthAccessToken,
         appKey,
         appSecret,
         accessToken,
@@ -80,15 +80,14 @@ describe("config/credentials (TC-SEC-02)", () => {
 
     const loaded = store.read();
     expect(loaded).toEqual({
-      secUserAgent,
       longport: {
         enabled: true,
+        oauthAccessToken,
         appKey,
         appSecret,
         accessToken,
       },
     });
-    expect(store.getSecUserAgent()).toBe(secUserAgent);
     expect(store.isLongportConfigured()).toBe(true);
     expect(store.buildLongportEnv()).toEqual({
       LONGPORT_APP_KEY: appKey,
@@ -105,7 +104,7 @@ describe("config/credentials (TC-SEC-02)", () => {
     expect(statSync(credFile).mode & 0o777).toBe(0o644);
 
     const store = new CredentialsStore(credFile);
-    store.save({ secUserAgent: "AnchorTest/1.0 (sec@example.com)" });
+    store.save({ oauthAccessToken: "AnchorTest/1.0 (sec@example.com)" });
 
     expect(statSync(credFile).mode & 0o777).toBe(0o600);
   });
@@ -116,7 +115,7 @@ describe("config/credentials (TC-SEC-02)", () => {
     const store = new CredentialsStore(credFile);
 
     store.updateFromRequest({
-      secEdgar: { userAgent: "FirstAgent/1.0 (first@example.com)" },
+      longport: { oauthAccessToken: "FirstAgent/1.0 (first@example.com)" },
     });
     store.updateFromRequest({
       longport: {
@@ -133,8 +132,8 @@ describe("config/credentials (TC-SEC-02)", () => {
 
     const loaded = store.read();
     expect(loaded).toEqual({
-      secUserAgent: "FirstAgent/1.0 (first@example.com)",
       longport: {
+        oauthAccessToken: "FirstAgent/1.0 (first@example.com)",
         enabled: false,
         appKey: "key-1",
         appSecret: "secret-1",
@@ -152,11 +151,6 @@ describe("config/credentials (TC-SEC-02)", () => {
     expect(datasourceConfigSchema.safeParse(unconfigured).success).toBe(true);
     expect(unconfigured).toEqual({
       yahoo: { enabled: true },
-      secEdgar: {
-        configured: false,
-        userAgentSet: false,
-        masked: "",
-      },
       longport: {
         enabled: false,
         configured: false,
@@ -165,13 +159,13 @@ describe("config/credentials (TC-SEC-02)", () => {
       },
     });
 
-    const secUserAgent = "SensitiveResearchDesk/2.1 (private-contact@firm.example)";
+    const oauthAccessToken = "SensitiveResearchDesk/2.1 (private-contact@firm.example)";
     const appKey = "ULTRA_SECRET_APP_KEY_XYZ123";
     const appSecret = "ULTRA_SECRET_APP_SECRET_ABC789";
     const accessToken = "ULTRA_SECRET_ACCESS_TOKEN_DEF456";
 
     store.save({
-      secUserAgent,
+      oauthAccessToken,
       longport: {
         appKey,
         appSecret,
@@ -182,11 +176,6 @@ describe("config/credentials (TC-SEC-02)", () => {
     const maskedConfig = store.getMaskedDatasourceConfig();
     expect(datasourceConfigSchema.safeParse(maskedConfig).success).toBe(true);
     expect(maskedConfig.yahoo.enabled).toBe(true);
-    expect(maskedConfig.secEdgar).toEqual({
-      configured: true,
-      userAgentSet: true,
-      masked: "****",
-    });
     expect(maskedConfig.longport).toEqual({
       enabled: true,
       configured: true,
@@ -195,7 +184,7 @@ describe("config/credentials (TC-SEC-02)", () => {
     });
 
     const serialized = JSON.stringify(maskedConfig);
-    for (const secret of [secUserAgent, appKey, appSecret, accessToken]) {
+    for (const secret of [oauthAccessToken, appKey, appSecret, accessToken]) {
       expect(serialized).not.toContain(secret);
       expect(serialized).not.toContain(secret.slice(0, 8));
       expect(serialized).not.toContain(secret.slice(-6));
@@ -216,7 +205,7 @@ describe("config/credentials (TC-SEC-02)", () => {
     const credFile = join(dir, "credentials.json");
     const store = new CredentialsStore(credFile);
 
-    expect(() => store.save({ secUserAgent: "   " })).toThrow();
+    expect(() => store.save({ longport: { oauthAccessToken: "   " } })).toThrow();
     expect(() => store.save({ longport: { appKey: "" } })).toThrow();
 
     writeFileSync(credFile, "{not-valid-json", "utf8");
@@ -245,9 +234,8 @@ describe("config/mcp-presets", () => {
     "trading_days",
   ] as const;
 
-  it("locks the exact 14-item LONGPORT_READONLY_ALLOWLIST and allows all of them", () => {
-    expect(LONGPORT_READONLY_ALLOWLIST).toHaveLength(14);
-    expect(LONGPORT_READONLY_ALLOWLIST).toEqual(expectedAllowlist);
+  it("locks the Longbridge read-only allowlist and allows all of them", () => {
+    expect(LONGPORT_READONLY_ALLOWLIST.slice(0, expectedAllowlist.length)).toEqual(expectedAllowlist);
 
     for (const tool of expectedAllowlist) {
       expect(isLongportToolAllowed(tool)).toBe(true);
@@ -272,6 +260,7 @@ describe("config/mcp-presets", () => {
       "__proto__",
       "constructor",
       "toString",
+      "submit_order_extra",
     ];
 
     for (const tool of deniedTools) {

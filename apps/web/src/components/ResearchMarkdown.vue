@@ -280,8 +280,8 @@ onBeforeUnmount(() => removeCustomComponents(customId));
 .research-markdown :deep(h1) { font-size: clamp(1.45rem, 3vw, 2rem); }
 .research-markdown :deep(h2) { border-bottom: 1px solid hsl(var(--border)); padding-bottom: .4rem; }
 .research-markdown :deep(a) { color: hsl(var(--primary)); text-decoration: underline; }
-.research-markdown :deep(pre), .research-markdown :deep(.table-wrapper), .research-markdown :deep(.table-container), .research-markdown :deep(.table-node-wrapper) { max-width: 100%; overflow-x: auto; }
-.research-markdown :deep(table) { font-variant-numeric: tabular-nums; min-width: max-content; table-layout: auto; }
+.research-markdown :deep(pre), .research-markdown :deep(.table-wrapper), .research-markdown :deep(.table-container), .research-markdown :deep(.table-node-wrapper) { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; border-radius: .5rem; }
+.research-markdown :deep(table) { font-variant-numeric: tabular-nums; min-width: max-content; table-layout: auto; width: 100%; }
 .research-markdown :deep(td), .research-markdown :deep(th) { padding: .55rem .75rem; border-color: hsl(var(--border)); }
 .research-markdown :deep(tbody tr:nth-child(even)) { background: hsl(var(--muted) / .55); }
 .research-markdown :deep(td[align="right"]), .research-markdown :deep(th[align="right"]) { text-align: right; }

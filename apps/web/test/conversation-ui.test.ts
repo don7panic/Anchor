@@ -30,42 +30,42 @@ const ALL_16_SKILLS: SkillSummary[] = [
     name: "Company Snapshot",
     group: "Companies",
     description: "Quick company price, valuation, and financials snapshot.",
-    recommendedTools: ["yahoo_quote", "sec_company_facts"],
+    recommendedTools: ["yahoo_quote", "longport_financial_report_key_metrics"],
   },
   {
     id: "earnings-preview",
     name: "Earnings Preview",
     group: "Companies",
     description: "Pre-earnings checklist for upcoming quarterly report.",
-    recommendedTools: ["sec_company_facts", "sec_filings"],
+    recommendedTools: ["longport_financial_report_key_metrics", "longport_filings"],
   },
   {
     id: "earnings-review",
     name: "Earnings Review",
     group: "Companies",
     description: "Post-earnings analysis of revenue, margins, EPS, and cash flow.",
-    recommendedTools: ["sec_company_facts", "sec_filings"],
+    recommendedTools: ["longport_financial_report_key_metrics", "longport_filings"],
   },
   {
     id: "filing-review",
     name: "Filing Review",
     group: "Companies",
     description: "Deep dive into SEC 10-K / 10-Q / 8-K filings.",
-    recommendedTools: ["sec_filings", "sec_company_facts"],
+    recommendedTools: ["longport_filings", "longport_financial_report_key_metrics"],
   },
   {
     id: "full-analysis",
     name: "Full Analysis",
     group: "Companies",
     description: "Comprehensive multi-discipline company analysis.",
-    recommendedTools: ["yahoo_quote", "sec_company_facts", "quant_dcf"],
+    recommendedTools: ["yahoo_quote", "longport_financial_report_key_metrics", "quant_dcf"],
   },
   {
     id: "dcf-valuation",
     name: "DCF Valuation",
     group: "Valuation",
     description: "Intrinsic value model using discounted cash flows and WACC.",
-    recommendedTools: ["quant_dcf", "sec_company_facts"],
+    recommendedTools: ["quant_dcf", "longport_financial_report_key_metrics"],
   },
   {
     id: "relative-valuation",
@@ -128,14 +128,14 @@ const ALL_16_SKILLS: SkillSummary[] = [
     name: "Risk Assessment",
     group: "Risk",
     description: "Downside risk, deepest drawdown, and 1-day VaR/ES.",
-    recommendedTools: ["quant_risk", "sec_company_facts"],
+    recommendedTools: ["quant_risk", "longport_financial_report_key_metrics"],
   },
   {
     id: "thesis-review",
     name: "Thesis Review",
     group: "Risk",
     description: "Structured devil's advocate challenge to an investment thesis.",
-    recommendedTools: ["sec_filings", "quant_calc"],
+    recommendedTools: ["longport_filings", "quant_calc"],
   },
 ];
 
@@ -144,9 +144,9 @@ function makeEvidence(overrides: Partial<EvidenceRecord>): EvidenceRecord {
     evidenceId: "ev_11111111",
     sessionId: "sess_conv_1",
     kind: "data",
-    source: "SEC EDGAR",
+    source: "Longbridge",
     title: "AAPL FY2025 10-K",
-    url: "https://www.sec.gov/Archives/edgar/data/320193/aapl-10k.htm",
+    url: "https://mcp.longbridge.cn/mcp",
     asOf: "2026-12-19T10:00:00Z",
     summary: "Annual revenue grew to $400B.",
     rawPayload: { revenue: 400_000_000_000 },
@@ -739,7 +739,7 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
           ],
           datasources: {
             yahoo: true,
-            secEdgar: { configured: true, userAgentSet: true },
+            longport: { configured: true, configured: true },
             longport: { configured: false },
           },
         });
@@ -860,7 +860,7 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
           ],
           datasources: {
             yahoo: true,
-            secEdgar: { configured: true, userAgentSet: true },
+            longport: { configured: true, configured: true },
             longport: { configured: false },
           },
         });
@@ -938,7 +938,7 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
             ],
             datasources: {
               yahoo: true,
-              secEdgar: { configured: true, userAgentSet: true },
+              longport: { configured: true, configured: true },
               longport: { configured: false },
             },
           }),
@@ -952,7 +952,7 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
         return new Response(
           JSON.stringify({
             yahoo: { enabled: true },
-            secEdgar: { configured: true, userAgentSet: true, masked: "****" },
+            longport: { configured: true, configured: true, masked: "****" },
             longport: { enabled: false, configured: false, masked: "" },
           }),
           { status: 200 },

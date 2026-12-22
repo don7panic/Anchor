@@ -49,7 +49,7 @@ function idsOf(group: string): string[] {
 
 /**
  * Format a cited source as a single plain-text line:
- * `"[1] AAPL Q4 Revenue (SEC EDGAR, as of 2026-11-19)"`.
+ * `"[1] AAPL Q4 Revenue (Longbridge, as of 2026-11-19)"`.
  */
 export function sourceLine(source: CitationSource): string {
   return `[${source.n}] ${source.title} (${source.source}, as of ${source.asOf})`;

@@ -14,7 +14,7 @@ import type {
   SessionTurn,
   WorkbenchEvent,
 } from "@anchor/shared";
-import { ListChecks, Play, Sparkles, Terminal, User, Zap } from "lucide-vue-next";
+import { ListChecks, Play, Sparkles, Terminal, Zap } from "lucide-vue-next";
 import { computed } from "vue";
 
 interface Props {
@@ -73,41 +73,41 @@ function handleSpecialistViewEvidence(
   >
     <div
       :data-testid="`turn-user-bubble-${turn.turnIndex}`"
-      class="flex justify-end"
+      class="space-y-2 border-b border-border/60 pb-4"
     >
-      <div class="max-w-2xl space-y-2 rounded-2xl border bg-muted/40 px-4 py-3 text-sm shadow-sm">
-        <div class="flex flex-wrap items-center justify-end gap-1.5">
-          <Badge v-if="turn.agentId === 'codex'" variant="outline" data-testid="turn-actual-config">
-            {{ modelConfigLabel(catalog, turn.actualConfig?.modelId, turn.actualConfig?.effortId) }}
-          </Badge>
-          <Badge
-            variant="outline"
-            data-testid="turn-mode-badge"
-            class="gap-1 px-2 py-0 text-[10px] font-medium"
-          >
-            <ListChecks v-if="turn.mode === 'plan'" class="h-3 w-3 text-amber-600" />
-            <Zap v-else class="h-3 w-3 text-primary" />
-            <span>{{ turn.mode === "plan" ? "计划模式" : "自动分析" }}</span>
-          </Badge>
+      <p class="research-heading whitespace-pre-wrap text-xl font-semibold leading-snug tracking-tight text-foreground sm:text-[22px]">
+        {{ safePrompt }}
+      </p>
 
-          <Badge
-            v-if="turn.skillId"
-            variant="secondary"
-            data-testid="turn-skill-chip"
-            class="gap-1 px-2 py-0 font-mono text-[10px]"
-          >
-            <Sparkles class="h-2.5 w-2.5 text-primary" />
-            <span>/{{ sanitizeDisplayText(turn.skillId) }}</span>
-          </Badge>
+      <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+        <Badge
+          variant="outline"
+          data-testid="turn-mode-badge"
+          class="gap-1 rounded-full border-border/70 px-2 py-0 text-[10px] font-medium"
+        >
+          <ListChecks v-if="turn.mode === 'plan'" class="h-2.5 w-2.5 text-amber-600" />
+          <Zap v-else class="h-2.5 w-2.5 text-primary" />
+          <span>{{ turn.mode === "plan" ? "计划模式" : "自动分析" }}</span>
+        </Badge>
 
-          <span class="inline-flex h-5 w-5 items-center justify-center rounded-full bg-primary/10 text-primary">
-            <User class="h-3 w-3" />
-          </span>
-        </div>
+        <Badge
+          v-if="turn.skillId"
+          variant="secondary"
+          data-testid="turn-skill-chip"
+          class="gap-1 rounded-full px-2 py-0 font-mono text-[10px]"
+        >
+          <Sparkles class="h-2.5 w-2.5 text-primary" />
+          <span>/{{ sanitizeDisplayText(turn.skillId) }}</span>
+        </Badge>
 
-        <p class="whitespace-pre-wrap leading-relaxed text-foreground">
-          {{ safePrompt }}
-        </p>
+        <Badge
+          v-if="turn.agentId === 'codex'"
+          variant="outline"
+          data-testid="turn-actual-config"
+          class="rounded-full border-border/60 bg-muted/30 px-2 py-0 text-[10px] font-normal text-muted-foreground"
+        >
+          {{ modelConfigLabel(catalog, turn.actualConfig?.modelId, turn.actualConfig?.effortId) }}
+        </Badge>
       </div>
     </div>
 
@@ -128,7 +128,7 @@ function handleSpecialistViewEvidence(
     <div
       v-if="turn.report"
       data-testid="turn-report-container"
-      class="overflow-hidden rounded-2xl border bg-background shadow-sm"
+      class="min-w-0"
     >
       <ReportReader
         :bundle="turn.report"

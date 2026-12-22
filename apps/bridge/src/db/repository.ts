@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
+  type ClarificationAnswer,
+  type ClarificationSet,
   DEFAULT_RESEARCH_PREFERENCE,
   type EvidenceId,
   type EvidenceKind,
@@ -14,6 +16,8 @@ import {
   type SessionTurnStatus,
   WORKBENCH_SCHEMA_VERSION,
   type WorkbenchEvent,
+  clarificationAnswerSchema,
+  clarificationSetSchema,
   reportBundleSchema,
   researchPreferenceSchema,
   workbenchEventSchema,
@@ -73,6 +77,7 @@ export interface CreateTurnInput {
   mode?: ResearchMode;
   agentId: string;
   skillId?: string | null;
+  approvedPlanTurnId?: string | null;
   status?: SessionTurnStatus;
   createdAt?: string;
 }
@@ -132,11 +137,22 @@ interface SessionTurnRow {
   mode: ResearchMode;
   agent_id: string;
   skill_id: string | null;
+  approved_plan_turn_id: string | null;
   status: SessionTurnStatus;
   report_snapshot_id: string | null;
   report_bundle_json: string | null;
   created_at: string;
   completed_at: string | null;
+}
+
+interface ClarificationSetRow {
+  id: string;
+  session_id: string;
+  turn_id: string;
+  payload_json: string;
+  status: "created" | "pending" | "answered";
+  answered_at: string | null;
+  expires_at: string;
 }
 
 function hasToJson(value: object): value is { toJSON: () => unknown } {
@@ -246,6 +262,7 @@ function mapTurnRow(row: SessionTurnRow): SessionTurn {
     mode: row.mode,
     agentId: row.agent_id,
     skillId: row.skill_id,
+    ...(row.approved_plan_turn_id ? { approvedPlanTurnId: row.approved_plan_turn_id } : {}),
     status: row.status,
     report,
     createdAt: row.created_at,
@@ -445,8 +462,8 @@ export class AnchorRepository {
         .prepare(
           `INSERT INTO session_turns (
             id, session_id, turn_index, prompt, mode, agent_id, skill_id,
-            status, report_snapshot_id, created_at, completed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
+            approved_plan_turn_id, status, report_snapshot_id, created_at, completed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
         )
         .run(
           id,
@@ -456,6 +473,7 @@ export class AnchorRepository {
           mode,
           input.agentId,
           skillId,
+          input.approvedPlanTurnId ?? null,
           status,
           createdAt,
         );
@@ -473,6 +491,7 @@ export class AnchorRepository {
       mode,
       agentId: input.agentId,
       skillId,
+      ...(input.approvedPlanTurnId ? { approvedPlanTurnId: input.approvedPlanTurnId } : {}),
       status,
       report: null,
       createdAt,
@@ -484,7 +503,7 @@ export class AnchorRepository {
     const row = this.db
       .prepare(
         `SELECT t.id, t.session_id, t.turn_index, t.prompt, t.mode, t.agent_id,
-                t.skill_id, t.status, t.report_snapshot_id, rs.bundle_json AS report_bundle_json,
+                t.skill_id, t.approved_plan_turn_id, t.status, t.report_snapshot_id, rs.bundle_json AS report_bundle_json,
                 t.created_at, t.completed_at, t.requested_config, t.actual_config
          FROM session_turns t
          LEFT JOIN report_snapshots rs ON rs.id = t.report_snapshot_id
@@ -499,7 +518,7 @@ export class AnchorRepository {
     const rows = this.db
       .prepare(
         `SELECT t.id, t.session_id, t.turn_index, t.prompt, t.mode, t.agent_id,
-                t.skill_id, t.status, t.report_snapshot_id, rs.bundle_json AS report_bundle_json,
+                t.skill_id, t.approved_plan_turn_id, t.status, t.report_snapshot_id, rs.bundle_json AS report_bundle_json,
                 t.created_at, t.completed_at, t.requested_config, t.actual_config
          FROM session_turns t
          LEFT JOIN report_snapshots rs ON rs.id = t.report_snapshot_id
@@ -515,7 +534,7 @@ export class AnchorRepository {
     const row = this.db
       .prepare(
         `SELECT t.id, t.session_id, t.turn_index, t.prompt, t.mode, t.agent_id,
-                t.skill_id, t.status, t.report_snapshot_id, rs.bundle_json AS report_bundle_json,
+                t.skill_id, t.approved_plan_turn_id, t.status, t.report_snapshot_id, rs.bundle_json AS report_bundle_json,
                 t.created_at, t.completed_at, t.requested_config, t.actual_config
          FROM session_turns t
          LEFT JOIN report_snapshots rs ON rs.id = t.report_snapshot_id
@@ -526,6 +545,115 @@ export class AnchorRepository {
       .get(sessionId) as SessionTurnRow | undefined;
 
     return row ? mapTurnRow(row) : null;
+  }
+
+  createClarificationSet(input: ClarificationSet): ClarificationSet {
+    const set = clarificationSetSchema.parse(input);
+
+    this.db
+      .prepare(
+        `INSERT INTO clarification_sets (
+          id, session_id, turn_id, payload_json, status, created_at, expires_at
+        ) VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
+      )
+      .run(
+        randomUUID(),
+        set.sessionId,
+        set.turnId,
+        JSON.stringify(set),
+        set.createdAt,
+        set.expiresAt,
+      );
+
+    return set;
+  }
+
+  getClarificationSet(
+    sessionId: string,
+    turnId: string,
+  ):
+    | (ClarificationSet & { status: ClarificationSetRow["status"]; answeredAt: string | null })
+    | null {
+    const row = this.db
+      .prepare(
+        `SELECT session_id, turn_id, payload_json, status, answered_at
+         FROM clarification_sets
+         WHERE session_id = ? AND turn_id = ?
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(sessionId, turnId) as ClarificationSetRow | undefined;
+
+    if (!row || row.session_id !== sessionId) {
+      return null;
+    }
+
+    const set = clarificationSetSchema.parse(JSON.parse(row.payload_json) as unknown);
+    return { ...set, status: row.status, answeredAt: row.answered_at };
+  }
+
+  answerClarification(
+    sessionId: string,
+    answer: ClarificationAnswer,
+  ): { set: ClarificationSet; answer: ClarificationAnswer } {
+    const answerTx = this.db.transaction(
+      (): { set: ClarificationSet; answer: ClarificationAnswer } => {
+        const row = this.db
+          .prepare(
+            `SELECT id, session_id, turn_id, payload_json, status, answered_at, expires_at
+           FROM clarification_sets
+           WHERE turn_id = ?
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT 1`,
+          )
+          .get(answer.answerToTurnId) as ClarificationSetRow | undefined;
+
+        if (!row) {
+          throw new Error("Clarification set not found");
+        }
+        if (row.session_id !== sessionId) {
+          throw new Error("Clarification set belongs to another session");
+        }
+        if (row.status !== "pending") {
+          throw new Error("Clarification set is not pending");
+        }
+        if (Date.parse(row.expires_at) <= Date.now()) {
+          throw new Error("Clarification set has expired");
+        }
+
+        const set = clarificationSetSchema.parse(JSON.parse(row.payload_json) as unknown);
+        const question = set.questions.find((candidate) => candidate.id === answer.questionId);
+        if (!question) {
+          throw new Error("Clarification question not found");
+        }
+        if (
+          answer.optionId !== undefined &&
+          !question.options.some((option) => option.id === answer.optionId)
+        ) {
+          throw new Error("Clarification option not found");
+        }
+        if (answer.customText !== undefined && question.allowCustom !== true) {
+          throw new Error("Custom clarification text is not allowed");
+        }
+
+        const parsedAnswer = clarificationAnswerSchema.parse(answer);
+        const result = this.db
+          .prepare(
+            `UPDATE clarification_sets
+           SET status = 'answered', answered_at = ?
+           WHERE id = ? AND status = 'pending'`,
+          )
+          .run(new Date().toISOString(), row.id);
+
+        if (result.changes !== 1) {
+          throw new Error("Clarification set could not be answered");
+        }
+
+        return { set, answer: parsedAnswer };
+      },
+    );
+
+    return answerTx();
   }
 
   updateTurnStatus(

@@ -2,10 +2,17 @@ import { type ChildProcess, spawn } from "node:child_process";
 import type { EvidenceId, EvidenceRecord } from "@anchor/shared";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
+import {
+  StreamableHTTPClientTransport,
+  StreamableHTTPError,
+} from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ReadBuffer, serializeMessage } from "@modelcontextprotocol/sdk/shared/stdio.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { CallToolResultSchema, ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
+import { redactCredentialPayload, redactCredentialText } from "../config/credential-redaction.js";
 import {
+  LONGPORT_HOSTED_URL,
   LONGPORT_TOOL_PREFIX,
   isLongportToolAllowed,
   longportMcpPreset,
@@ -14,6 +21,7 @@ import type { AnchorRepository } from "../db/repository.js";
 
 export const MAX_PROXY_PREVIEW_BYTES = 12 * 1024;
 export const DEFAULT_SHUTDOWN_GRACE_MS = 5000;
+const UPSTREAM_TIMEOUT_MS = 8000;
 
 export class ToolNotAllowedError extends Error {
   readonly toolName: string;
@@ -56,6 +64,26 @@ export interface UpstreamMcpClient {
   close(): Promise<void>;
 }
 
+export class ProxyRunInactiveError extends Error {
+  readonly errorCode: "RUN_CANCELLED" | "RUN_EXPIRED";
+
+  constructor(errorCode: "RUN_CANCELLED" | "RUN_EXPIRED" = "RUN_EXPIRED") {
+    super(
+      errorCode === "RUN_CANCELLED"
+        ? "MCP run was cancelled before the upstream result could be recorded."
+        : "MCP run expired before the upstream result could be recorded.",
+    );
+    this.errorCode = errorCode;
+  }
+}
+
+export interface PassthroughRunContext {
+  readonly sessionId: string;
+  readonly runId: string;
+  readonly turnId?: string | undefined;
+  readonly generation: number;
+}
+
 export interface ProxyToolCallResult {
   evidenceId: EvidenceId;
   record: EvidenceRecord;
@@ -72,6 +100,8 @@ export interface PassthroughMcpProxyOptions {
   sourceNamespace?: string | undefined;
   maxPreviewBytes?: number | undefined;
   now?: (() => string) | undefined;
+  secrets?: (() => readonly string[]) | undefined;
+  onConnectionFailure?: ((error: unknown) => void) | undefined;
 }
 
 export interface ConnectStdioProxyOptions {
@@ -93,6 +123,9 @@ export interface ConnectStdioProxyOptions {
   /** Optional bounded stderr consumer; stderr is always drained to prevent pipe backpressure. */
   onStderr?: ((chunk: string) => void) | undefined;
   clientInfo?: { name: string; version: string } | undefined;
+  signal?: AbortSignal | undefined;
+  secrets?: (() => readonly string[]) | undefined;
+  onConnectionFailure?: ((error: unknown) => void) | undefined;
   now?: (() => string) | undefined;
 }
 
@@ -148,6 +181,7 @@ class DetachedStdioClientTransport implements Transport {
   private readonly readBuffer = new ReadBuffer();
   private child: ChildProcess | undefined;
   private closed = false;
+  private closing: Promise<void> | undefined;
 
   onclose?: (() => void) | undefined;
   onerror?: ((error: Error) => void) | undefined;
@@ -185,13 +219,14 @@ class DetachedStdioClientTransport implements Transport {
         }
         this.onerror?.(error);
       });
-      child.once("close", () => {
+      child.once("exit", () => {
         if (!this.closed) {
-          this.closed = true;
           this.onclose?.();
+          void this.close().catch(() => undefined);
         }
       });
 
+      child.stdin?.on("error", (error) => this.onerror?.(error));
       child.stdout?.on("data", (chunk: Buffer) => {
         this.readBuffer.append(chunk);
         this.drainReadBuffer();
@@ -230,21 +265,20 @@ class DetachedStdioClientTransport implements Transport {
     }
     const serialized = serializeMessage(message);
     await new Promise<void>((resolve, reject) => {
-      if (stdin.write(serialized)) {
-        resolve();
-      } else {
-        stdin.once("drain", resolve);
-        stdin.once("error", reject);
-      }
+      stdin.write(serialized, (error) => {
+        if (error) reject(error);
+        else resolve();
+      });
     });
   }
 
-  async close(): Promise<void> {
-    if (this.closed) {
-      return;
-    }
-    this.closed = true;
+  close(): Promise<void> {
+    this.closing ??= this.closeTransport();
+    return this.closing;
+  }
 
+  private async closeTransport(): Promise<void> {
+    this.closed = true;
     const child = this.child;
     this.child = undefined;
 
@@ -447,20 +481,38 @@ function formatDataGapPreview(
   };
 }
 
-function adaptSdkClient(client: Client): UpstreamMcpClient {
+function adaptSdkClient(client: Client, close = () => client.close()): UpstreamMcpClient {
   return {
     listTools: async () => {
-      const response = await client.listTools();
-      return { tools: response.tools as UpstreamMcpTool[] };
+      const tools: UpstreamMcpTool[] = [];
+      const seen = new Set<string>();
+      const signal = AbortSignal.timeout(UPSTREAM_TIMEOUT_MS);
+      let cursor: string | undefined;
+      do {
+        const response = await client.listTools(cursor ? { cursor } : {}, {
+          timeout: UPSTREAM_TIMEOUT_MS,
+          signal,
+        });
+        tools.push(...(response.tools as UpstreamMcpTool[]));
+        cursor = response.nextCursor;
+        if (cursor && (seen.has(cursor) || seen.size >= 20))
+          throw new Error("Invalid upstream tool pagination");
+        if (cursor) seen.add(cursor);
+      } while (cursor);
+      return { tools };
     },
     callTool: async (params) => {
-      const response = await client.callTool({
-        name: params.name,
-        ...(params.arguments !== undefined ? { arguments: params.arguments } : {}),
-      });
+      const response = await client.callTool(
+        {
+          name: params.name,
+          ...(params.arguments !== undefined ? { arguments: params.arguments } : {}),
+        },
+        CallToolResultSchema,
+        { timeout: UPSTREAM_TIMEOUT_MS },
+      );
       return response as UpstreamToolCallResult;
     },
-    close: () => client.close(),
+    close,
   };
 }
 
@@ -480,6 +532,11 @@ export class PassthroughMcpProxy {
   private readonly maxPreviewBytes: number;
   private readonly now: () => string;
   private closed = false;
+  private catalog: UpstreamMcpTool[] | undefined;
+  private listing: Promise<UpstreamMcpTool[]> | undefined;
+  private closing: Promise<void> | undefined;
+  private readonly secrets: () => readonly string[];
+  private readonly onConnectionFailure: ((error: unknown) => void) | undefined;
 
   constructor(options: PassthroughMcpProxyOptions) {
     this.repository = options.repository;
@@ -489,6 +546,8 @@ export class PassthroughMcpProxy {
     this.sourceNamespace = options.sourceNamespace ?? "longport";
     this.maxPreviewBytes = options.maxPreviewBytes ?? MAX_PROXY_PREVIEW_BYTES;
     this.now = options.now ?? (() => new Date().toISOString());
+    this.secrets = options.secrets ?? (() => []);
+    this.onConnectionFailure = options.onConnectionFailure;
   }
 
   /**
@@ -509,23 +568,51 @@ export class PassthroughMcpProxy {
       env,
       shutdownGraceMs: options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS,
       ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-      ...(options.onStderr !== undefined ? { onStderr: options.onStderr } : {}),
+      ...(options.onStderr !== undefined
+        ? {
+            onStderr: (chunk) => {
+              // A stream can split credential values at chunk boundaries. Suppress the entire
+              // untrusted stream when credentials are injected.
+              if (
+                !options.secrets &&
+                !Object.keys(options.env ?? {}).some((key) =>
+                  /(?:key|secret|token|password|credential)/i.test(key),
+                )
+              )
+                options.onStderr?.(chunk);
+            },
+          }
+        : {}),
     });
 
     const client = new Client(
       options.clientInfo ?? { name: "anchor-bridge-passthrough", version: "0.1.0" },
     );
 
+    client.onclose = () => options.onConnectionFailure?.(new Error("Upstream connection closed"));
+    client.onerror = (error) => options.onConnectionFailure?.(error);
+    const abort = () => {
+      void transport.close().catch(() => undefined);
+    };
+    options.signal?.addEventListener("abort", abort, { once: true });
     try {
-      await client.connect(transport);
+      options.signal?.throwIfAborted();
+      await client.connect(transport, {
+        timeout: UPSTREAM_TIMEOUT_MS,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
     } catch (error) {
       await transport.close().catch(() => undefined);
       throw error;
+    } finally {
+      options.signal?.removeEventListener("abort", abort);
     }
 
     return new PassthroughMcpProxy({
       repository: options.repository,
-      client: adaptSdkClient(client),
+      client: adaptSdkClient(client, () => transport.close()),
+      secrets: options.secrets ?? (() => Object.values(options.env ?? {})),
+      onConnectionFailure: options.onConnectionFailure,
       prefix: options.prefix,
       isToolAllowed: options.isToolAllowed,
       sourceNamespace: options.sourceNamespace,
@@ -534,18 +621,107 @@ export class PassthroughMcpProxy {
     });
   }
 
+  static async connectHosted(
+    options: Omit<ConnectStdioProxyOptions, "env" | "command" | "args" | "onStderr" | "cwd"> & {
+      accessToken: string;
+      fetch?: typeof fetch | undefined;
+    },
+  ): Promise<PassthroughMcpProxy> {
+    const endpoint = new URL(LONGPORT_HOSTED_URL);
+    const transport = new StreamableHTTPClientTransport(endpoint, {
+      requestInit: {
+        headers: { Authorization: `Bearer ${options.accessToken}` },
+        redirect: "error",
+      },
+      fetch: async (url, init) => {
+        if (new URL(url).href !== endpoint.href) throw new Error("Unexpected Longbridge endpoint");
+        const response = await (options.fetch ?? fetch)(url, {
+          ...init,
+          redirect: "error",
+          signal: AbortSignal.any([
+            ...(init?.signal ? [init.signal] : []),
+            ...(options.signal && init?.method !== "DELETE" ? [options.signal] : []),
+            ...(init?.method === "GET" ? [] : [AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)]),
+          ]),
+        });
+        if (response.status === 401 || response.status === 403) {
+          await response.body?.cancel();
+          const error = new StreamableHTTPError(response.status, "Longbridge authorization denied");
+          if (init?.method === "GET") options.onConnectionFailure?.(error);
+          throw error;
+        }
+        return response;
+      },
+    });
+    const client = new Client(
+      options.clientInfo ?? { name: "anchor-bridge-passthrough", version: "0.1.0" },
+    );
+    try {
+      await client.connect(transport, {
+        timeout: UPSTREAM_TIMEOUT_MS,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+    } catch (error) {
+      await transport.close().catch(() => undefined);
+      throw error;
+    }
+    return new PassthroughMcpProxy({
+      repository: options.repository,
+      client: adaptSdkClient(client, async () => {
+        try {
+          if (transport.sessionId) await transport.terminateSession();
+        } catch {
+          // Session may already be expired. Always close the local transport.
+        } finally {
+          await transport.close();
+        }
+      }),
+      secrets: options.secrets ?? (() => [options.accessToken]),
+      prefix: options.prefix,
+      isToolAllowed: options.isToolAllowed,
+      sourceNamespace: options.sourceNamespace,
+      maxPreviewBytes: options.maxPreviewBytes,
+      onConnectionFailure: options.onConnectionFailure,
+      now: options.now,
+    });
+  }
+
   /**
    * Lists upstream tools physically filtered through the read-only allowlist and prefixed
    * with `this.prefix` (default: `longport_`).
    */
-  async listAllowedTools(): Promise<UpstreamMcpTool[]> {
-    const response = await this.client.listTools();
-    return response.tools
-      .filter((tool) => this.isToolAllowed(tool.name))
-      .map((tool) => ({
-        ...tool,
-        name: `${this.prefix}${tool.name}`,
-      }));
+  listAllowedTools(): Promise<UpstreamMcpTool[]> {
+    if (this.closed) return Promise.resolve([]);
+    if (!this.listing) {
+      this.listing = this.fetchAllowedTools().finally(() => {
+        this.listing = undefined;
+      });
+    }
+    return this.listing;
+  }
+
+  private async fetchAllowedTools(): Promise<UpstreamMcpTool[]> {
+    this.catalog = undefined;
+    try {
+      const response = await this.client.listTools();
+      if (this.closed) return [];
+      this.catalog = response.tools
+        .filter((tool) => this.isToolAllowed(tool.name))
+        .map((tool) => ({
+          name: this.prefix + tool.name,
+          ...(tool.description !== undefined
+            ? { description: redactCredentialText(tool.description, this.secrets()) }
+            : {}),
+          inputSchema: redactCredentialPayload(
+            tool.inputSchema,
+            this.secrets(),
+          ) as UpstreamMcpTool["inputSchema"],
+        }));
+      return this.catalog;
+    } catch (error) {
+      this.onConnectionFailure?.(error);
+      throw error;
+    }
   }
 
   /**
@@ -559,27 +735,73 @@ export class PassthroughMcpProxy {
     prefixedToolName: string,
     args: Record<string, unknown> = {},
     onEvidenceRecorded?: (record: EvidenceRecord) => void,
+    runContextOrCheck?:
+      | (() => void)
+      | ((context: PassthroughRunContext) => void)
+      | PassthroughRunContext
+      | undefined,
+    runLifecycleCheck?: ((context: PassthroughRunContext) => void) | undefined,
   ): Promise<ProxyToolCallResult> {
+    const runContext = typeof runContextOrCheck === "object" ? runContextOrCheck : undefined;
+    const requestContext = Object.freeze({
+      sessionId: runContext?.sessionId ?? sessionId,
+      runId: runContext?.runId ?? "direct",
+      ...(runContext?.turnId !== undefined ? { turnId: runContext.turnId } : {}),
+      generation: runContext?.generation ?? 0,
+    }) satisfies PassthroughRunContext;
+    if (requestContext.sessionId !== sessionId) {
+      throw new Error("Passthrough request session does not match its run context.");
+    }
+    const assertRunActive = () => {
+      if (runLifecycleCheck !== undefined) {
+        runLifecycleCheck(requestContext);
+      } else if (typeof runContextOrCheck === "function") {
+        runContextOrCheck(requestContext);
+      }
+    };
+    assertRunActive();
     if (!prefixedToolName.startsWith(this.prefix)) {
       throw new ToolNotAllowedError(prefixedToolName);
     }
 
     const upstreamToolName = prefixedToolName.slice(this.prefix.length);
-    if (!this.isToolAllowed(upstreamToolName)) {
+    if (this.closed || !this.isToolAllowed(upstreamToolName)) {
       throw new ToolNotAllowedError(prefixedToolName);
     }
 
+    const catalog = this.catalog ?? (await this.listAllowedTools());
+    assertRunActive();
+    if (this.closed || !catalog.some((tool) => tool.name === prefixedToolName)) {
+      throw new ToolNotAllowedError(prefixedToolName);
+    }
+    const sanitize = <T>(value: T): T => redactCredentialPayload(value, this.secrets()) as T;
     const timestamp = this.now();
     const source = `${this.sourceNamespace}:${upstreamToolName}`;
 
     let upstreamResult: UpstreamToolCallResult;
     try {
-      upstreamResult = await this.client.callTool({
-        name: upstreamToolName,
-        arguments: args,
-      });
+      upstreamResult = sanitize(
+        await this.client.callTool({
+          name: upstreamToolName,
+          arguments: args,
+        }),
+      );
+      assertRunActive();
+      if (this.closed) throw new Error("Longbridge configuration changed");
     } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
+      assertRunActive();
+      const errorMessage = redactCredentialText(
+        error instanceof Error
+          ? error.message
+          : typeof error === "string"
+            ? error
+            : (JSON.stringify(sanitize(error)) ?? "Upstream call failed"),
+        this.secrets(),
+      );
+      // JSON-RPC application errors (including bad tool arguments) do not invalidate a healthy session.
+      if (!(error instanceof McpError) || error.code === ErrorCode.ConnectionClosed) {
+        this.onConnectionFailure?.(error);
+      }
       const record = this.repository.recordEvidence({
         sessionId,
         kind: "data_gap",
@@ -590,7 +812,7 @@ export class PassthroughMcpProxy {
         rawPayload: {
           tool: prefixedToolName,
           upstreamTool: upstreamToolName,
-          arguments: args,
+          arguments: sanitize(args),
           error: errorMessage,
           asOf: timestamp,
         },
@@ -612,6 +834,7 @@ export class PassthroughMcpProxy {
     }
 
     if (upstreamResult.isError) {
+      assertRunActive();
       const errorSummary = extractErrorSummary(upstreamResult, prefixedToolName);
       const record = this.repository.recordEvidence({
         sessionId,
@@ -623,7 +846,7 @@ export class PassthroughMcpProxy {
         rawPayload: {
           tool: prefixedToolName,
           upstreamTool: upstreamToolName,
-          arguments: args,
+          arguments: sanitize(args),
           error: errorSummary,
           upstreamResult,
           asOf: timestamp,
@@ -645,7 +868,8 @@ export class PassthroughMcpProxy {
       };
     }
 
-    const rawPayload = extractRawPayload(upstreamResult);
+    const rawPayload = sanitize(extractRawPayload(upstreamResult));
+    assertRunActive();
     const record = this.repository.recordEvidence({
       sessionId,
       kind: "data",
@@ -670,11 +894,11 @@ export class PassthroughMcpProxy {
   }
 
   /** Safely closes the upstream MCP client connection (idempotent). */
-  async close(): Promise<void> {
-    if (this.closed) {
-      return;
-    }
+  close(): Promise<void> {
+    if (this.closing) return this.closing;
     this.closed = true;
-    await this.client.close();
+    this.catalog = undefined;
+    this.closing = this.client.close();
+    return this.closing;
   }
 }

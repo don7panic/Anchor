@@ -138,6 +138,12 @@ describe("read-only market API", () => {
     }
     search.mockResolvedValueOnce([]);
     expect(await (await get("/api/market/search?q=Nothing")).json()).toEqual({ results: [] });
+    expect(await (await get("/api/market/search?q=%E8%8B%B1%E4%BC%9F%E8%BE%BE")).json()).toEqual({
+      results: [{ symbol: "NVDA", name: "NVIDIA Corporation", exchange: "NASDAQ" }],
+    });
+    expect(await (await get("/api/market/search?q=%E8%85%BE%E8%AE%AF")).json()).toEqual({
+      results: [{ symbol: "0700.HK", name: "Tencent Holdings", exchange: "HKEX" }],
+    });
     fetchQuote.mockRejectedValueOnce(new Error("SECRET_UPSTREAM_PAYLOAD"));
     const failed = await get("/api/market/quote?symbol=AAPL");
     expect(failed.status).toBe(502);

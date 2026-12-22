@@ -25,8 +25,9 @@ const emit = defineEmits<{
   refresh: [];
 }>();
 
-const secUserAgent = ref("");
 const longportEnabled = ref(false);
+const longportTransport = ref<"hosted" | "stdio">("stdio");
+const longportOAuthToken = ref("");
 const longportAppKey = ref("");
 const longportAppSecret = ref("");
 const longportAccessToken = ref("");
@@ -37,6 +38,7 @@ watch(
   (next) => {
     if (next) {
       longportEnabled.value = next.longport.enabled;
+      longportTransport.value = next.longport.transport ?? "stdio";
     }
   },
   { immediate: true },
@@ -55,41 +57,53 @@ watch(
 function handleSubmit(): void {
   localValidationError.value = null;
 
-  const trimmedUa = secUserAgent.value.trim();
   const trimmedAppKey = longportAppKey.value.trim();
   const trimmedAppSecret = longportAppSecret.value.trim();
   const trimmedAccessToken = longportAccessToken.value.trim();
+  const oauthToken = longportOAuthToken.value.trim();
 
   const payload: UpdateDatasourcesRequest = {};
 
-  if (trimmedUa.length > 0) {
-    payload.secEdgar = { userAgent: trimmedUa };
-  }
 
   const hasLongportCredentials =
-    trimmedAppKey.length > 0 || trimmedAppSecret.length > 0 || trimmedAccessToken.length > 0;
+    trimmedAppKey.length > 0 ||
+    trimmedAppSecret.length > 0 ||
+    trimmedAccessToken.length > 0 ||
+    oauthToken.length > 0;
   const enabledChanged =
-    props.datasources !== null && longportEnabled.value !== props.datasources.longport.enabled;
+    props.datasources !== null &&
+    (longportEnabled.value !== props.datasources.longport.enabled ||
+      longportTransport.value !== (props.datasources.longport.transport ?? "stdio"));
 
   if (hasLongportCredentials || enabledChanged || longportEnabled.value) {
     payload.longport = {
       enabled: longportEnabled.value,
-      ...(trimmedAppKey.length > 0 ? { appKey: trimmedAppKey } : {}),
-      ...(trimmedAppSecret.length > 0 ? { appSecret: trimmedAppSecret } : {}),
-      ...(trimmedAccessToken.length > 0 ? { accessToken: trimmedAccessToken } : {}),
+      transport: longportTransport.value,
+      ...(oauthToken && longportTransport.value === "hosted"
+        ? { oauthAccessToken: oauthToken }
+        : {}),
+      ...(longportTransport.value === "stdio" && trimmedAppKey.length > 0
+        ? { appKey: trimmedAppKey }
+        : {}),
+      ...(longportTransport.value === "stdio" && trimmedAppSecret.length > 0
+        ? { appSecret: trimmedAppSecret }
+        : {}),
+      ...(longportTransport.value === "stdio" && trimmedAccessToken.length > 0
+        ? { accessToken: trimmedAccessToken }
+        : {}),
     };
   }
 
-  if (payload.secEdgar === undefined && payload.longport === undefined) {
-    localValidationError.value = "请填写需要更新的 SEC User-Agent 或 Longbridge 配置项。";
+  if (payload.longport === undefined) {
+    localValidationError.value = "请填写需要更新的 Longbridge 配置项。";
     return;
   }
 
   emit("save", payload);
-  secUserAgent.value = "";
   longportAppKey.value = "";
   longportAppSecret.value = "";
   longportAccessToken.value = "";
+  longportOAuthToken.value = "";
 }
 </script>
 
@@ -109,8 +123,8 @@ function handleSubmit(): void {
     >
       <Alert
         data-testid="datasource-security-notice"
-        title="安全边界：仅只读行情白名单、物理屏蔽下单工具"
-        description="Longbridge 仅开放只读行情与基础信息查询白名单，所有下单、撤单与资金划转工具在数据源接入层已物理屏蔽；密钥仅保存于本机 0600 权限文件中，不会传入 AI 引擎。"
+        title="安全保障：仅只读行情白名单、物理屏蔽下单工具"
+        description="可选券商接口仅开放只读行情查询，所有下单、撤单与资金划转能力已在底层物理屏蔽；您填写的密钥仅存放于本机受权限保护的配置文件，不会发送给 AI 模型。"
       >
         <template #icon>
           <ShieldCheck class="h-4 w-4" />
@@ -135,40 +149,6 @@ function handleSubmit(): void {
         <p class="text-xs text-muted-foreground">无需配置密钥，自动提供实时报价与历史价格序列。</p>
       </div>
 
-      <div class="rounded-md border p-3.5 space-y-3" data-testid="datasource-sec-section">
-        <div class="flex items-center justify-between gap-2">
-          <div>
-            <p class="text-sm font-medium">SEC EDGAR</p>
-            <p class="text-xs text-muted-foreground">合规请求标识（User-Agent），自动限流不超过 8 次/秒</p>
-          </div>
-          <Badge
-            data-testid="sec-status-badge"
-            :variant="datasources?.secEdgar.configured ? 'default' : 'outline'"
-          >
-            {{
-              datasources?.secEdgar.configured
-                ? `configured (${datasources.secEdgar.masked || "****"})`
-                : "未配置"
-            }}
-          </Badge>
-        </div>
-
-        <div class="space-y-1.5">
-          <label for="sec-ua-input" class="block text-xs font-medium text-foreground">
-            更新 SEC User-Agent（留空则保留当前配置）
-          </label>
-          <input
-            id="sec-ua-input"
-            v-model="secUserAgent"
-            data-testid="sec-user-agent-input"
-            type="text"
-            autocomplete="off"
-            placeholder="例如: AnchorResearch/1.0 (analyst@example.com)"
-            class="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm transition-colors placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          />
-        </div>
-      </div>
-
       <div class="rounded-md border p-3.5 space-y-3" data-testid="datasource-longport-section">
         <div class="flex items-center justify-between gap-2">
           <div>
@@ -181,7 +161,7 @@ function handleSubmit(): void {
           >
             {{
               datasources?.longport.configured
-                ? `configured (${datasources.longport.masked || "****"})`
+                ? `configured (${datasources?.longport.masked || "****"})`
                 : "未配置"
             }}
           </Badge>
@@ -197,7 +177,18 @@ function handleSubmit(): void {
           <span>启用 Longbridge 只读行情数据源</span>
         </label>
 
-        <div class="grid gap-2.5">
+        <p v-if="datasources?.longport.runtime" class="text-xs text-muted-foreground">{{ datasources.longport.runtime.guidance }}</p>
+        <label class="block text-xs font-medium">接入方式
+          <select v-model="longportTransport" data-testid="longport-transport" class="ml-2 rounded border border-input bg-background p-1">
+            <option value="hosted">官方在线 OAuth</option>
+            <option value="stdio">本机兼容程序（三项凭证）</option>
+          </select>
+        </label>
+        <label v-if="longportTransport === 'hosted'" class="block space-y-1 text-xs">
+          <span>LongPort OAuth access token</span>
+          <input v-model="longportOAuthToken" data-testid="longport-oauth-token-input" type="password" autocomplete="off" class="block h-9 w-full rounded-md border border-input bg-background px-3" />
+        </label>
+        <div v-else class="grid gap-2.5">
           <div class="space-y-1">
             <label for="lp-app-key" class="flex items-center gap-1 text-xs font-medium">
               <Lock class="h-3 w-3 text-muted-foreground" />
@@ -247,13 +238,15 @@ function handleSubmit(): void {
           </div>
         </div>
 
-        <div
+        <details
           v-if="datasources?.longport.readOnlyAllowlist && datasources.longport.readOnlyAllowlist.length > 0"
           data-testid="longport-allowlist"
           class="space-y-1.5 pt-1"
         >
-          <p class="text-xs font-medium text-muted-foreground">只读工具白名单：</p>
-          <div class="flex flex-wrap gap-1">
+          <summary class="cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground">
+            查看已开放的 {{ datasources.longport.readOnlyAllowlist.length }} 项只读行情接口白名单
+          </summary>
+          <div class="flex flex-wrap gap-1 pt-1.5">
             <Badge
               v-for="tool in datasources.longport.readOnlyAllowlist"
               :key="tool"
@@ -263,7 +256,7 @@ function handleSubmit(): void {
               {{ tool }}
             </Badge>
           </div>
-        </div>
+        </details>
       </div>
 
       <div class="flex items-center justify-between gap-2 pt-2">

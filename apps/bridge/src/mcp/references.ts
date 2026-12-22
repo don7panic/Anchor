@@ -11,6 +11,7 @@
 // - Converted resolution failures into structured `ReferenceResolutionError` throws,
 //   including explicit rejection of malformed/non-compliant `ref` IDs.
 
+import type { EvidenceRecord } from "@anchor/shared";
 import type { AnchorRepository } from "../db/repository.js";
 
 /** A recorded evidence's id: ev_<8hex>. */
@@ -28,9 +29,13 @@ export const NAME_CHARS = 40;
 
 const PART = /(?:^|\.)([A-Za-z_][A-Za-z0-9_]*)|\[(-?\d+)\]|\[((?:-?\d+)?):((?:-?\d+)?)\]/g;
 
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 /** Where references read persisted raw payloads from, scoped to a single research session. */
 export type ReferenceSource = {
-  payload(id: string): { payload: unknown } | undefined;
+  payload(id: string): { payload: unknown; source?: string; kind?: string } | undefined;
+  /** Full trusted record for tools that must validate native provider provenance. */
+  record?(id: string): EvidenceRecord | undefined;
 };
 
 export type ReferenceErrorCode =
@@ -72,9 +77,14 @@ export function createRepositoryReferenceSource(
   sessionId: string,
 ): ReferenceSource {
   return {
-    payload(id: string): { payload: unknown } | undefined {
+    record(id: string) {
+      return repository.getEvidence(sessionId, id) ?? undefined;
+    },
+    payload(id: string) {
       const record = repository.getEvidence(sessionId, id);
-      return record ? { payload: record.rawPayload } : undefined;
+      return record
+        ? { payload: record.rawPayload, source: record.source, kind: record.kind }
+        : undefined;
     },
   };
 }
@@ -245,7 +255,7 @@ export function resolveEvidencePath(
           { code: "PATH_NOT_FOUND", evidenceId, path: rawPath },
         );
       }
-      if (!Object.hasOwn(value, field)) {
+      if (FORBIDDEN_KEYS.has(field) || !Object.hasOwn(value, field)) {
         throw new ReferenceResolutionError(
           `${referenceTo(evidenceId, rawPath)}: ${where()} has no field ${field}; its fields are ${Object.keys(value).join(", ")}`,
           { code: "PATH_NOT_FOUND", evidenceId, path: rawPath },
@@ -310,18 +320,31 @@ function lookUp(reference: Reference, source: ReferenceSource, inputs: Set<strin
 export function resolveReferences(args: unknown, source: ReferenceSource): ResolvedReferences {
   const inputs = new Set<string>();
 
-  const walk = (value: unknown): unknown => {
-    if (meantAsReference(value)) {
-      const reference = parseReference(value);
-      return lookUp(reference, source, inputs);
-    }
+  const walk = (value: unknown, resolve = true): unknown => {
     if (Array.isArray(value)) {
-      return value.map((item) => walk(item));
+      return value.map((item) => walk(item, resolve));
     }
     if (isPlainRecord(value)) {
-      const out: Record<string, unknown> = {};
+      const prototype = Object.getPrototypeOf(value);
+      if (prototype !== null && prototype !== Object.prototype) {
+        throw new ReferenceResolutionError("Reference records must contain only own JSON fields", {
+          code: "INVALID_REFERENCE",
+        });
+      }
+      for (const key of Object.keys(value)) {
+        if (FORBIDDEN_KEYS.has(key)) {
+          throw new ReferenceResolutionError(`Forbidden reference property "${key}"`, {
+            code: "INVALID_REFERENCE",
+          });
+        }
+      }
+      if (resolve && meantAsReference(value)) {
+        // Copy persisted data without interpreting embedded references.
+        return walk(lookUp(parseReference(value), source, inputs), false);
+      }
+      const out: Record<string, unknown> = Object.create(null);
       for (const [key, item] of Object.entries(value)) {
-        out[key] = walk(item);
+        out[key] = walk(item, resolve);
       }
       return out;
     }

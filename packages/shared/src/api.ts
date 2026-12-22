@@ -55,7 +55,10 @@ export const catalogSchema = z.object({
 });
 export type ModelCatalog = z.infer<typeof catalogSchema>;
 export const catalogRequestSchema = z
-  .object({ agentId: z.literal("codex"), modelId: z.string().max(512).optional() })
+  .object({
+    agentId: z.enum(["codex", "agy"]).default("codex"),
+    modelId: z.string().max(512).optional(),
+  })
   .strict();
 
 export const preflightAgentSchema = z.object({
@@ -68,17 +71,34 @@ export const preflightAgentSchema = z.object({
 });
 export type PreflightAgent = z.infer<typeof preflightAgentSchema>;
 
+export const longportTransportSchema = z.enum(["hosted", "stdio"]);
+export const longportRuntimeSchema = z.object({
+  state: z.enum([
+    "disabled",
+    "unconfigured",
+    "connecting",
+    "ready",
+    "not_installed",
+    "unauthorized",
+    "unavailable",
+  ]),
+  authentication: z.enum(["unknown", "authenticated", "unauthorized", "missing"]),
+  reachable: z.boolean(),
+  tools: z.array(z.string()),
+  guidance: z.string(),
+});
+export type LongportRuntime = z.infer<typeof longportRuntimeSchema>;
+
 export const preflightResponseSchema = z.object({
   preference: researchPreferenceSchema.optional(),
   agents: z.array(preflightAgentSchema),
   datasources: z.object({
     yahoo: z.boolean(),
-    secEdgar: z.object({
-      configured: z.boolean(),
-      userAgentSet: z.boolean(),
-    }),
     longport: z.object({
       configured: z.boolean(),
+      enabled: z.boolean().optional(),
+      transport: longportTransportSchema.optional(),
+      runtime: longportRuntimeSchema.optional(),
     }),
   }),
 });
@@ -94,29 +114,25 @@ export const datasourceConfigSchema = z.object({
   yahoo: z.object({
     enabled: z.boolean(),
   }),
-  secEdgar: z.object({
-    configured: z.boolean(),
-    userAgentSet: z.boolean(),
-    masked: z.string(),
-  }),
   longport: z.object({
     enabled: z.boolean(),
     configured: z.boolean(),
     masked: z.string(),
     readOnlyAllowlist: z.array(z.string()).optional(),
+    transport: longportTransportSchema.optional(),
+    runtime: longportRuntimeSchema.optional(),
   }),
 });
 export type DatasourceConfig = z.infer<typeof datasourceConfigSchema>;
 
 export const updateDatasourcesRequestSchema = z.object({
-  secEdgar: z
-    .object({
-      userAgent: z.string().min(1),
-    })
-    .optional(),
   longport: z
     .object({
       enabled: z.boolean().optional(),
+      transport: longportTransportSchema.optional(),
+      oauthAccessToken: z.string().min(1).optional(),
+      oauthRefreshToken: z.string().min(1).optional(),
+      oauthExpiresAt: z.number().finite().optional(),
       appKey: z.string().min(1).optional(),
       appSecret: z.string().min(1).optional(),
       accessToken: z.string().min(1).optional(),
@@ -124,6 +140,31 @@ export const updateDatasourcesRequestSchema = z.object({
     .optional(),
 });
 export type UpdateDatasourcesRequest = z.infer<typeof updateDatasourcesRequestSchema>;
+
+export const discoveredMcpServerSchema = z.object({
+  id: z.string().min(1),
+  sourceAgent: z.string().min(1),
+  sourcePath: z.string().min(1),
+  serverName: z.string().min(1),
+  transport: z.enum(["stdio", "http", "sse"]),
+  command: z.string().optional(),
+  url: z.string().optional(),
+  hasCredentials: z.boolean(),
+  importable: z.boolean(),
+});
+export type DiscoveredMcpServer = z.infer<typeof discoveredMcpServerSchema>;
+
+export const mcpDiscoveryResponseSchema = z.object({
+  longportBinaryFound: z.boolean(),
+  scannedAgents: z.array(z.string()),
+  longportCandidates: z.array(discoveredMcpServerSchema),
+});
+export type McpDiscoveryResponse = z.infer<typeof mcpDiscoveryResponseSchema>;
+
+export const importLongportRequestSchema = z.object({
+  candidateId: z.string().min(1),
+});
+export type ImportLongportRequest = z.infer<typeof importLongportRequestSchema>;
 
 export const researchSessionSchema = z.object({
   id: z.string().min(1),
@@ -170,6 +211,7 @@ export const sessionTurnSchema = z.object({
   mode: researchModeSchema,
   agentId: z.string().min(1),
   skillId: z.string().min(1).nullable(),
+  approvedPlanTurnId: z.string().min(1).nullable().optional(),
   status: sessionTurnStatusSchema,
   report: reportBundleSchema.nullable(),
   createdAt: z.string().min(1),
@@ -188,6 +230,7 @@ export const createTurnRequestSchema = modelSelectionSchema.extend({
   mode: researchModeSchema.optional(),
   agentId: z.string().min(1).optional(),
   skillId: z.string().min(1).optional(),
+  approvedPlanTurnId: z.string().min(1).optional(),
 });
 export type CreateTurnRequest = z.infer<typeof createTurnRequestSchema>;
 
@@ -239,6 +282,12 @@ export const cancelSessionResponseSchema = z.object({
   cancelled: z.boolean(),
 });
 export type CancelSessionResponse = z.infer<typeof cancelSessionResponseSchema>;
+
+export const deleteSessionResponseSchema = z.object({
+  id: z.string().min(1),
+  deleted: z.boolean(),
+});
+export type DeleteSessionResponse = z.infer<typeof deleteSessionResponseSchema>;
 
 export const wsSubscribeFrameSchema = z.object({
   type: z.literal("subscribe"),

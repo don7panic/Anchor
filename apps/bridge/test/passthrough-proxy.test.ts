@@ -10,6 +10,8 @@ import { AnchorRepository } from "../src/db/repository.js";
 import {
   MAX_PROXY_PREVIEW_BYTES,
   PassthroughMcpProxy,
+  type PassthroughRunContext,
+  ProxyRunInactiveError,
   ToolNotAllowedError,
   type UpstreamMcpClient,
   type UpstreamMcpTool,
@@ -72,7 +74,7 @@ describe("PassthroughMcpProxy", () => {
       try {
         // 1. tools/list physically hides write tools and prefixes allowlisted tools
         const tools = await proxy.listAllowedTools();
-        expect(tools).toHaveLength(14);
+        expect(tools).toHaveLength(LONGPORT_READONLY_ALLOWLIST.length);
         const names = tools.map((t) => t.name);
         for (const allowed of LONGPORT_READONLY_ALLOWLIST) {
           expect(names).toContain(`longport_${allowed}`);
@@ -208,7 +210,7 @@ await server.connect(transport);
 
       try {
         const tools = await proxy.listAllowedTools();
-        expect(tools).toHaveLength(14);
+        expect(tools).toHaveLength(LONGPORT_READONLY_ALLOWLIST.length);
         expect(tools.every((t) => t.name.startsWith("longport_"))).toBe(true);
         expect(tools.some((t) => t.name.includes("submit_order"))).toBe(false);
 
@@ -373,6 +375,82 @@ await server.connect(transport);
         rmSync(tempDir, { recursive: true, force: true });
       }
     });
+  });
+
+  it("shares a pending directory lookup, rejects absent tools, and discards a call completed after close", async () => {
+    const repo = new AnchorRepository(":memory:");
+    repo.createSession({ id: "sess-race", title: "Race", preferredAgent: "agy" });
+    let finishList!: (value: { tools: UpstreamMcpTool[] }) => void;
+    let finishCall!: (value: { structuredContent: Record<string, unknown> }) => void;
+    const client: UpstreamMcpClient = {
+      listTools: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            finishList = resolve;
+          }),
+      ),
+      callTool: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            finishCall = resolve;
+          }),
+      ),
+      close: vi.fn(async () => undefined),
+    };
+    const proxy = new PassthroughMcpProxy({ repository: repo, client });
+    try {
+      const list = proxy.listAllowedTools();
+      const duplicateList = proxy.listAllowedTools();
+      const denied = proxy.callTool("sess-race", "longport_depth");
+      finishList({ tools: [makeTool("quote")] });
+      await expect(list).resolves.toHaveLength(1);
+      expect(await duplicateList).toEqual(await list);
+      await expect(denied).rejects.toThrow(ToolNotAllowedError);
+      expect(client.listTools).toHaveBeenCalledTimes(1);
+      const call = proxy.callTool("sess-race", "longport_quote");
+      await proxy.close();
+      finishCall({ structuredContent: { price: 1 } });
+      const result = await call;
+      expect(result.record.kind).toBe("data_gap");
+      expect(result.previewText).toContain("configuration changed");
+      expect(await proxy.listAllowedTools()).toEqual([]);
+      await expect(proxy.callTool("sess-race", "longport_quote")).rejects.toThrow(
+        ToolNotAllowedError,
+      );
+    } finally {
+      await proxy.close();
+      repo.close();
+    }
+  });
+
+  it("redacts circular thrown objects and unknown authorization headers before recording a gap", async () => {
+    const repo = new AnchorRepository(":memory:");
+    repo.createSession({ id: "sess-circular", title: "Circular error", preferredAgent: "agy" });
+    const failure: Record<string, unknown> = {
+      "set-cookie": "fixture-cookie",
+      "x-api-key": "fixture-api-key",
+      "proxy-authorization": "fixture-proxy-auth",
+    };
+    failure.circular = failure;
+    const proxy = new PassthroughMcpProxy({
+      repository: repo,
+      client: {
+        listTools: async () => ({ tools: [makeTool("quote")] }),
+        callTool: async () => {
+          throw failure;
+        },
+        close: async () => undefined,
+      },
+    });
+    try {
+      const result = await proxy.callTool("sess-circular", "longport_quote");
+      expect(result.record.kind).toBe("data_gap");
+      expect(JSON.stringify(result)).not.toMatch(/fixture-(?:cookie|api-key|proxy-auth)/);
+      expect(result.previewText).toContain("redacted");
+    } finally {
+      await proxy.close();
+      repo.close();
+    }
   });
 
   describe("preview truncation <= 12 KB and payload extraction", () => {
@@ -603,6 +681,143 @@ await server.connect(transport);
         expect(r4.isError).toBe(true);
         expect(r4.truncated).toBe(true);
         expect(Buffer.byteLength(r4.previewText, "utf8")).toBeLessThanOrEqual(48);
+      } finally {
+        await proxy.close();
+        repo.close();
+      }
+    });
+  });
+
+  describe("run context generation isolation", () => {
+    const context: PassthroughRunContext = Object.freeze({
+      sessionId: "sess-generation",
+      runId: "run-generation-1",
+      turnId: "turn-generation-1",
+      generation: 1,
+    });
+
+    function assertCurrentGeneration(currentGeneration: () => number) {
+      return (requestContext: PassthroughRunContext) => {
+        if (requestContext.generation !== currentGeneration()) {
+          throw new ProxyRunInactiveError("RUN_EXPIRED");
+        }
+      };
+    }
+
+    it("rejects a late successful upstream result before evidence is recorded", async () => {
+      const repo = new AnchorRepository(":memory:");
+      repo.createSession({
+        id: context.sessionId,
+        title: "Generation success",
+        preferredAgent: "agy",
+      });
+      let currentGeneration = context.generation;
+      let resolveUpstream!: (result: { content: [{ type: "text"; text: string }] }) => void;
+      const proxy = new PassthroughMcpProxy({
+        repository: repo,
+        client: {
+          listTools: async () => ({ tools: [makeTool("quote")] }),
+          callTool: async () =>
+            new Promise((resolve) => {
+              resolveUpstream = resolve as typeof resolveUpstream;
+            }),
+          close: async () => undefined,
+        },
+      });
+      try {
+        await proxy.listAllowedTools();
+        const pending = proxy.callTool(
+          context.sessionId,
+          "longport_quote",
+          {},
+          undefined,
+          context,
+          assertCurrentGeneration(() => currentGeneration),
+        );
+        currentGeneration = 2;
+        resolveUpstream({ content: [{ type: "text", text: "late success" }] });
+        await expect(pending).rejects.toThrow(ProxyRunInactiveError);
+        expect(repo.listEvidence(context.sessionId)).toHaveLength(0);
+      } finally {
+        await proxy.close();
+        repo.close();
+      }
+    });
+
+    it("rejects a late upstream isError response before data_gap evidence is recorded", async () => {
+      const repo = new AnchorRepository(":memory:");
+      repo.createSession({
+        id: context.sessionId,
+        title: "Generation isError",
+        preferredAgent: "agy",
+      });
+      let currentGeneration = context.generation;
+      let resolveUpstream!: (result: { isError: true; content: [] }) => void;
+      const proxy = new PassthroughMcpProxy({
+        repository: repo,
+        client: {
+          listTools: async () => ({ tools: [makeTool("quote")] }),
+          callTool: async () =>
+            new Promise((resolve) => {
+              resolveUpstream = resolve as typeof resolveUpstream;
+            }),
+          close: async () => undefined,
+        },
+      });
+      try {
+        await proxy.listAllowedTools();
+        const pending = proxy.callTool(
+          context.sessionId,
+          "longport_quote",
+          {},
+          undefined,
+          context,
+          assertCurrentGeneration(() => currentGeneration),
+        );
+        currentGeneration = 2;
+        resolveUpstream({ isError: true, content: [] });
+        await expect(pending).rejects.toThrow(ProxyRunInactiveError);
+        expect(repo.listEvidence(context.sessionId)).toHaveLength(0);
+      } finally {
+        await proxy.close();
+        repo.close();
+      }
+    });
+
+    it("rejects a late upstream throw before data_gap evidence is recorded", async () => {
+      const repo = new AnchorRepository(":memory:");
+      repo.createSession({
+        id: context.sessionId,
+        title: "Generation throw",
+        preferredAgent: "agy",
+      });
+      let currentGeneration = context.generation;
+      let rejectUpstream!: (error: Error) => void;
+      const proxy = new PassthroughMcpProxy({
+        repository: repo,
+        client: {
+          listTools: async () => ({ tools: [makeTool("quote")] }),
+          callTool: async () =>
+            new Promise((_, reject) => {
+              rejectUpstream = reject;
+            }),
+          close: async () => undefined,
+        },
+      });
+      try {
+        await proxy.listAllowedTools();
+        const pending = proxy.callTool(
+          context.sessionId,
+          "longport_quote",
+          {},
+          undefined,
+          context,
+          assertCurrentGeneration(() => currentGeneration),
+        );
+        currentGeneration = 2;
+        rejectUpstream(new Error("late upstream failure"));
+        await expect(pending).rejects.toThrow(ProxyRunInactiveError);
+        expect(repo.listEvidence(context.sessionId)).toHaveLength(0);
       } finally {
         await proxy.close();
         repo.close();

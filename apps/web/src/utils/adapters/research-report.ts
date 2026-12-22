@@ -23,6 +23,8 @@ export interface RiskCalculationView {
   evidenceId: string;
   title: string;
   priceHistory: History | undefined;
+  priceBasis: "split_dividend_adjusted" | "unknown";
+  provisional: boolean;
   metrics: MetricView[];
 }
 export type Quote = Extract<MarketSnapshot, { kind: "quote" }>;
@@ -53,7 +55,11 @@ export function selectMarketHistory(
   period: PricePeriod,
 ): History | undefined {
   const candidates = histories.map((history) => {
-    const { points } = selectPriceWindow(history.series, period, history.asOf);
+    const { points } = selectPriceWindow(
+      history.series,
+      period,
+      history.marketDate ?? history.asOf,
+    );
     const span =
       points.length > 1
         ? Date.parse(points.at(-1)?.date ?? "") - Date.parse(points[0]?.date ?? "")
@@ -130,6 +136,17 @@ export function researchReportView(
     const drawdown = payload?.max_drawdown as { depth_pct?: unknown } | null | undefined;
     // Generic parameter references cannot establish where the consumed prices came from.
     const historyId = payload?.riskPriceHistoryEvidenceId;
+    const input =
+      Array.isArray(payload?.priceInputs) && payload.priceInputs.length === 1
+        ? (payload.priceInputs[0] as {
+            evidenceId?: unknown;
+            priceBasis?: unknown;
+            lastBarStatus?: unknown;
+            observationCount?: unknown;
+          })
+        : undefined;
+    const adjusted =
+      input?.evidenceId === historyId && input?.priceBasis === "split_dividend_adjusted";
     const priceHistory =
       typeof historyId === "string" &&
       Array.isArray(payload?.inputEvidenceIds) &&
@@ -139,8 +156,19 @@ export function researchReportView(
             (snapshot): snapshot is History =>
               snapshot.kind === "history" &&
               snapshot.evidenceId === historyId &&
-              snapshot.series.some((point) => point.date === payload.from) &&
-              snapshot.series.some((point) => point.date === payload.to),
+              (adjusted ? snapshot.adjustedSeries : snapshot.series)?.some(
+                (point) => point.date === payload.from && point.close !== null,
+              ) === true &&
+              (adjusted ? snapshot.adjustedSeries : snapshot.series)?.some(
+                (point) => point.date === payload.to && point.close !== null,
+              ) === true &&
+              (!adjusted ||
+                snapshot.adjustedSeries?.filter(
+                  (point) =>
+                    point.date >= String(payload.from) &&
+                    point.date <= String(payload.to) &&
+                    point.close !== null,
+                ).length === input?.observationCount),
           )
         : undefined;
     const values = [
@@ -171,6 +199,8 @@ export function researchReportView(
         evidenceId: id,
         title: record.title,
         priceHistory,
+        priceBasis: adjusted && priceHistory ? "split_dividend_adjusted" : "unknown",
+        provisional: adjusted && input?.lastBarStatus === "provisional",
         metrics,
       });
     }

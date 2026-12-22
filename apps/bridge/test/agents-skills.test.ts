@@ -106,7 +106,7 @@ describe("TC-P2-SKILL-01: 16 built-in skills, 4 specialists & Auto/Plan/Speciali
     const rendered = renderSkillPrompt("dcf-valuation", {
       question: "Build a 5-year DCF for MSFT",
       ticker: "MSFT",
-      priorEvidenceManifest: "- ev_a1b2c3d4 | sec_company_facts | 2026-12-19 | MSFT 10-K XBRL",
+      priorEvidenceManifest: "- ev_a1b2c3d4 | longport_financial_report_key_metrics | 2026-12-19 | MSFT 10-K XBRL",
     });
     expect(rendered).toContain("# DCF Valuation SOP");
     expect(rendered).toContain("Build a 5-year DCF for MSFT");
@@ -129,7 +129,7 @@ describe("TC-P2-SKILL-01: 16 built-in skills, 4 specialists & Auto/Plan/Speciali
           "name: Custom DCF Valuation",
           "description: Overridden DCF SOP for local testing.",
           "recommendedTools:",
-          "  - sec_company_facts",
+          "  - longport_financial_report_key_metrics",
           "  - quant_dcf",
           "---",
           "",
@@ -249,7 +249,7 @@ describe("TC-P2-SKILL-01: 16 built-in skills, 4 specialists & Auto/Plan/Speciali
       skill: activeSkill,
       availableSkills: summaries,
       specialists: SPECIALISTS,
-      availableTools: ["yahoo_quote", "sec_company_facts", "quant_dcf", "use_skill", "run_agent"],
+      availableTools: ["yahoo_quote", "longport_financial_report_key_metrics", "quant_dcf", "use_skill", "run_agent"],
       priorTurnsContext: "Turn 1 (plan): Agreed to focus on NVDA free cash flow sensitivity.",
       priorEvidenceManifest: "- ev_11223344 | yahoo_quote | 2026-12-19 | NVDA quote $140.00",
       calendarContext: "Today is 2026-12-19.",

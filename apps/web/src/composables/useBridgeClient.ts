@@ -4,9 +4,11 @@ import {
   type CreateTurnRequest,
   type CreateTurnResponse,
   type DatasourceConfig,
+  type DeleteSessionResponse,
   type EvidenceRecord,
   type MarketQuoteResponse,
   type MarketSearchResponse,
+  type McpDiscoveryResponse,
   type ModelCatalog,
   type ModelSelection,
   type NormalizedErrorCode,
@@ -32,10 +34,12 @@ import {
   createSessionResponseSchema,
   createTurnResponseSchema,
   datasourceConfigSchema,
+  deleteSessionResponseSchema,
   listSessionsResponseSchema,
   listSkillsResponseSchema,
   marketQuoteResponseSchema,
   marketSearchResponseSchema,
+  mcpDiscoveryResponseSchema,
   preflightResponseSchema,
   researchPreferenceSchema,
   resumeSessionResponseSchema,
@@ -172,6 +176,7 @@ export interface BridgeClient {
   thoughtTrace: Ref<string>;
   runError: Ref<RunErrorState | null>;
   datasources: Ref<DatasourceConfig | null>;
+  mcpDiscovery: Ref<McpDiscoveryResponse | null>;
   wsStatus: Ref<WsConnectionStatus>;
   isLoading: Ref<boolean>;
   apiError: Ref<string | null>;
@@ -191,12 +196,16 @@ export interface BridgeClient {
   readSessionDetail(id: string, signal?: AbortSignal): Promise<SessionDetailResponse>;
   clearCurrentSession(): void;
   resumeSession(id: string, agentId?: string, selection?: ModelSelection): Promise<ResearchSession>;
-  probeCatalog(modelId?: string): Promise<ModelCatalog>;
+  probeCatalog(modelId?: string, agentId?: "codex" | "agy"): Promise<ModelCatalog>;
   setEngineEnabled(agentId: string, enabled: boolean): Promise<PreflightResponse>;
   setPreference(preference: ResearchPreference): Promise<ResearchPreference>;
   cancelSession(id: string): Promise<CancelSessionResponse>;
+  deleteSession(id: string): Promise<DeleteSessionResponse>;
   getDatasources(): Promise<DatasourceConfig>;
   updateDatasources(req: UpdateDatasourcesRequest): Promise<DatasourceConfig>;
+  startLongbridgeOAuth(): Promise<string>;
+  discoverMcpServers(): Promise<McpDiscoveryResponse>;
+  importLongportFromDiscovery(candidateId: string): Promise<DatasourceConfig>;
 
   connect(sessionId: string): Promise<void>;
   disconnect(): void;
@@ -461,6 +470,7 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
   const thoughtTrace = ref("");
   const runError = ref<RunErrorState | null>(null);
   const datasources = ref<DatasourceConfig | null>(null);
+  const mcpDiscovery = ref<McpDiscoveryResponse | null>(null);
   const wsStatus = ref<WsConnectionStatus>("disconnected");
   const isLoading = ref(false);
   const apiError = ref<string | null>(null);
@@ -1164,13 +1174,16 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     }
   }
 
-  function probeCatalog(modelId?: string): Promise<ModelCatalog> {
+  function probeCatalog(
+    modelId?: string,
+    agentId: "codex" | "agy" = "codex",
+  ): Promise<ModelCatalog> {
     return requestJson(
       "/api/model-catalog",
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ agentId: "codex", modelId }),
+        body: JSON.stringify({ agentId, ...(modelId ? { modelId } : {}) }),
       },
       catalogSchema,
     );
@@ -1242,6 +1255,19 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     return data;
   }
 
+  async function deleteSession(id: string): Promise<DeleteSessionResponse> {
+    const data = await requestJson(
+      `/api/sessions/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+      deleteSessionResponseSchema,
+    );
+    sessions.value = sessions.value.filter((item) => item.id !== id);
+    if (activeSession.value?.id === id) {
+      clearCurrentSession();
+    }
+    return data;
+  }
+
   async function getDatasources(): Promise<DatasourceConfig> {
     const data = await requestJson("/api/datasources", { method: "GET" }, datasourceConfigSchema);
     datasources.value = data;
@@ -1255,6 +1281,39 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(req),
+      },
+      datasourceConfigSchema,
+    );
+    datasources.value = data;
+    return data;
+  }
+
+  async function startLongbridgeOAuth(): Promise<string> {
+    const data = await requestJson<{ authorizationUrl: string }>(
+      "/api/datasources/longbridge/oauth/start",
+      { method: "POST" },
+      { parse: (value: unknown) => value as { authorizationUrl: string } },
+    );
+    return data.authorizationUrl;
+  }
+
+  async function discoverMcpServers(): Promise<McpDiscoveryResponse> {
+    const data = await requestJson(
+      "/api/mcp/discover",
+      { method: "GET" },
+      mcpDiscoveryResponseSchema,
+    );
+    mcpDiscovery.value = data;
+    return data;
+  }
+
+  async function importLongportFromDiscovery(candidateId: string): Promise<DatasourceConfig> {
+    const data = await requestJson(
+      "/api/datasources/import-longport",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ candidateId }),
       },
       datasourceConfigSchema,
     );
@@ -1450,6 +1509,7 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     thoughtTrace,
     runError,
     datasources,
+    mcpDiscovery,
     wsStatus,
     isLoading,
     apiError,
@@ -1472,8 +1532,12 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     setEngineEnabled,
     setPreference,
     cancelSession,
+    deleteSession,
     getDatasources,
     updateDatasources,
+    startLongbridgeOAuth,
+    discoverMcpServers,
+    importLongportFromDiscovery,
     connect,
     disconnect,
     sendPing,

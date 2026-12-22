@@ -18,25 +18,31 @@ export const MASKED_SECRET_VALUE = "****";
 
 export interface LongportCredentials {
   enabled?: boolean;
+  transport?: "hosted" | "stdio";
+  oauthAccessToken?: string;
+  oauthRefreshToken?: string;
+  oauthExpiresAt?: number;
   appKey?: string;
   appSecret?: string;
   accessToken?: string;
 }
 
 export interface StoredCredentials {
-  secUserAgent?: string;
   longport?: LongportCredentials;
 }
 
 export interface LongportCredentialsInput {
   enabled?: boolean | undefined;
+  transport?: "hosted" | "stdio" | undefined;
+  oauthAccessToken?: string | undefined;
+  oauthRefreshToken?: string | undefined;
+  oauthExpiresAt?: number | undefined;
   appKey?: string | undefined;
   appSecret?: string | undefined;
   accessToken?: string | undefined;
 }
 
 export interface SaveCredentialsInput {
-  secUserAgent?: string | undefined;
   longport?: LongportCredentialsInput | undefined;
 }
 
@@ -83,10 +89,6 @@ function parseStoredCredentials(raw: unknown): StoredCredentials {
   }
 
   const parsed: StoredCredentials = {};
-  const secUserAgent = readOptionalNonEmptyString(raw, "secUserAgent", "credentials");
-  if (secUserAgent !== undefined) {
-    parsed.secUserAgent = secUserAgent;
-  }
 
   const rawLongport = raw.longport;
   if (rawLongport !== undefined) {
@@ -100,6 +102,27 @@ function parseStoredCredentials(raw: unknown): StoredCredentials {
         throw new Error('Invalid credentials field "longport.enabled": expected boolean');
       }
       longport.enabled = rawLongport.enabled;
+    }
+
+    if (rawLongport.transport !== undefined) {
+      if (rawLongport.transport !== "hosted" && rawLongport.transport !== "stdio") {
+        throw new Error("Invalid Longbridge transport");
+      }
+      longport.transport = rawLongport.transport;
+    }
+    const oauthAccessToken = readOptionalNonEmptyString(
+      rawLongport,
+      "oauthAccessToken",
+      "longport",
+    );
+    if (oauthAccessToken !== undefined) longport.oauthAccessToken = oauthAccessToken;
+    const oauthRefreshToken = readOptionalNonEmptyString(rawLongport, "oauthRefreshToken", "longport");
+    if (oauthRefreshToken !== undefined) longport.oauthRefreshToken = oauthRefreshToken;
+    if (rawLongport.oauthExpiresAt !== undefined) {
+      if (typeof rawLongport.oauthExpiresAt !== "number" || !Number.isFinite(rawLongport.oauthExpiresAt)) {
+        throw new Error('Invalid credentials field "longport.oauthExpiresAt": expected number');
+      }
+      longport.oauthExpiresAt = rawLongport.oauthExpiresAt;
     }
 
     const appKey = readOptionalNonEmptyString(rawLongport, "appKey", "longport");
@@ -142,6 +165,28 @@ function hasAllLongportKeys(longport: LongportCredentials | undefined): boolean 
   );
 }
 
+export function longportTransport(lp: LongportCredentials | undefined): "hosted" | "stdio" {
+  // Existing three-credential files were configured for the local preset.
+  return lp?.transport ?? (lp?.appKey || lp?.appSecret || lp?.accessToken ? "stdio" : "hosted");
+}
+
+export function isLongportConfigured(lp: LongportCredentials | undefined): boolean {
+  return longportTransport(lp) === "hosted"
+    ? Boolean(lp?.oauthAccessToken)
+    : hasAllLongportKeys(lp);
+}
+
+export function credentialValues(credentials: StoredCredentials): string[] {
+  const lp = credentials.longport;
+  return [
+    lp?.appKey,
+    lp?.appSecret,
+    lp?.accessToken,
+    lp?.oauthAccessToken,
+    lp?.oauthRefreshToken,
+  ].filter((value): value is string => Boolean(value));
+}
+
 export class CredentialsStore {
   readonly filePath: string;
 
@@ -169,14 +214,25 @@ export class CredentialsStore {
     const existing = this.read();
     const next: StoredCredentials = {};
 
-    if (input.secUserAgent !== undefined) {
-      next.secUserAgent = normalizeRequiredInputString(input.secUserAgent, "secUserAgent");
-    } else if (existing.secUserAgent !== undefined) {
-      next.secUserAgent = existing.secUserAgent;
-    }
-
     if (input.longport !== undefined) {
       const merged: LongportCredentials = {};
+      const transport = input.longport.transport ?? existing.longport?.transport;
+      if (transport !== undefined) merged.transport = transport;
+      const oauthAccessToken =
+        input.longport.oauthAccessToken !== undefined
+          ? normalizeRequiredInputString(
+              input.longport.oauthAccessToken,
+              "longport.oauthAccessToken",
+            )
+          : existing.longport?.oauthAccessToken;
+      if (oauthAccessToken !== undefined) merged.oauthAccessToken = oauthAccessToken;
+      const oauthRefreshToken =
+        input.longport.oauthRefreshToken !== undefined
+          ? normalizeRequiredInputString(input.longport.oauthRefreshToken, "longport.oauthRefreshToken")
+          : existing.longport?.oauthRefreshToken;
+      if (oauthRefreshToken !== undefined) merged.oauthRefreshToken = oauthRefreshToken;
+      const oauthExpiresAt = input.longport.oauthExpiresAt ?? existing.longport?.oauthExpiresAt;
+      if (oauthExpiresAt !== undefined) merged.oauthExpiresAt = oauthExpiresAt;
 
       const appKey =
         input.longport.appKey !== undefined
@@ -216,12 +272,13 @@ export class CredentialsStore {
 
   updateFromRequest(request: UpdateDatasourcesRequest): StoredCredentials {
     const input: SaveCredentialsInput = {};
-    if (request.secEdgar !== undefined) {
-      input.secUserAgent = request.secEdgar.userAgent;
-    }
     if (request.longport !== undefined) {
       input.longport = {
         enabled: request.longport.enabled,
+        transport: request.longport.transport,
+        oauthAccessToken: request.longport.oauthAccessToken,
+        oauthRefreshToken: request.longport.oauthRefreshToken,
+        oauthExpiresAt: request.longport.oauthExpiresAt,
         appKey: request.longport.appKey,
         appSecret: request.longport.appSecret,
         accessToken: request.longport.accessToken,
@@ -230,29 +287,18 @@ export class CredentialsStore {
     return this.save(input);
   }
 
-  getSecUserAgent(): string | undefined {
-    return this.read().secUserAgent;
-  }
-
   isLongportConfigured(): boolean {
-    return hasAllLongportKeys(this.read().longport);
+    return isLongportConfigured(this.read().longport);
   }
 
   getMaskedDatasourceConfig(): DatasourceConfig {
     const creds = this.read();
-    const secConfigured = Boolean(creds.secUserAgent);
-    const longportConfigured = hasAllLongportKeys(creds.longport);
-    const secMask = maskSecret(secConfigured);
+    const longportConfigured = isLongportConfigured(creds.longport);
     const longportMask = maskSecret(longportConfigured);
 
     return {
       yahoo: {
         enabled: true,
-      },
-      secEdgar: {
-        configured: secMask.configured,
-        userAgentSet: secConfigured,
-        masked: secMask.masked,
       },
       longport: {
         enabled: creds.longport?.enabled ?? longportConfigured,
@@ -270,7 +316,7 @@ export class CredentialsStore {
   buildLongportEnv(): Record<string, string> {
     const creds = this.read();
     const lp = creds.longport;
-    if (!lp?.appKey || !lp.appSecret || !lp.accessToken) {
+    if (longportTransport(lp) !== "stdio" || !lp?.appKey || !lp.appSecret || !lp.accessToken) {
       return {};
     }
     return {

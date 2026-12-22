@@ -4,6 +4,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 import { normalizeSymbol } from "@/composables/useWatchlist";
 import { sanitizeDisplayText } from "@/utils/export-report";
 import { formatDateTime } from "@/utils/format";
+import { hasNonAscii, matchSymbolAliases } from "@/utils/symbol-aliases";
 import {
   type MarketSearchResponse,
   type MarketSearchResult,
@@ -40,9 +41,16 @@ const localSymbols = computed(() => {
     const symbol = normalizeSymbol(session.ticker ?? "");
     if (symbol && !symbols.has(symbol)) symbols.set(symbol, { symbol });
   }
-  return [...symbols.values()].filter((item) =>
+  const filteredKnown = [...symbols.values()].filter((item) =>
     [item.symbol, item.name, item.exchange].join(" ").toLocaleLowerCase().includes(term.value),
   );
+  if (!term.value) return filteredKnown;
+  if (!hasNonAscii(query.value) && status.value === "loading") return filteredKnown;
+  const merged = new Map(filteredKnown.map((item) => [item.symbol, item]));
+  for (const alias of matchSymbolAliases(query.value)) {
+    if (!merged.has(alias.symbol)) merged.set(alias.symbol, alias);
+  }
+  return [...merged.values()];
 });
 const displayedSymbols = computed(() => {
   const symbols = new Map(results.value.map((item) => [item.symbol, item]));
@@ -141,8 +149,8 @@ function selectSession(id: string) {
             </CommandItem>
           </CommandGroup>
           <p v-if="status === 'loading'" role="status" class="px-3 py-2 text-xs text-muted-foreground">正在查询标的…</p>
-          <p v-else-if="status === 'error'" role="status" class="px-3 py-2 text-xs text-muted-foreground">标的搜索暂不可用，可使用已知标的或输入代码。</p>
-          <p v-else-if="status === 'ready' && !results.length" class="px-3 py-2 text-xs text-muted-foreground">未找到匹配的市场标的。</p>
+          <p v-else-if="status === 'error' && !displayedSymbols.length" role="status" class="px-3 py-2 text-xs text-muted-foreground">标的搜索暂不可用，可使用已知标的或输入代码。</p>
+          <p v-else-if="status === 'ready' && !results.length && !displayedSymbols.length" class="px-3 py-2 text-xs text-muted-foreground">{{ hasNonAscii(query) ? '未找到匹配的中文简称，可直接输入美港股代码（如 NVDA、0700.HK）。' : '未找到匹配的市场标的。' }}</p>
           <CommandGroup v-if="history.length" heading="历史研究">
             <CommandItem v-for="item in history" :key="item.id" :value="'history:' + item.id" :data-testid="'command-session-' + item.id" class="cursor-pointer gap-3 px-3 py-2.5" @select="selectSession(item.id)">
               <History class="size-4 text-muted-foreground" /><div class="min-w-0 flex-1"><p class="truncate font-medium">{{ sanitizeDisplayText(item.title) }}</p><p class="text-xs text-muted-foreground">{{ item.ticker ? sanitizeDisplayText(item.ticker) + ' · ' : '' }}{{ formatDateTime(item.updatedAt, 'MM/DD HH:mm') }}</p></div>

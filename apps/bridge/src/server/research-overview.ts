@@ -89,22 +89,6 @@ function matchesMetric(
       snapshot.asOf === metric.asOf
     );
   }
-  if (record.kind === "data" && record.source === "sec:company_facts") {
-    const metrics = payload.metrics;
-    if (!metrics || typeof metrics !== "object" || !Object.hasOwn(metrics, metric.label))
-      return false;
-    const fact = (metrics as Record<string, unknown>)[metric.label];
-    if (!fact || typeof fact !== "object") return false;
-    const observation = fact as Record<string, unknown>;
-    return (
-      ["revenue", "netIncome", "operatingCashFlow", "capex", "totalDebt", "cash"].includes(
-        metric.label,
-      ) &&
-      observation.value === metric.value &&
-      observation.unit === metric.unit &&
-      observation.end === metric.asOf
-    );
-  }
   if (record.kind === "compute" && record.source.startsWith("quant:")) {
     if (record.asOf !== metric.asOf) return false;
     if (record.source === "quant:risk" && metric.label === "depth_pct") {

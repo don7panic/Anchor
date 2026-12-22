@@ -1,6 +1,6 @@
 import YahooFinance from "yahoo-finance2";
 import { ExtendedCookieJar } from "yahoo-finance2/lib/cookieJar";
-import { DataSourceError } from "./sec-edgar.js";
+import { DataSourceError } from "./data-source-error.js";
 
 export { DataSourceError };
 
@@ -46,14 +46,23 @@ export interface YahooRawChartMeta {
   currency?: string | undefined;
   symbol?: string | undefined;
   regularMarketTime?: Date | string | number | undefined;
+  exchangeTimezoneName?: string;
+  instrumentType?: string;
+  dataGranularity?: string;
+  currentTradingPeriod?: {
+    regular?: { start?: Date | string | number; end?: Date | string | number };
+  };
 }
 
 export interface YahooRawChartResult {
   meta?: YahooRawChartMeta | undefined;
   quotes: YahooRawChartQuote[];
+  events?: { dividends?: unknown; splits?: unknown } | undefined;
 }
 
 interface YahooRequestOptions {
+  validateResult?: boolean;
+  fetch?: typeof fetch;
   fetchOptions: { signal: AbortSignal };
 }
 
@@ -67,14 +76,16 @@ export interface YahooFinanceClient {
     query: string,
     options: { quotesCount: number; newsCount: number },
     requestOptions: YahooRequestOptions,
-  ): Promise<{ quotes: unknown[] }>;
+  ): Promise<{ quotes: unknown[]; news?: unknown }>;
   chart(
     symbol: string,
     options: {
       period1: Date | string | number;
       period2?: Date | string | number;
       interval?: YahooPriceInterval;
+      events?: string;
     },
+    requestOptions?: YahooRequestOptions,
   ): Promise<YahooRawChartResult>;
 }
 
@@ -117,16 +128,92 @@ export interface YahooPriceHistoryResult {
   highs: (number | null)[];
   lows: (number | null)[];
   volumes: (number | null)[];
-  perYear: 252;
+  perYear: number;
+  priceBasis?: "provider_close";
+  exchangeTimezone?: string | null;
+  marketDate?: string | null;
+  instrumentType?: string | null;
+  status?: BarStatus[];
+  adjusted?: YahooAdjustedHistory;
   marketTimeKnown: boolean;
   marketSymbolKnown: boolean;
   asOf: string;
   sourceUrl: string;
 }
 
+export type BarStatus = "final" | "provisional" | "incomplete" | "unknown";
+
+export interface YahooAdjustedHistory {
+  ticker: string;
+  currency: string | null;
+  interval: YahooPriceInterval;
+  perYear: number;
+  priceBasis: "split_dividend_adjusted";
+  exchangeTimezone: string | null;
+  marketDate: string | null;
+  instrumentType: string | null;
+  dates: string[];
+  closes: (number | null)[];
+  opens: (number | null)[];
+  highs: (number | null)[];
+  lows: (number | null)[];
+  status: BarStatus[];
+  coverage: {
+    complete: null;
+    missingAdjustedDates: string[];
+    excludedDates: string[];
+    missingObservationDates: string[];
+    possibleGapDates: string[];
+  };
+}
+
+export function exchangeDateFormatter(zone: string | undefined): Intl.DateTimeFormat | undefined {
+  if (!zone) return undefined;
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: zone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+export function observationsPerYear(interval: YahooPriceInterval, crypto: boolean): number {
+  switch (interval) {
+    case "1d":
+      return crypto ? 365 : 252;
+    case "5d":
+      return crypto ? 73 : 252 / 5;
+    case "1wk":
+      return 52;
+    case "1mo":
+      return 12;
+    case "3mo":
+      return 4;
+  }
+}
+
+function barStatus(
+  date: string,
+  latest: string,
+  cutoffDate: string | undefined,
+  cutoffClosed: boolean,
+  sessionKnown: boolean,
+  interval: YahooPriceInterval,
+): BarStatus {
+  if (!cutoffDate || date > cutoffDate) return "unknown";
+  if (date < latest && latest <= cutoffDate) return "final";
+  if (interval !== "1d") return "unknown";
+  if (date < cutoffDate || cutoffClosed) return "provisional";
+  return sessionKnown ? "incomplete" : "unknown";
+}
+
 let defaultClient: YahooFinanceClient | undefined;
 
-function createYahooClient(): YahooFinanceClient {
+export function createYahooClient(): YahooFinanceClient {
   // The library's default jar is shared across instances. Crumb acquisition is
   // keyed by jar, so each independently cancellable request needs its own jar.
   return new YahooFinance({ cookieJar: new ExtendedCookieJar() }) as unknown as YahooFinanceClient;
@@ -205,7 +292,7 @@ function computePeriodStart(range: YahooPriceRange, end: Date): Date {
   }
 }
 
-function extractStatusCode(error: unknown): number | undefined {
+export function extractStatusCode(error: unknown): number | undefined {
   if (error && typeof error === "object") {
     const record = error as { status?: unknown; statusCode?: unknown; code?: unknown };
     if (typeof record.status === "number" && Number.isInteger(record.status)) {
@@ -302,6 +389,7 @@ export async function searchYahooSymbols(
   query: string,
   signal: AbortSignal,
   client = createYahooClient(),
+  allowPartial = false,
 ): Promise<unknown[]> {
   try {
     if (!client.search) throw new Error("Search unavailable");
@@ -310,6 +398,7 @@ export async function searchYahooSymbols(
       { quotesCount: 12, newsCount: 0 },
       {
         fetchOptions: { signal },
+        ...(allowPartial ? { validateResult: false } : {}),
       },
     );
     return result.quotes;
@@ -325,22 +414,61 @@ export async function fetchYahooPriceHistory(
   const normalizedTicker = normalizeTicker(ticker);
   const range: YahooPriceRange = options.range ?? "1y";
   const interval: YahooPriceInterval = options.interval ?? "1d";
-  const client = options.client ?? getDefaultClient();
+  const client = options.client ?? (options.signal ? createYahooClient() : getDefaultClient());
   const now = options.now ?? (() => new Date());
   const period2 = now();
   const period1 = computePeriodStart(range, period2);
 
   let raw: YahooRawChartResult;
   try {
-    raw = await client.chart(normalizedTicker, {
+    const query = {
       period1,
       period2,
       interval,
-    });
+    };
+    raw = options.signal
+      ? await client.chart(normalizedTicker, query, { fetchOptions: { signal: options.signal } })
+      : await client.chart(normalizedTicker, query);
   } catch (error) {
     throw wrapYahooError(error, normalizedTicker, "历史行情");
   }
 
+  if (raw.meta?.dataGranularity && raw.meta.dataGranularity !== interval) {
+    throw wrapYahooError(
+      new Error("Yahoo returned a different interval"),
+      normalizedTicker,
+      "历史行情",
+    );
+  }
+  const formatter = exchangeDateFormatter(raw.meta?.exchangeTimezoneName);
+  const exchangeTimezone = formatter ? (raw.meta?.exchangeTimezoneName ?? null) : null;
+  const instrumentType = raw.meta?.instrumentType?.toUpperCase() ?? null;
+  const perYear = observationsPerYear(interval, instrumentType === "CRYPTOCURRENCY");
+  const marketTime = toIsoTimestamp(raw.meta?.regularMarketTime);
+  const marketDate = marketTime && formatter ? formatter.format(new Date(marketTime)) : null;
+  const cutoffDate =
+    marketTime && new Date(marketTime) <= period2 ? (marketDate ?? undefined) : undefined;
+  const regular = raw.meta?.currentTradingPeriod?.regular;
+  const sessionStart = toIsoTimestamp(regular?.start);
+  const sessionEnd = toIsoTimestamp(regular?.end);
+  const sessionKnown = Boolean(
+    sessionStart &&
+      sessionEnd &&
+      cutoffDate &&
+      formatter?.format(new Date(sessionStart)) === cutoffDate &&
+      sessionStart < sessionEnd,
+  );
+  // A stale observation stays incomplete across request dates. Only a session
+  // matching the vendor cutoff date can establish that its closing bar exists.
+  const cutoffClosed = Boolean(
+    sessionKnown &&
+      sessionEnd &&
+      marketTime &&
+      new Date(sessionEnd) <= period2 &&
+      marketTime >= sessionEnd &&
+      new Date(marketTime) <= period2,
+  );
+  const missingObservationDates = new Set<string>();
   const byDate = new Map<
     string,
     {
@@ -349,13 +477,17 @@ export async function fetchYahooPriceHistory(
       high: number | null;
       low: number | null;
       volume: number | null;
+      adjclose: number | null;
     }
   >();
 
   for (const row of raw?.quotes ?? []) {
-    const date = toIsoDate(row.date);
+    const utcDate = toIsoDate(row.date);
+    const date = utcDate && formatter ? formatter.format(new Date(row.date)) : utcDate;
     const close = toFiniteNumberOrNull(row.close);
-    if (!date || close === null || close <= 0) {
+    if (!date) continue;
+    if (close === null || close <= 0) {
+      missingObservationDates.add(date);
       continue;
     }
     byDate.set(date, {
@@ -364,6 +496,7 @@ export async function fetchYahooPriceHistory(
       high: toFiniteNumberOrNull(row.high),
       low: toFiniteNumberOrNull(row.low),
       volume: toFiniteNumberOrNull(row.volume),
+      adjclose: toFiniteNumberOrNull(row.adjclose),
     });
   }
 
@@ -400,10 +533,86 @@ export async function fetchYahooPriceHistory(
       ? raw.meta.currency
       : null;
 
-  const marketTime = toIsoTimestamp(raw.meta?.regularMarketTime);
+  const adjusted: YahooAdjustedHistory = {
+    ticker: resolvedTicker,
+    currency,
+    interval,
+    perYear,
+    exchangeTimezone,
+    marketDate,
+    instrumentType,
+    priceBasis: "split_dividend_adjusted",
+    dates: [],
+    closes: [],
+    opens: [],
+    highs: [],
+    lows: [],
+    status: [],
+    coverage: {
+      complete: null,
+      missingAdjustedDates: [],
+      excludedDates: [],
+      missingObservationDates: [],
+      possibleGapDates: [],
+    },
+  };
+  // Retain missing observed sessions as nulls so research cannot silently bridge them.
+  const observedDates = [...new Set([...sortedDates, ...missingObservationDates])].sort();
+  const latest =
+    sortedDates
+      .filter(
+        (date) =>
+          cutoffDate &&
+          (date < cutoffDate || (date === cutoffDate && (interval !== "1d" || cutoffClosed))),
+      )
+      .at(-1) ?? "";
+  const statusByDate = new Map<string, BarStatus>();
+  for (const date of observedDates) {
+    const point = byDate.get(date);
+    const status = barStatus(date, latest, cutoffDate, cutoffClosed, sessionKnown, interval);
+    statusByDate.set(date, status);
+    if (status === "incomplete" || status === "unknown") {
+      adjusted.coverage.excludedDates.push(date);
+      continue;
+    }
+    const adjclose = point?.adjclose;
+    const factor = point && adjclose != null && adjclose > 0 ? adjclose / point.close : null;
+    const valid = factor !== null && Number.isFinite(factor) && factor > 0;
+    const scale = (value: number | null | undefined) =>
+      valid && value != null && value > 0 && Number.isFinite(value * factor)
+        ? value * factor
+        : null;
+    adjusted.dates.push(date);
+    adjusted.closes.push(valid ? (adjclose ?? null) : null);
+    adjusted.opens.push(scale(point?.open));
+    adjusted.highs.push(scale(point?.high));
+    adjusted.lows.push(scale(point?.low));
+    adjusted.status.push(status);
+    if (!point) adjusted.coverage.missingObservationDates.push(date);
+    else if (!valid) adjusted.coverage.missingAdjustedDates.push(date);
+  }
+  // A missing weekday could be a holiday, suspension or missing vendor data. Report
+  // possible gaps without manufacturing an exchange calendar. Crypto trades daily.
+  if (interval === "1d" && adjusted.dates.length > 1) {
+    const seen = new Set(adjusted.dates);
+    const first = adjusted.dates[0] as string;
+    const last = adjusted.dates.at(-1) as string;
+    for (
+      let day = new Date(first);
+      day.toISOString().slice(0, 10) < last;
+      day.setUTCDate(day.getUTCDate() + 1)
+    ) {
+      const date = day.toISOString().slice(0, 10);
+      if (
+        !seen.has(date) &&
+        (instrumentType === "CRYPTOCURRENCY" || (day.getUTCDay() !== 0 && day.getUTCDay() !== 6))
+      )
+        adjusted.coverage.possibleGapDates.push(date);
+    }
+  }
   return {
     ticker: resolvedTicker,
-    marketSymbolKnown: Boolean(raw.meta?.symbol?.trim()),
+    marketSymbolKnown: raw.meta?.symbol?.trim().toUpperCase() === normalizedTicker,
     range,
     interval,
     currency,
@@ -413,7 +622,13 @@ export async function fetchYahooPriceHistory(
     highs,
     lows,
     volumes,
-    perYear: 252,
+    perYear,
+    priceBasis: "provider_close",
+    exchangeTimezone,
+    marketDate: adjusted.marketDate,
+    instrumentType,
+    status: dates.map((date) => statusByDate.get(date) ?? "unknown"),
+    adjusted,
     asOf: marketTime ?? period2.toISOString(),
     marketTimeKnown: marketTime !== undefined,
     sourceUrl: `https://finance.yahoo.com/quote/${encodeURIComponent(normalizedTicker)}/history`,

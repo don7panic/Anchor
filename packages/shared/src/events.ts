@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { clarificationAnswerSchema, clarificationSetSchema } from "./clarification.js";
 import { evidenceIdSchema, evidenceKindSchema, reportBundleSchema } from "./evidence.js";
 
 export const WORKBENCH_SCHEMA_VERSION = 1 as const;
@@ -19,6 +20,19 @@ export const normalizedErrorCodeSchema = z.enum([
   "LOCAL_RUNTIME_ERROR",
 ]);
 export type NormalizedErrorCode = z.infer<typeof normalizedErrorCodeSchema>;
+
+export const toolErrorCodeSchema = z.union([
+  normalizedErrorCodeSchema,
+  z.enum([
+    "TOOL_BUDGET_EXCEEDED",
+    "TOOL_BUDGET_SOFT_LIMIT",
+    "TOOL_CONCURRENCY_LIMIT",
+    "TOOL_NOT_ALLOWED",
+    "RUN_CANCELLED",
+    "RUN_EXPIRED",
+  ]),
+]);
+export type ToolErrorCode = z.infer<typeof toolErrorCodeSchema>;
 
 export const researchModeSchema = z.enum(["auto", "plan"]);
 export type ResearchMode = z.infer<typeof researchModeSchema>;
@@ -54,6 +68,7 @@ export const toolCalledEventSchema = workbenchEventEnvelopeSchema.extend({
   status: z.enum(["started", "succeeded", "failed"]).optional(),
   durationMs: z.number().nonnegative().optional(),
   evidenceId: evidenceIdSchema.optional(),
+  errorCode: toolErrorCodeSchema.optional(),
 });
 export type ToolCalledEvent = z.infer<typeof toolCalledEventSchema>;
 
@@ -123,8 +138,24 @@ export const configConfirmedEventSchema = workbenchEventEnvelopeSchema.extend({
   mode: z.string().optional(),
   subRunId: z.string().optional(),
 });
+export const questionAskedEventSchema = workbenchEventEnvelopeSchema.extend({
+  type: z.literal("question.asked"),
+  turnId: z.string().min(1),
+  payload: clarificationSetSchema,
+});
+export type QuestionAskedEvent = z.infer<typeof questionAskedEventSchema>;
+
+export const questionAnsweredEventSchema = workbenchEventEnvelopeSchema.extend({
+  type: z.literal("question.answered"),
+  turnId: z.string().min(1),
+  payload: clarificationAnswerSchema,
+});
+export type QuestionAnsweredEvent = z.infer<typeof questionAnsweredEventSchema>;
+
 export const workbenchEventSchema = z.discriminatedUnion("type", [
   configConfirmedEventSchema,
+  questionAskedEventSchema,
+  questionAnsweredEventSchema,
   sessionStateEventSchema,
   toolCalledEventSchema,
   toolDeniedEventSchema,

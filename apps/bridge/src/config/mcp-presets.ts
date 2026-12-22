@@ -1,3 +1,5 @@
+export const LONGPORT_HOSTED_URL = "https://mcp.longbridge.cn/mcp";
+
 export const LONGPORT_TOOL_PREFIX = "longport_" as const;
 
 export const LONGPORT_READONLY_ALLOWLIST = [
@@ -15,6 +17,30 @@ export const LONGPORT_READONLY_ALLOWLIST = [
   "market_temperature",
   "trading_session",
   "trading_days",
+  "filings",
+  "filing_detail",
+  "news",
+  "news_detail",
+  "company_profile",
+  "financial_report",
+  "financial_report_latest",
+  "financial_report_key_metrics",
+  "valuations",
+  "dividends",
+  "fund_holdings",
+  "shareholders",
+  "executives",
+  "corp_action",
+  "earnings_calendar",
+  "dividend_calendar",
+  "ipo_calendar",
+  "split_calendar",
+  "macro_calendar",
+  "analyst_rating",
+  "index_components",
+  "market_status",
+  "trading_stats",
+  "news_search",
 ] as const;
 
 export type LongportReadonlyToolName = (typeof LONGPORT_READONLY_ALLOWLIST)[number];

@@ -41,13 +41,16 @@ export function waccOf(inputs: WaccInputs): Wacc | { error: string } {
   const costOfEquity = inputs.risk_free_pct + inputs.beta * inputs.equity_risk_premium_pct;
   const afterTax = inputs.cost_of_debt_pct * (1 - inputs.tax_rate_pct / 100);
   const equityWeight = equity / (equity + debt);
-  return {
+  const result = {
     cost_of_equity_pct: round(costOfEquity),
     after_tax_cost_of_debt_pct: round(afterTax),
     equity_weight: round(equityWeight, 4),
     debt_weight: round(1 - equityWeight, 4),
     wacc_pct: round(equityWeight * costOfEquity + (1 - equityWeight) * afterTax, 4),
   };
+  return allFiniteNumbers(result)
+    ? result
+    : { error: "WACC calculation produced a non-finite value" };
 }
 
 export type DcfInputs = {
@@ -101,6 +104,10 @@ export function dcfOf(inputs: DcfInputs): Dcf | { error: string } {
     inputs.net_debt,
     inputs.mid_year,
   );
+  if (!allFiniteNumbers(core)) return { error: "DCF calculation produced a non-finite value" };
+  if (core.enterprise_value === 0) {
+    return { error: "DCF terminal value share is undefined when enterprise value is zero" };
+  }
   const notes: string[] = [];
   const terminalShare = (core.present_value_of_terminal / core.enterprise_value) * 100;
   if (terminalShare > TERMINAL_HEAVY) {
@@ -127,7 +134,7 @@ export function dcfOf(inputs: DcfInputs): Dcf | { error: string } {
         ),
       }
     : null;
-  return {
+  const result = {
     flows: core.flows,
     present_value_of_flows: round(core.present_value_of_flows, 0),
     terminal_value: round(core.terminal_value, 0),
@@ -143,6 +150,16 @@ export function dcfOf(inputs: DcfInputs): Dcf | { error: string } {
     grid,
     notes,
   };
+  return allFiniteNumbers(result)
+    ? result
+    : { error: "DCF calculation produced a non-finite output" };
+}
+
+function allFiniteNumbers(value: unknown): boolean {
+  if (typeof value === "number") return Number.isFinite(value);
+  if (Array.isArray(value)) return value.every(allFiniteNumbers);
+  if (value && typeof value === "object") return Object.values(value).every(allFiniteNumbers);
+  return true;
 }
 
 /** Why a discount and terminal growth rate pair cannot be used, or nothing when it can. */

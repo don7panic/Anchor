@@ -258,9 +258,9 @@ describe("useBridgeClient", () => {
           evidenceId: "ev_aaaaaaaa",
           sessionId,
           kind: "data",
-          source: "SEC EDGAR",
+          source: "Longbridge",
           title: "AAPL 10-K",
-          url: "https://www.sec.gov/Archives/edgar/data/320193/aapl-10k.htm",
+          url: "https://mcp.longbridge.cn/mcp",
           asOf: "2026-12-19T10:00:00Z",
           summary: "FY2025 revenue summary",
           rawPayload: { revenue: 400000 },
@@ -283,9 +283,9 @@ describe("useBridgeClient", () => {
       timestamp: "2026-12-19T10:00:01Z",
       schemaVersion: 1,
       type: "tool.called",
-      toolName: "sec_company_facts",
+      toolName: "longport_financial_report_key_metrics",
       callId: "c1",
-      source: "SEC EDGAR",
+      source: "Longbridge",
       status: "started",
     });
     socket?.triggerEvent({
@@ -303,7 +303,7 @@ describe("useBridgeClient", () => {
       timestamp: "2026-12-19T10:00:02Z",
       schemaVersion: 1,
       type: "tool.called",
-      toolName: "sec_company_facts",
+      toolName: "longport_financial_report_key_metrics",
       callId: "c1",
       status: "succeeded",
       durationMs: 250,
@@ -324,7 +324,7 @@ describe("useBridgeClient", () => {
     expect(client.events.value.map((e) => e.seq)).toEqual([1, 2, 3, 4]);
     expect(client.toolCalls.value).toHaveLength(1);
     expect(client.toolCalls.value[0]?.status).toBe("succeeded");
-    expect(client.toolCalls.value[0]?.source).toBe("SEC EDGAR");
+    expect(client.toolCalls.value[0]?.source).toBe("Longbridge");
     expect(client.deniedTools.value).toHaveLength(1);
     expect(client.deniedTools.value[0]?.toolName).toBe("bash");
     expect(client.runError.value?.errorCode).toBe("ENGINE_QUOTA_OR_AUTH");
@@ -367,15 +367,13 @@ describe("useBridgeClient", () => {
       agents: [{ id: "agy", name: "Antigravity", available: true, command: "agy" }],
       datasources: {
         yahoo: true,
-        secEdgar: { configured: true, userAgentSet: true },
-        longport: { configured: false },
+        longport: { configured: true },
       },
     };
 
     const datasourceData: DatasourceConfig = {
       yahoo: { enabled: true },
-      secEdgar: { configured: true, userAgentSet: true, masked: "****" },
-      longport: { enabled: false, configured: false, masked: "" },
+      longport: { enabled: true, configured: true, masked: "****" },
     };
 
     const evidenceItem: EvidenceRecord = {
@@ -461,12 +459,12 @@ describe("useBridgeClient", () => {
     expect(client.sessionStatus.value).toBe("INTERRUPTED");
 
     const ds = await client.getDatasources();
-    expect(ds.secEdgar.userAgentSet).toBe(true);
+    expect(ds.longport.configured).toBe(true);
 
     const updatedDs = await client.updateDatasources({
-      secEdgar: { userAgent: "Researcher researcher@example.com" },
+      longport: { userAgent: "Researcher researcher@example.com" },
     });
-    expect(updatedDs.secEdgar.masked).toBe("****");
+    expect(updatedDs.longport.masked).toBe("****");
 
     // Every REST call must enforce same-origin credentials
     for (const call of calls) {

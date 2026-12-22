@@ -15,6 +15,7 @@ import {
   PassthroughMcpProxy,
   type UpstreamMcpClient,
 } from "../apps/bridge/dist/mcp/passthrough-proxy.js";
+import { fetchYahooPriceHistory } from "../apps/bridge/dist/mcp/providers/yahoo.js";
 import type { AcpSessionRunnerLike } from "../apps/bridge/dist/orchestrator/run-manager.js";
 import type { MockAcpCapture } from "../apps/bridge/test/mock-acp-agent.js";
 import {
@@ -195,6 +196,7 @@ test.describe("Anchor Workbench E2E", () => {
     const options = {
       dbPath: ws.dbPath,
       credentialsPath: ws.credentialsPath,
+      discoveryHomeDir: ws.tempDir,
       webDistDir: WEB_DIST_DIR,
       agentProfiles: profiles,
       detectAgents: createDetectAgents(profiles),
@@ -245,16 +247,20 @@ test.describe("Anchor Workbench E2E", () => {
     try {
       for (const tab of [page, secondTab, fresh]) {
         await tab.goto(bridge.baseUrl);
-        await expect(tab.getByTestId("session-list").locator("button")).toHaveCount(1);
+        await expect(
+          tab.getByTestId("session-list").locator('[data-testid^="session-item-"]'),
+        ).toHaveCount(1);
         await expect(tab.getByTestId("connection-error-banner")).toHaveCount(0);
       }
       await fresh.reload();
-      await expect(fresh.getByTestId("session-list").locator("button")).toHaveCount(1);
+      await expect(
+        fresh.getByTestId("session-list").locator('[data-testid^="session-item-"]'),
+      ).toHaveCount(1);
       await fresh
         .getByTestId("research-prompt-input")
         .fill("Research AAPL after restarting Anchor");
       await expect(fresh.getByTestId("start-research-btn")).toBeEnabled();
-      await page.getByTestId("session-list").locator("button").click();
+      await page.getByTestId("session-list").locator('[data-testid^="session-item-"]').click();
       await expect(page.getByTestId("ws-status-badge")).toHaveText("实时流已连接");
       await expect.poll(() => subscriptions.at(-1)?.lastSeq).toBe(firstEvent.seq);
 
@@ -332,6 +338,7 @@ test.describe("Anchor Workbench E2E", () => {
       port: 0,
       dbPath: ws.dbPath,
       credentialsPath: ws.credentialsPath,
+      discoveryHomeDir: ws.tempDir,
       webDistDir: WEB_DIST_DIR,
       agentProfiles: profiles,
       detectAgents: createDetectAgents(profiles),
@@ -383,7 +390,7 @@ test.describe("Anchor Workbench E2E", () => {
       await page.getByTestId("save-datasources-btn").click();
       await expect(page.getByTestId("sec-status-badge")).toContainText("configured (****)");
 
-      await page.keyboard.press("Escape");
+      await page.getByTestId("settings-tab-acp").click();
       await expect(page.getByTestId("onboarding-ds-sec")).toContainText("已设 User-Agent");
 
       await page.getByTestId("onboarding-continue-btn").click();
@@ -502,11 +509,13 @@ test.describe("Anchor Workbench E2E", () => {
       expect(exportedHtml).not.toContain("localhost");
       await page.setViewportSize({ width: 1440, height: 900 });
       await expect(page.getByTestId("turn-process-toggle")).toContainText("已调用 1 次工具");
-      const appearance = page.getByTestId("research-context").getByTestId("appearance-settings");
+      const appearance = page.getByTestId("appearance-settings");
       const composer = page.getByTestId("followup-composer-dock");
       const bull = appearance.locator(".text-bull");
       const bear = appearance.locator(".text-bear");
       for (const theme of ["light", "dark"] as const) {
+        await page.getByTestId("open-onboarding-btn").click();
+        await page.getByTestId("settings-tab-appearance").click();
         await appearance.getByTestId(`theme-${theme}`).click();
         await expect(appearance.getByTestId(`theme-${theme}`)).toHaveAttribute(
           "aria-pressed",
@@ -514,28 +523,11 @@ test.describe("Anchor Workbench E2E", () => {
         );
         await settleTheme(page);
         if (theme === "dark") await expect(page.locator("html")).toHaveClass(/dark/);
-        for (const control of [
-          page.getByTestId("ws-status-badge"),
-          page.getByTestId("citation-audit-badge"),
-          page.getByTestId("export-markdown-btn"),
-          page.getByTestId("open-process-drawer-btn"),
-          page.getByTestId("session-list").locator("button").first(),
-          composer.getByTestId("mode-toggle-auto"),
-          composer.getByTestId("mode-toggle-plan"),
-          page.getByTestId("report-body").locator("p").first(),
-          badge1,
-          bull,
-          bear,
-        ])
-          await expectReadable(control);
-        await expectReadable(composer.getByTestId("research-prompt-input"), true);
-        await composer.getByTestId("research-prompt-input").fill("验证续问可读性");
-        await expectReadable(composer.getByTestId("research-prompt-input"));
-        await expectReadable(composer.getByTestId("start-research-btn"));
-        await composer.getByTestId("research-prompt-input").clear();
         const bullColor = await bull.evaluate((el) => getComputedStyle(el).color);
         const bearColor = await bear.evaluate((el) => getComputedStyle(el).color);
         expect(bullColor).not.toBe(bearColor);
+        await expectReadable(bull);
+        await expectReadable(bear);
         await appearance.getByTestId("red-up-switch").click();
         await expect(page.locator("html")).toHaveAttribute("data-red-up", "false");
         await settleTheme(page);
@@ -545,6 +537,24 @@ test.describe("Anchor Workbench E2E", () => {
         await expectReadable(bear);
         await appearance.getByTestId("red-up-switch").click();
         await expect(page.locator("html")).toHaveAttribute("data-red-up", "true");
+        await page.keyboard.press("Escape");
+        for (const control of [
+          page.getByTestId("ws-status-badge"),
+          page.getByTestId("citation-audit-badge"),
+          page.getByTestId("export-markdown-btn"),
+          page.getByTestId("open-process-drawer-btn"),
+          page.getByTestId("session-list").locator('[data-testid^="session-item-"]').first(),
+          composer.getByTestId("mode-toggle-auto"),
+          composer.getByTestId("mode-toggle-plan"),
+          page.getByTestId("report-body").locator("p").first(),
+          badge1,
+        ])
+          await expectReadable(control);
+        await expectReadable(composer.getByTestId("research-prompt-input"), true);
+        await composer.getByTestId("research-prompt-input").fill("验证续问可读性");
+        await expectReadable(composer.getByTestId("research-prompt-input"));
+        await expectReadable(composer.getByTestId("start-research-btn"));
+        await composer.getByTestId("research-prompt-input").clear();
         await badge1.click();
         await expectReadable(page.getByTestId("citation-source"));
         await expectReadable(page.getByTestId("citation-safe-link"));
@@ -556,8 +566,11 @@ test.describe("Anchor Workbench E2E", () => {
           path: `/tmp/anchor-ar02-screenshots/report-1440-${theme}.png`,
         });
       }
+      await page.getByTestId("open-onboarding-btn").click();
+      await page.getByTestId("settings-tab-appearance").click();
       await appearance.getByTestId("theme-light").click();
       await settleTheme(page);
+      await page.keyboard.press("Escape");
       await page.setViewportSize({ width: 751, height: 854 });
       await expect(page.getByTestId("mobile-header")).toBeVisible();
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
@@ -594,6 +607,7 @@ test.describe("Anchor Workbench E2E", () => {
       port: 0,
       dbPath: ws.dbPath,
       credentialsPath: ws.credentialsPath,
+      discoveryHomeDir: ws.tempDir,
       webDistDir: WEB_DIST_DIR,
       agentProfiles: profiles,
       detectAgents: createDetectAgents(profiles),
@@ -680,6 +694,7 @@ test.describe("Anchor Workbench E2E", () => {
       port: 0,
       dbPath: ws.dbPath,
       credentialsPath: ws.credentialsPath,
+      discoveryHomeDir: ws.tempDir,
       webDistDir: WEB_DIST_DIR,
       agentProfiles: profiles,
       detectAgents: createDetectAgents(profiles),
@@ -887,6 +902,7 @@ test.describe("Anchor Workbench E2E", () => {
       port: 0,
       dbPath: ws.dbPath,
       credentialsPath: ws.credentialsPath,
+      discoveryHomeDir: ws.tempDir,
       webDistDir: WEB_DIST_DIR,
       agentProfiles: profiles,
       detectAgents: createDetectAgents(profiles),
@@ -1057,6 +1073,7 @@ test.describe("Anchor Workbench E2E", () => {
       port: 0,
       dbPath: ws.dbPath,
       credentialsPath: ws.credentialsPath,
+      discoveryHomeDir: ws.tempDir,
       webDistDir: WEB_DIST_DIR,
       agentProfiles: profiles,
       detectAgents: createDetectAgents(profiles),
@@ -1227,6 +1244,10 @@ test.describe("Anchor Workbench E2E", () => {
       text: string;
     } | null = null;
     let allowedQuoteEvidenceId: string | undefined;
+    let rejectedPriceReference:
+      | { isError?: boolean; content?: Array<{ text?: string }> }
+      | undefined;
+    let rejectedPriceEvidenceCount: number | undefined;
 
     const secretAppKey = "lp-app-key-e2e-secret";
     const secretAppSecret = "lp-app-secret-e2e-secret";
@@ -1236,6 +1257,7 @@ test.describe("Anchor Workbench E2E", () => {
       port: 0,
       dbPath: ws.dbPath,
       credentialsPath: ws.credentialsPath,
+      discoveryHomeDir: ws.tempDir,
       webDistDir: WEB_DIST_DIR,
       agentProfiles: profiles,
       detectAgents: createDetectAgents(profiles),
@@ -1250,6 +1272,33 @@ test.describe("Anchor Workbench E2E", () => {
           asOf: "2026-12-19T12:10:00.000Z",
           sourceUrl: `https://finance.yahoo.com/quote/${ticker.toUpperCase()}`,
         }),
+        yahooPriceHistory: (ticker, opts) =>
+          fetchYahooPriceHistory(ticker, {
+            ...opts,
+            now: () => new Date("2026-12-19T12:10:00Z"),
+            client: {
+              quote: async () => ({}),
+              chart: async () => ({
+                meta: {
+                  symbol: ticker,
+                  currency: "USD",
+                  instrumentType: "EQUITY",
+                  exchangeTimezoneName: "America/New_York",
+                  dataGranularity: "1wk",
+                  regularMarketTime: new Date("2026-12-18T21:00:00Z"),
+                },
+                quotes: Array.from({ length: 30 }, (_, i) => ({
+                  date: new Date(Date.UTC(2026, 4, 22 + i * 7, 15)),
+                  close: 100 + i,
+                  adjclose: 50 + i,
+                  open: 100 + i,
+                  high: 101 + i,
+                  low: 99 + i,
+                  volume: 100,
+                })),
+              }),
+            },
+          }),
       },
       createRunner: (runnerOptions: AcpSessionRunnerOptions) => {
         const inner = new AcpSessionRunner({
@@ -1305,6 +1354,46 @@ test.describe("Anchor Workbench E2E", () => {
             const parsedQuote = JSON.parse(quoteText) as { evidenceId?: string };
             allowedQuoteEvidenceId = parsedQuote.evidenceId;
 
+            const weekly = await callMcpJsonRpc(runnerOptions.mcpUrl, {
+              jsonrpc: "2.0",
+              id: 4,
+              method: "tools/call",
+              params: {
+                name: "yahoo_price_history",
+                arguments: { ticker: "AAPL", interval: "1wk" },
+              },
+            });
+            const weeklyResult = weekly.json.result as {
+              isError?: boolean;
+              content?: Array<{ text?: string }>;
+            };
+            expect(weeklyResult.isError).toBeFalsy();
+            const { evidenceId } = JSON.parse(weeklyResult.content?.[0]?.text ?? "") as {
+              evidenceId: string;
+            };
+            expect(evidenceId).toMatch(/^ev_[0-9a-f]{8}$/);
+            const session = proxyRepo.listSessions()[0];
+            if (!session) throw new Error("Missing active research session");
+            const before = proxyRepo.listEvidence(session.id).length;
+            const malicious = await callMcpJsonRpc(runnerOptions.mcpUrl, {
+              jsonrpc: "2.0",
+              id: 5,
+              method: "tools/call",
+              params: {
+                name: "quant_risk",
+                arguments: {
+                  series: {
+                    ["__proto__"]: {
+                      dates: { ref: evidenceId, path: "dates[-30:]" },
+                      closes: { ref: evidenceId, path: "closes[-30:]" },
+                    },
+                  },
+                },
+              },
+            });
+            rejectedPriceReference = malicious.json.result as typeof rejectedPriceReference;
+            rejectedPriceEvidenceCount = proxyRepo.listEvidence(session.id).length - before;
+
             return await inner.run(prompt);
           },
           terminate: () => inner.terminate(),
@@ -1322,6 +1411,7 @@ test.describe("Anchor Workbench E2E", () => {
       await expect(page.getByTestId("datasource-settings")).toBeVisible();
 
       await page.getByTestId("longport-enabled-toggle").check();
+      await page.getByTestId("longport-transport").selectOption("stdio");
       await page.getByTestId("longport-app-key-input").fill(secretAppKey);
       await page.getByTestId("longport-app-secret-input").fill(secretAppSecret);
       await page.getByTestId("longport-access-token-input").fill(secretAccessToken);
@@ -1330,9 +1420,10 @@ test.describe("Anchor Workbench E2E", () => {
       await expect(page.getByTestId("longport-status-badge")).toContainText("configured (****)");
       expect(statSync(ws.credentialsPath).mode & 0o777).toBe(0o600);
 
-      // Reload page and reopen settings to confirm masked state and zero secret leakage
+      // Reload page on /settings/mcp to confirm route persistence, masked state, and zero secret leakage
       await page.reload();
-      await page.getByTestId("open-datasource-settings-btn").click();
+      await expect(page).toHaveURL(/\/settings\/mcp$/);
+      await expect(page.getByTestId("datasource-settings")).toBeVisible();
       await expect(page.getByTestId("longport-status-badge")).toContainText("configured (****)");
       const settingsHtml = await page.getByTestId("datasource-settings").innerHTML();
       expect(settingsHtml).not.toContain(secretAppKey);
@@ -1375,6 +1466,9 @@ test.describe("Anchor Workbench E2E", () => {
       expect(deniedWriteToolResponse?.isError).toBe(true);
       expect(deniedWriteToolResponse?.text).toContain("TOOL_NOT_ALLOWED");
       expect(allowedQuoteEvidenceId).toMatch(/^ev_[0-9a-f]{8}$/);
+      expect(rejectedPriceReference?.isError).toBe(true);
+      expect(rejectedPriceReference?.content?.[0]?.text).toContain("INVALID_REFERENCE");
+      expect(rejectedPriceEvidenceCount).toBe(0);
 
       // Upstream mock longport-mcp received only readonly quote, zero write calls
       expect(upstreamCalls).toHaveLength(1);
@@ -1432,6 +1526,7 @@ test.describe("Anchor Workbench E2E", () => {
       port: 0,
       dbPath: ws.dbPath,
       credentialsPath: ws.credentialsPath,
+      discoveryHomeDir: ws.tempDir,
       webDistDir: WEB_DIST_DIR,
       agentProfiles: profiles,
       detectAgents: createDetectAgents(profiles),
@@ -1654,7 +1749,9 @@ test.describe("Anchor Workbench E2E", () => {
       await expect(
         page.getByTestId("conversation-turn-3").getByTestId("turn-skill-chip"),
       ).toContainText("/dcf-valuation");
-      await expect(page.getByTestId("session-list").locator("button")).toHaveCount(1);
+      await expect(
+        page.getByTestId("session-list").locator('[data-testid^="session-item-"]'),
+      ).toHaveCount(1);
 
       const finalPageText = await page.locator("body").innerText();
       expect(finalPageText).not.toMatch(/\b(ACP|MCP|stdio|JSON-RPC|Streamable HTTP)\b/i);
@@ -1674,6 +1771,7 @@ test.describe("Anchor Workbench E2E", () => {
       port: 0,
       dbPath: ws.dbPath,
       credentialsPath: ws.credentialsPath,
+      discoveryHomeDir: ws.tempDir,
       webDistDir: WEB_DIST_DIR,
       agentProfiles: profiles,
       detectAgents: createDetectAgents(profiles),
@@ -1785,6 +1883,7 @@ test.describe("Anchor Workbench E2E", () => {
       port: 0,
       dbPath: ws.dbPath,
       credentialsPath: ws.credentialsPath,
+      discoveryHomeDir: ws.tempDir,
       webDistDir: WEB_DIST_DIR,
       agentProfiles: profiles,
       detectAgents: createDetectAgents(profiles),
@@ -1991,6 +2090,7 @@ test.describe("AR07 R06 market navigation and follow-up", () => {
       port: 0,
       dbPath: ws.dbPath,
       credentialsPath: ws.credentialsPath,
+      discoveryHomeDir: ws.tempDir,
       webDistDir: WEB_DIST_DIR,
       agentProfiles: profiles,
       detectAgents: createDetectAgents(profiles),
@@ -2047,25 +2147,35 @@ test.describe("AR07 R06 market navigation and follow-up", () => {
       await input.fill("腾讯");
       await page.getByTestId("command-symbol-0700.HK").click();
       await expect(page.getByTestId("watchlist-symbol-0700.HK")).toContainText("暂无报价");
-      const appearance = page.getByTestId("research-context").getByTestId("appearance-settings");
+      await page.getByTestId("open-onboarding-btn").click();
+      await page.getByTestId("settings-tab-appearance").click();
+      const appearance = page.getByTestId("appearance-settings");
       await appearance.getByTestId("theme-dark").click();
       await settleTheme(page);
       await expect(page.locator("html")).toHaveClass(/dark/);
-      const bull = apple.locator(".text-bull");
-      const bear = microsoft.locator(".text-bear");
-      const bullColor = await bull.evaluate((element) => getComputedStyle(element).color);
-      const bearColor = await bear.evaluate((element) => getComputedStyle(element).color);
+      const previewBull = appearance.locator(".text-bull");
+      const previewBear = appearance.locator(".text-bear");
+      const bullColor = await previewBull.evaluate((element) => getComputedStyle(element).color);
+      const bearColor = await previewBear.evaluate((element) => getComputedStyle(element).color);
       expect(bullColor).not.toBe(bearColor);
       await appearance.getByTestId("red-up-switch").click();
       await settleTheme(page);
+      await expect(previewBull).toHaveCSS("color", bearColor);
+      await expect(previewBear).toHaveCSS("color", bullColor);
+      await page.keyboard.press("Escape");
+      const bull = apple.locator(".text-bull");
+      const bear = microsoft.locator(".text-bear");
       await expect(bull).toHaveCSS("color", bearColor);
       await expect(bear).toHaveCSS("color", bullColor);
       await expectReadable(bull);
       await expectReadable(bear);
       await page.screenshot({ path: "/tmp/anchor-ar07-screenshots/watchlist-1440-dark.png" });
+      await page.getByTestId("open-onboarding-btn").click();
+      await page.getByTestId("settings-tab-appearance").click();
       await appearance.getByTestId("red-up-switch").click();
       await appearance.getByTestId("theme-light").click();
       await settleTheme(page);
+      await page.keyboard.press("Escape");
       await page.screenshot({ path: "/tmp/anchor-ar07-screenshots/watchlist-1440-light.png" });
 
       await page.reload();
@@ -2150,6 +2260,7 @@ test.describe("AR07 R06 market navigation and follow-up", () => {
       port: 0,
       dbPath: ws.dbPath,
       credentialsPath: ws.credentialsPath,
+      discoveryHomeDir: ws.tempDir,
       webDistDir: WEB_DIST_DIR,
       agentProfiles: profiles,
       detectAgents: createDetectAgents(profiles),
@@ -2329,6 +2440,7 @@ test("AR07 R1: late history cannot override latest navigation, home or new resea
     port: 0,
     dbPath: ws.dbPath,
     credentialsPath: ws.credentialsPath,
+    discoveryHomeDir: ws.tempDir,
     webDistDir: WEB_DIST_DIR,
     agentProfiles: profiles,
     detectAgents: createDetectAgents(profiles),
@@ -2469,6 +2581,7 @@ test("AR07 R2: failed history load preserves running research WebSocket", async 
     port: 0,
     dbPath: ws.dbPath,
     credentialsPath: ws.credentialsPath,
+    discoveryHomeDir: ws.tempDir,
     webDistDir: WEB_DIST_DIR,
     agentProfiles: profiles,
     detectAgents: createDetectAgents(profiles),

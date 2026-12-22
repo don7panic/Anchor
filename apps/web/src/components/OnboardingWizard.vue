@@ -36,9 +36,6 @@ const availableAgentCount = computed(
     0,
 );
 
-const secUserAgentReady = computed(
-  () => props.preflight?.datasources.secEdgar.userAgentSet ?? false,
-);
 
 function handleClose(): void {
   emit("update:open", false);
@@ -153,19 +150,6 @@ function handleClose(): void {
           </div>
 
           <div
-            data-testid="onboarding-ds-sec"
-            class="flex items-center justify-between rounded-lg border bg-muted/30 p-3"
-          >
-            <div>
-              <p class="text-sm font-medium">SEC EDGAR</p>
-              <p class="text-xs text-muted-foreground">官方财报与公告</p>
-            </div>
-            <Badge :variant="secUserAgentReady ? 'default' : 'secondary'">
-              {{ secUserAgentReady ? "已设 User-Agent" : "待配置" }}
-            </Badge>
-          </div>
-
-          <div
             data-testid="onboarding-ds-longport"
             class="flex items-center justify-between rounded-lg border bg-muted/30 p-3"
           >
@@ -179,24 +163,6 @@ function handleClose(): void {
           </div>
         </div>
 
-        <Alert
-          v-if="preflight && !secUserAgentReady"
-          data-testid="onboarding-sec-ua-hint"
-          title="建议配置 SEC EDGAR User-Agent"
-          description="SEC 官方接口要求携带合规 User-Agent 标识（例如：AnchorResearch/1.0 contact@example.com）。配置后即可在研究中拉取 10-K/10-Q 财报数据。"
-        >
-          <div class="mt-2">
-            <Button
-              size="sm"
-              variant="outline"
-              data-testid="onboarding-configure-datasource-btn"
-              @click="emit('openDatasourceSettings')"
-            >
-              <Settings2 class="h-3.5 w-3.5" />
-              前往填写 User-Agent
-            </Button>
-          </div>
-        </Alert>
       </section>
 
       <div class="flex flex-wrap items-center justify-between gap-3 border-t pt-4">
