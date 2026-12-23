@@ -43,33 +43,35 @@ const metrics = computed(() => {
 });
 </script>
 <template>
-  <section data-testid="ticker-header" class="min-w-0 rounded-xl border bg-card px-3 py-3 sm:px-4">
+  <section data-testid="ticker-header" class="min-w-0 rounded-2xl border border-border/70 bg-card p-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)] sm:p-5">
     <div v-if="!singleSymbol" class="mb-2 flex flex-wrap items-center justify-between gap-2">
       <p class="text-xs font-medium text-muted-foreground">{{ markets.length ? '研究涉及标的 · 冻结行情' : '行情数据' }}</p>
       <div v-if="markets.length > 1" role="group" aria-label="选择行情标的" class="flex flex-wrap gap-1">
         <button v-for="market in markets" :key="keyOf(market)" type="button" :aria-pressed="selected === market" class="rounded border px-2 py-1 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" :class="selected === market ? 'bg-primary text-primary-foreground' : 'bg-card'" @click="selectedKey = keyOf(market)">{{ market.symbol }} · {{ market.currency }}</button>
       </div>
     </div>
-    <div v-if="selected" class="grid min-w-0 gap-4" :class="history ? 'lg:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)]' : ''">
-      <div class="min-w-0 space-y-2">
-        <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-          <h2 data-testid="ticker-symbol" class="text-xl font-bold tracking-tight">{{ selected.symbol }}</h2>
-          <span v-if="quote?.name" class="min-w-0 break-words text-sm font-medium">{{ sanitizeDisplayText(quote.name) }}</span>
-          <span class="rounded border px-1.5 py-0.5 text-[10px] text-muted-foreground">{{ selected.currency }}</span>
+    <div v-if="selected" class="grid min-w-0 gap-5" :class="history ? 'lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.25fr)]' : ''">
+      <div class="flex min-w-0 flex-col justify-between gap-3">
+        <div class="space-y-2.5">
+          <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <h2 data-testid="ticker-symbol" class="font-mono text-xl font-bold tracking-tight">{{ selected.symbol }}</h2>
+            <span v-if="quote?.name" class="min-w-0 break-words text-sm font-medium text-muted-foreground">{{ sanitizeDisplayText(quote.name) }}</span>
+            <span class="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">{{ selected.currency }}</span>
+          </div>
+          <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            <span data-testid="ticker-price" class="text-3xl font-semibold tracking-tight tabular-nums">{{ formatPrice(quote?.quote.price, selected.currency) }}</span>
+            <span class="text-sm font-semibold tabular-nums" :class="(quote?.quote.changePercent ?? 0) > 0 ? 'text-bull' : (quote?.quote.changePercent ?? 0) < 0 ? 'text-bear' : 'text-muted-foreground'">{{ formatPercent(quote?.quote.changePercent) }}</span>
+            <span v-if="!quote" class="text-xs text-muted-foreground">报价未覆盖</span>
+          </div>
+          <dl class="grid grid-cols-2 gap-x-4 gap-y-2.5 border-t border-border/50 pt-3 sm:grid-cols-3 lg:grid-cols-2">
+            <div v-for="metric in metrics" :key="metric.label"><dt class="text-[11px] text-muted-foreground"><MetricTooltip :label="metric.label" /></dt><dd class="mt-0.5 text-sm font-semibold tabular-nums">{{ metric.value }}</dd></div>
+          </dl>
         </div>
-        <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-          <span data-testid="ticker-price" class="text-2xl font-semibold tracking-tight">{{ formatPrice(quote?.quote.price, selected.currency) }}</span>
-          <span class="text-sm font-medium" :class="(quote?.quote.changePercent ?? 0) > 0 ? 'text-bull' : (quote?.quote.changePercent ?? 0) < 0 ? 'text-bear' : 'text-muted-foreground'">{{ formatPercent(quote?.quote.changePercent) }}</span>
-          <span v-if="!quote" class="text-xs text-muted-foreground">报价未覆盖</span>
-        </div>
-        <dl class="flex flex-wrap gap-x-4 gap-y-1.5">
-          <div v-for="metric in metrics" :key="metric.label"><dt class="text-[11px] text-muted-foreground"><MetricTooltip :label="metric.label" /></dt><dd class="mt-0.5 text-xs font-semibold tabular-nums">{{ metric.value }}</dd></div>
-        </dl>
-        <p v-if="quote" class="flex flex-wrap items-center gap-x-1 text-[11px] text-muted-foreground">报价截止 {{ formatDateTime(quote.asOf) }} <ReportReferences :ids="[quote.evidenceId]" :sources="sources" @select="emit('selectCitation', $event)" /></p>
+        <p v-if="quote" class="flex flex-wrap items-center gap-x-1 text-[11px] text-muted-foreground tabular-nums">收盘行情 · {{ formatDateTime(quote.asOf, "YYYY-MM-DD") }} <ReportReferences :ids="[quote.evidenceId]" :sources="sources" @select="emit('selectCitation', $event)" /></p>
       </div>
-      <div v-if="history" :key="keyOf(selected)" data-testid="frozen-market-history" class="min-w-0 border-t border-border/60 pt-3 lg:border-l lg:border-t-0 lg:pl-4 lg:pt-0">
+      <div v-if="history" :key="keyOf(selected)" data-testid="frozen-market-history" class="min-w-0 border-t border-border/60 pt-4 lg:border-l lg:border-t-0 lg:pl-5 lg:pt-0">
         <PriceChart :points="history.series" :as-of="history.marketDate ?? history.asOf" :currency="history.currency" :period="period" @update:period="period = $event" compact />
-        <p class="mt-1 flex flex-wrap items-center gap-x-1 text-[11px] text-muted-foreground">历史行情截止 {{ formatDateTime(history.asOf) }}<template v-if="history.priceBasis === 'provider_close'"> · Yahoo 原始返回收盘价</template> <ReportReferences :ids="[history.evidenceId]" :sources="sources" @select="emit('selectCitation', $event)" /></p>
+        <p class="mt-1.5 flex flex-wrap items-center gap-x-1 text-[11px] text-muted-foreground tabular-nums">走势截至 {{ formatDateTime(history.asOf, "YYYY-MM-DD") }} <ReportReferences :ids="[history.evidenceId]" :sources="sources" @select="emit('selectCitation', $event)" /></p>
       </div>
       <p v-else class="text-xs text-muted-foreground">历史走势未覆盖</p>
     </div>

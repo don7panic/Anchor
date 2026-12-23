@@ -195,7 +195,7 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
       >
         <Search class="size-3.5" />
         <span>搜索标的与研报</span>
-        <kbd class="ml-auto rounded border border-border/70 bg-muted/60 px-1 py-0.5 font-mono text-[9px]">⌘K</kbd>
+        <kbd class="ml-auto rounded border border-border/80 bg-muted px-1.5 py-0.5 font-mono text-[10px] text-foreground/70">⌘K</kbd>
       </Button>
     </div>
 
@@ -356,7 +356,7 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
         <button
           type="button"
           :data-testid="testId('open-onboarding-btn')"
-          title="打开工作台设置（ACP 引擎 / MCP 数据源 / 外观）"
+          title="打开工作台设置"
           class="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-foreground/90 transition-colors hover:bg-muted/80"
           @click="emit('openOnboarding')"
         >
@@ -373,8 +373,8 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
         <button
           type="button"
           :data-testid="testId('open-datasource-settings-btn')"
-          aria-label="数据源设置"
-          title="数据源设置 (MCP)"
+          aria-label="行情数据源"
+          title="行情数据源"
           class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground"
           @click="emit('openDatasourceSettings')"
         >

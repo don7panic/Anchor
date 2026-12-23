@@ -33,6 +33,7 @@ import {
   ProxyRunInactiveError,
   ToolNotAllowedError,
 } from "./passthrough-proxy.js";
+import { DataSourceError } from "./providers/data-source-error.js";
 import {
   type MacroSeriesOptions,
   type MacroSeriesResult,
@@ -46,10 +47,12 @@ import {
   type PredictionMarketSearchResult,
   fetchPolymarketPredictionMarkets,
 } from "./providers/polymarket.js";
-import { DataSourceError } from "./providers/data-source-error.js";
-const isDateString = (value: unknown): value is string => typeof value === "string" && /^\\d{4}-\\d{2}-\\d{2}$/.test(value);
-const isCurrencyCode = (value: unknown): value is string => typeof value === "string" && /^[A-Z]{3}$/.test(value);
-const isUnitString = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+const isDateString = (value: unknown): value is string =>
+  typeof value === "string" && /^\\d{4}-\\d{2}-\\d{2}$/.test(value);
+const isCurrencyCode = (value: unknown): value is string =>
+  typeof value === "string" && /^[A-Z]{3}$/.test(value);
+const isUnitString = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0;
 import { compsRequest, fetchYahooComps, yahooCompsTitle } from "./providers/yahoo-comps.js";
 import {
   fetchYahooCorporateActions,
@@ -89,6 +92,96 @@ export const DEFAULT_MAX_DATA_REQUESTS = 6;
 const MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_RUN_AGENT_BRIEF_CHARS = 4000;
 const MAX_RUN_AGENT_EVIDENCE_IDS = 8;
+const TOOL_DEDUP_TTL_MS = 5 * 60 * 1000;
+const MAX_TOOL_DEDUP_ENTRIES = 1000;
+
+const DEDUP_CACHEABLE_TOOLS: ReadonlySet<string> = new Set([
+  "yahoo_price_history",
+  "yahoo_quote",
+  "yahoo_profile",
+  "yahoo_estimates",
+  "yahoo_comps",
+  "yahoo_news",
+  "longport_financial_report",
+  "longport_financial_report_latest",
+  "longport_filings",
+]);
+
+const PROFILE_OPTIONAL_MISSING: ReadonlySet<string> = new Set([
+  "financialData.reportingPeriod",
+  "defaultKeyStatistics.currency",
+  "summaryDetail.dividendRate",
+  "summaryDetail.dividendYield",
+  "summaryDetail.payoutRatio",
+  "summaryDetail.beta",
+  "defaultKeyStatistics.beta",
+  "defaultKeyStatistics.pegRatio",
+  "defaultKeyStatistics.floatShares",
+  "defaultKeyStatistics.earningsQuarterlyGrowth",
+  "defaultKeyStatistics.lastFiscalYearEnd",
+  "defaultKeyStatistics.nextFiscalYearEnd",
+  "defaultKeyStatistics.mostRecentQuarter",
+  "financialData.debtToEquity",
+  "financialData.currentRatio",
+  "financialData.quickRatio",
+  "financialData.earningsGrowth",
+  "financialData.revenueGrowth",
+  "financialData.freeCashflow",
+  "financialData.operatingCashflow",
+  "assetProfile.fullTimeEmployees",
+  "summaryProfile.sector",
+  "summaryProfile.industry",
+  "summaryProfile.country",
+  "summaryProfile.fullTimeEmployees",
+  "summaryProfile.longBusinessSummary",
+]);
+
+const ESTIMATES_NON_GAP_METADATA: ReadonlySet<string> = new Set([
+  "earningsTrend.defaultMethodology",
+  "earningsHistory.defaultMethodology",
+  "financialData.targetHorizon",
+  "calendarEvents.earnings.currencyAndFiscalPeriod",
+  "calendarEvents.earnings.numberOfAnalysts",
+  "calendarEvents.earnings.earningsCallDate",
+  "calendarEvents.earnings.defaultMethodology",
+  "calendarEvents.earnings.isEarningsDateEstimate",
+]);
+
+function canonicalArgsJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value) ?? "null";
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalArgsJson(item === undefined ? null : item)).join(",")}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  const parts: string[] = [];
+  for (const key of keys) {
+    const val = record[key];
+    if (val === undefined) continue;
+    parts.push(`${JSON.stringify(key)}:${canonicalArgsJson(val)}`);
+  }
+  return `{${parts.join(",")}}`;
+}
+
+function shouldRecordPartialSummaryGap(
+  kind: YahooSummaryKind,
+  payload: { quoteType: string | null; coverage: { missing: string[] } },
+): boolean {
+  const missing = payload.coverage.missing;
+  if (missing.length === 0) return false;
+  if (kind === "profile") {
+    if (payload.quoteType === "ETF" || payload.quoteType === "MUTUALFUND") {
+      return true;
+    }
+    return missing.some((item) => !PROFILE_OPTIONAL_MISSING.has(item));
+  }
+  if (kind === "estimates") {
+    return missing.some((item) => !ESTIMATES_NON_GAP_METADATA.has(item));
+  }
+  return true;
+}
 
 const YAHOO_RANGES = new Set<YahooPriceRange>([
   "5d",
@@ -820,6 +913,11 @@ export class AnchorMcpHttpServer {
     object,
     DataRequestConcurrencyController
   >();
+  private readonly toolDedupCache = new Map<
+    string,
+    { execution: InternalToolExecution; expiresAt: number }
+  >();
+  private readonly toolDedupInFlight = new Map<string, Promise<InternalToolExecution>>();
   private readonly proxies: PassthroughMcpProxy[];
   private onRunAgentHandler: RunAgentHandler | undefined;
   private httpServer: HttpServer | undefined;
@@ -1192,11 +1290,19 @@ export class AnchorMcpHttpServer {
         return this.lifecycleFailure(run, toolName, callId, lifecycle);
       }
 
-      if (
-        run.terminalNoTools
-      ) {
+      if (run.terminalNoTools) {
         const message = "No tools are available in the terminal wrap-up phase.";
-        this.options.onToolCalled?.({ runId: run.runId, sessionId: run.sessionId, ...(run.turnId !== undefined ? { turnId: run.turnId } : {}), toolName, callId, callCount: run.toolCallCount, status: "failed", error: message, errorCode: "TOOL_NOT_ALLOWED" });
+        this.options.onToolCalled?.({
+          runId: run.runId,
+          sessionId: run.sessionId,
+          ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
+          toolName,
+          callId,
+          callCount: run.toolCallCount,
+          status: "failed",
+          error: message,
+          errorCode: "TOOL_NOT_ALLOWED",
+        });
         return textResult({ error: message, code: "TOOL_NOT_ALLOWED", toolName }, true);
       }
 
@@ -1433,7 +1539,75 @@ export class AnchorMcpHttpServer {
     return textResult({ error: message, errorCode: error.errorCode }, true);
   }
 
+  private currentTimeMs(): number {
+    const parsed = Date.parse(this.now());
+    return Number.isFinite(parsed) ? parsed : Date.now();
+  }
+
   private async dispatchToolCall(
+    run: RunContext,
+    toolName: string,
+    rawArgs: Record<string, unknown>,
+  ): Promise<InternalToolExecution> {
+    if (!DEDUP_CACHEABLE_TOOLS.has(toolName)) {
+      return await this.executeDispatchToolCall(run, toolName, rawArgs);
+    }
+
+    const cacheKey = `${run.sessionId}\0${toolName}\0${canonicalArgsJson(rawArgs)}`;
+    const nowMs = this.currentTimeMs();
+    const cached = this.toolDedupCache.get(cacheKey);
+    if (cached) {
+      if (
+        nowMs < cached.expiresAt &&
+        cached.execution.evidenceId &&
+        this.options.repository.getEvidence(run.sessionId, cached.execution.evidenceId)
+      ) {
+        return cached.execution;
+      }
+      this.toolDedupCache.delete(cacheKey);
+    }
+
+    const inFlight = this.toolDedupInFlight.get(cacheKey);
+    if (inFlight) {
+      try {
+        const shared = await inFlight;
+        if (
+          !shared.failed &&
+          shared.evidenceId &&
+          this.options.repository.getEvidence(run.sessionId, shared.evidenceId)
+        ) {
+          return shared;
+        }
+      } catch {
+        // Fall through to independent execution if the leader failed or was cancelled.
+      }
+    }
+
+    const executionPromise = this.executeDispatchToolCall(run, toolName, rawArgs);
+    this.toolDedupInFlight.set(cacheKey, executionPromise);
+    try {
+      const execution = await executionPromise;
+      if (!execution.failed && execution.evidenceId) {
+        if (this.toolDedupCache.size >= MAX_TOOL_DEDUP_ENTRIES) {
+          const oldestKey = this.toolDedupCache.keys().next().value;
+          if (oldestKey !== undefined) {
+            this.toolDedupCache.delete(oldestKey);
+          }
+        }
+        this.toolDedupCache.set(cacheKey, {
+          execution,
+          expiresAt: this.currentTimeMs() + TOOL_DEDUP_TTL_MS,
+        });
+      }
+      return execution;
+    } finally {
+      if (this.toolDedupInFlight.get(cacheKey) === executionPromise) {
+        this.toolDedupInFlight.delete(cacheKey);
+      }
+    }
+  }
+
+  private async executeDispatchToolCall(
     run: RunContext,
     toolName: string,
     rawArgs: Record<string, unknown>,
@@ -1566,21 +1740,25 @@ export class AnchorMcpHttpServer {
       source,
       title: `${toolName} data gap`,
       asOf: timestamp,
-      summary: `${toolName} failed: ${message}`,
+      summary: partial
+        ? `${toolName} partial coverage: ${message}`
+        : `${toolName} failed: ${message}`,
       rawPayload,
       createdAt: timestamp,
     });
     this.options.onEvidenceRecorded?.(record);
-    this.options.onDataSourceError?.({
-      runId: run.runId,
-      sessionId: run.sessionId,
-      ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
-      toolName,
-      evidenceId: record.evidenceId,
-      errorCode: "DATA_SOURCE_ERROR",
-      message,
-      guidance,
-    });
+    if (!partial) {
+      this.options.onDataSourceError?.({
+        runId: run.runId,
+        sessionId: run.sessionId,
+        ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
+        toolName,
+        evidenceId: record.evidenceId,
+        errorCode: "DATA_SOURCE_ERROR",
+        message,
+        guidance,
+      });
+    }
 
     const { text } = formatBoundedEnvelope(
       {
@@ -1629,37 +1807,48 @@ export class AnchorMcpHttpServer {
     const hasTarget =
       target?.profile?.quoteType === "EQUITY" &&
       payload.metrics.some((metric) => metric.target.value !== null);
-    const gap = this.recordDataGap(
-      run,
-      tool,
-      source,
-      {
-        ticker: request.ticker,
-        peers: request.peers,
-        missing: payload.coverage.missing,
-        failures: payload.samples
-          .filter((sample) => sample.failure)
-          .map(({ ticker, failure, httpStatus }) => ({ ticker, failure, httpStatus })),
-      },
-      new DataSourceError({
-        source: "yahoo",
-        message: hasTarget
-          ? "Yahoo Finance 可比估值存在覆盖或口径缺口。"
-          : "Yahoo Finance 目标标的无有效可比估值。",
-        guidance: "请核对标的、币种、财期及有效样本；缺失时披露限制。",
-      }),
-      undefined,
-      hasTarget,
-    );
-    if (!hasTarget) return gap;
+    const hasMaterialGap =
+      !hasTarget ||
+      payload.samples.some((sample) => sample.failure !== null) ||
+      payload.metrics.some(
+        (metric) => metric.target.value === null || metric.validPeerCount === 0,
+      ) ||
+      payload.coverage.missing.some(
+        (item) => item !== "observedAt" && item !== "exactMultipleReportingPeriodsAndMethodology",
+      );
+    const gap = hasMaterialGap
+      ? this.recordDataGap(
+          run,
+          tool,
+          source,
+          {
+            ticker: request.ticker,
+            peers: request.peers,
+            missing: payload.coverage.missing,
+            failures: payload.samples
+              .filter((sample) => sample.failure)
+              .map(({ ticker, failure, httpStatus }) => ({ ticker, failure, httpStatus })),
+          },
+          new DataSourceError({
+            source: "yahoo",
+            message: hasTarget
+              ? "Yahoo Finance 可比估值存在覆盖或口径缺口。"
+              : "Yahoo Finance 目标标的无有效可比估值。",
+            guidance: "请核对标的、币种、财期及有效样本；缺失时披露限制。",
+          }),
+          undefined,
+          hasTarget,
+        )
+      : undefined;
+    if (!hasTarget) return gap as InternalToolExecution;
     return this.recordAndFormatDataTool(
       run,
       tool,
       source,
       yahooCompsTitle(request.ticker),
-      { ...payload, coverageGapId: gap.evidenceId },
+      { ...payload, ...(gap?.evidenceId ? { coverageGapId: gap.evidenceId } : {}) },
       undefined,
-      gap.evidenceId,
+      gap?.evidenceId,
     );
   }
 
@@ -2158,7 +2347,7 @@ export class AnchorMcpHttpServer {
       };
     try {
       const payload = await fetchYahooSummary(ticker, kind, this.options.yahooSummaryOptions);
-      const gap = payload.coverage.missing.length
+      const gap = shouldRecordPartialSummaryGap(kind, payload)
         ? this.recordDataGap(
             run,
             tool,

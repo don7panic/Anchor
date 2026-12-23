@@ -28,6 +28,12 @@ MCP 批准与原生模式分离：仅在本次 Codex 进程的 `CODEX_CONFIG` �
 
 ## Overview
 
+## Current runtime baseline (2026-12-22)
+
+SEC EDGAR has been removed from Anchor runtime code, MCP dispatch, configuration, and the active tool catalog. Longbridge is the primary replacement for financial statements and filing disclosures. Yahoo, public macro sources, and Polymarket remain available according to their implemented provider contracts and may emit explicit `data_gap` records when upstream data is unavailable.
+
+RP-03F, RP-04B, and RP-04C are complete. Clarification shared contracts, SQLite persistence, REST endpoints, and clarification event contracts are complete. The remaining P0/P1 work is the `ask_user` runtime loop, structured `plan.updated`, RP-05A/B/C memory and settlement, RP-06 real ACP acceptance, Longbridge real-account acceptance, and the missing proprietary Tauric `tauric_view` capability.
+
 本项目是一个独立开源的**本地单用户金融研究 Web 工作台**（与 [TradingAgents](https://github.com/TauricResearch/TradingAgents) 仓库解耦，不绑定 Tauric 商业数据服务）。它面向已持有 Coding Agent 订阅套餐（如 Google AI Ultra 对应的 Antigravity CLI `agy`、ChatGPT 套餐对应的 OpenAI `codex` CLI）的个人金融研究者，通过本地中继守护进程作为 **ACP（Agent Client Protocol）Client** 驱动本机已登录的 Coding Agent，将订阅套餐内算力用于金融研究。
 
 工作台通过本地单实例 **MCP（Model Context Protocol）服务端与薄透传代理**向 ACP Agent 暴露唯一受控工具端点：内置纯 Node.js 免商业 Key 免费数据源（Yahoo Finance 行情与 SEC EDGAR 财报）、确定性量化计算工具，以及面向可选外部金融 MCP（如长桥证券 OpenAPI 品牌 Longport 提供的 [longport-mcp](https://github.com/longportapp/longport-mcp)）的只读白名单透传代理。所有工具响应在 Bridge 侧自动哈希落库至 SQLite 证据账本（`EvidenceStore`）并铸造不可变证据 ID，由 Vue 3 Web 工作台提供结构化研究进度、可点击的 `[1][2]` 溯源抽屉、限流后跨引擎断点续跑与自包含研报导出。

@@ -32,6 +32,8 @@ const sourcesById = computed(
 );
 const missing = computed(() => new Set(props.missingCitations));
 
+const EVIDENCE_ID_PATTERN = /^ev_[0-9a-f]{8}$/;
+
 function citation(token: string) {
   const source = sourcesById.value.get(token);
   if (source) {
@@ -39,6 +41,16 @@ function citation(token: string) {
       source,
       testId: `citation-badge-${source.n}`,
       onSelect: () => emit("selectCitation", source),
+    });
+  }
+  if (!props.final) {
+    return h("span", {
+      class:
+        "mx-0.5 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-primary/45 align-middle",
+      "data-testid": `streaming-pending-citation-${token}`,
+      "data-pending-citation": token,
+      title: "正在核验参考来源",
+      "aria-hidden": "true",
     });
   }
   return h(
@@ -63,7 +75,12 @@ function textWithCitations(text: string) {
       .filter(Boolean);
     if (
       !tokens.length ||
-      !tokens.every((token) => sourcesById.value.has(token) || missing.value.has(token))
+      !tokens.every(
+        (token) =>
+          sourcesById.value.has(token) ||
+          missing.value.has(token) ||
+          (!props.final && EVIDENCE_ID_PATTERN.test(token)),
+      )
     )
       continue;
     children.push(text.slice(offset, match.index), ...Array.from(new Set(tokens), citation));
@@ -100,7 +117,8 @@ function splitLinkParts(children: RenderedNode[]): LinkPart[] {
       child.type === "a" ||
       child.type === "button" ||
       child.type === CitationReference ||
-      child.props?.["data-missing-citation"]
+      child.props?.["data-missing-citation"] ||
+      child.props?.["data-pending-citation"]
     ) {
       childParts = [{ independent: true, children: [child] }];
     } else if (
@@ -275,16 +293,119 @@ onBeforeUnmount(() => removeCustomComponents(customId));
 </template>
 
 <style scoped>
-.research-markdown { line-height: 1.8; overflow-wrap: anywhere; font-size: 14px; }
-.research-markdown :deep(h1), .research-markdown :deep(h2), .research-markdown :deep(h3) { color: hsl(var(--foreground)); font-family: var(--font-heading); letter-spacing: -.025em; }
-.research-markdown :deep(h1) { font-size: clamp(1.45rem, 3vw, 2rem); }
-.research-markdown :deep(h2) { border-bottom: 1px solid hsl(var(--border)); padding-bottom: .4rem; }
-.research-markdown :deep(a) { color: hsl(var(--primary)); text-decoration: underline; }
-.research-markdown :deep(pre), .research-markdown :deep(.table-wrapper), .research-markdown :deep(.table-container), .research-markdown :deep(.table-node-wrapper) { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; border-radius: .5rem; }
-.research-markdown :deep(table) { font-variant-numeric: tabular-nums; min-width: max-content; table-layout: auto; width: 100%; }
-.research-markdown :deep(td), .research-markdown :deep(th) { padding: .55rem .75rem; border-color: hsl(var(--border)); }
-.research-markdown :deep(tbody tr:nth-child(even)) { background: hsl(var(--muted) / .55); }
-.research-markdown :deep(td[align="right"]), .research-markdown :deep(th[align="right"]) { text-align: right; }
-.research-markdown :deep(blockquote) { border-color: hsl(var(--primary)); color: hsl(var(--muted-foreground)); }
-.research-markdown :deep(.research-missing-citation) { color: hsl(var(--destructive)); font-size: .8em; }
+.research-markdown {
+  line-height: 1.78;
+  overflow-wrap: anywhere;
+  font-size: 14.5px;
+  color: hsl(var(--foreground) / 0.92);
+}
+.research-markdown :deep(p),
+.research-markdown :deep(ul),
+.research-markdown :deep(ol),
+.research-markdown :deep(blockquote) {
+  max-width: 74ch;
+}
+.research-markdown :deep(p) {
+  margin-top: 0.65rem;
+  margin-bottom: 0.65rem;
+}
+.research-markdown :deep(ul),
+.research-markdown :deep(ol) {
+  margin-top: 0.5rem;
+  margin-bottom: 0.75rem;
+  padding-left: 1.25rem;
+}
+.research-markdown :deep(li + li) {
+  margin-top: 0.25rem;
+}
+.research-markdown :deep(h1),
+.research-markdown :deep(h2),
+.research-markdown :deep(h3) {
+  color: hsl(var(--foreground));
+  font-family: var(--font-heading);
+  letter-spacing: -0.025em;
+  font-weight: 600;
+}
+.research-markdown :deep(h1) {
+  font-size: clamp(1.35rem, 2.5vw, 1.75rem);
+  margin-top: 1.5rem;
+  margin-bottom: 0.75rem;
+}
+.research-markdown :deep(h2) {
+  font-size: 1.15rem;
+  margin-top: 1.85rem;
+  margin-bottom: 0.75rem;
+  border-bottom: 1px solid hsl(var(--border) / 0.75);
+  padding-bottom: 0.4rem;
+}
+.research-markdown :deep(h3) {
+  font-size: 1rem;
+  margin-top: 1.35rem;
+  margin-bottom: 0.5rem;
+}
+.research-markdown :deep(a) {
+  color: hsl(var(--primary));
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.research-markdown :deep(pre),
+.research-markdown :deep(.table-wrapper),
+.research-markdown :deep(.table-container),
+.research-markdown :deep(.table-node-wrapper) {
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  border-radius: 0.5rem;
+  border: 1px solid hsl(var(--border) / 0.65);
+  margin: 0.9rem 0;
+}
+.research-markdown :deep([aria-label*="Resize"]),
+.research-markdown :deep([class*="resize-handle"]),
+.research-markdown :deep([class*="col-resizer"]) {
+  display: none !important;
+}
+.research-markdown :deep(table) {
+  font-variant-numeric: tabular-nums;
+  min-width: max-content;
+  table-layout: auto;
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.research-markdown :deep(thead tr) {
+  background: hsl(var(--muted) / 0.65);
+}
+.research-markdown :deep(th) {
+  padding: 0.5rem 0.75rem;
+  font-weight: 600;
+  font-size: 12px;
+  color: hsl(var(--muted-foreground));
+  border-bottom: 1px solid hsl(var(--border));
+  font-variant-numeric: tabular-nums;
+}
+.research-markdown :deep(td) {
+  padding: 0.5rem 0.75rem;
+  border-color: hsl(var(--border) / 0.55);
+  font-variant-numeric: tabular-nums;
+}
+.research-markdown :deep(tbody tr:nth-child(even)) {
+  background: hsl(var(--muted) / 0.3);
+}
+.research-markdown :deep(tbody tr:hover) {
+  background: hsl(var(--muted) / 0.45);
+}
+.research-markdown :deep(td[align="right"]),
+.research-markdown :deep(th[align="right"]) {
+  text-align: right;
+}
+.research-markdown :deep(blockquote) {
+  border-left: 2.5px solid hsl(var(--primary) / 0.45);
+  padding-left: 0.95rem;
+  margin: 0.9rem 0;
+  color: hsl(var(--muted-foreground));
+}
+.research-markdown :deep(.research-missing-citation) {
+  color: hsl(var(--destructive));
+  font-size: 0.8em;
+}
 </style>

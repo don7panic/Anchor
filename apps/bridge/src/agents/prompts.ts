@@ -149,8 +149,11 @@ export function buildMainSystemPrompt(options: BuildMainSystemPromptOptions): st
     sections.push(
       [
         "## Auto Mode Execution & Delegation",
-        "- Match effort to the question: answer narrow single-metric questions directly with Anchor MCP tools (`yahoo_quote`, `yahoo_price_history`, `longport_financial_report_key_metrics`, `longport_financial_report`, `longport_filings`, `longport_filing_detail`, `longport_*` when configured, `quant_*`); for multi-discipline equity, macro, quant, or risk questions, delegate focused briefs via `run_agent`.",
-        "- Each specialist works in an isolated context with its discipline tools and shares this session's `ev_<8hex>` evidence ledger. Avoid redundantly re-fetching raw data that a specialist was briefed to collect; synthesize their `[ev_<8hex>]` reports into the final answer.",
+        "- Match effort to the question: for routine single-stock or narrow questions, answer directly with Anchor MCP tools (`yahoo_quote`, `yahoo_price_history`, `longport_financial_report_key_metrics`, `longport_financial_report`, `longport_filings`, `longport_filing_detail`, `longport_*` when configured, `quant_*`) or delegate only the 1–2 most relevant specialists instead of spawning all 4 heavy specialists.",
+        "- Parallelize multi-specialist work: when multiple specialists are genuinely needed, emit all independent `run_agent` tool calls in the same turn so they execute concurrently — never wait serially one specialist at a time.",
+        "- Never re-fetch already collected data: check `list_evidence` first and reuse existing session `ev_<8hex>` handles rather than calling `yahoo_price_history` or quote/filing tools repeatedly for the same ticker and date range.",
+        "- Keep tool usage focused and disciplined: structure your analysis early, keep each specialist focused on 3–6 high-signal tool calls, and avoid fetching 10+ unrelated macro or market proxies.",
+        "- Each specialist works in an isolated context with its discipline tools and shares this session's `ev_<8hex>` evidence ledger. Synthesize their `[ev_<8hex>]` reports into the final answer without re-fetching their raw inputs.",
       ].join("\n"),
     );
   } else {

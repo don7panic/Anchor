@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import AppearanceSettings from "@/components/AppearanceSettings.vue";
 import ReportCompareDialog from "@/components/ReportCompareDialog.vue";
 import ResearchCommand from "@/components/ResearchCommand.vue";
 import ResearchContext, { type TocItem } from "@/components/ResearchContext.vue";
@@ -42,6 +41,7 @@ import {
 import { turnProgress } from "@/utils/adapters/research-progress";
 import { researchReportView } from "@/utils/adapters/research-report";
 import { sanitizeDisplayText } from "@/utils/export-report";
+import { formatDateTime } from "@/utils/format";
 import { modelConfigLabel } from "@/utils/model-label";
 import { buildSuggestedFollowups, extractMarkdownHeadings } from "@/utils/report-helpers";
 import {
@@ -70,7 +70,6 @@ import {
   RefreshCw,
   Search,
   ShieldAlert,
-  Sparkles,
   Square,
   Star,
   Terminal,
@@ -92,7 +91,7 @@ const QUICK_EXAMPLES: readonly QuickExample[] = [
   {
     category: "公司深度",
     title: "AAPL 深度基本面与 DCF 估值",
-    subtitle: "多专家协同 · 财报核查 · 现金流折现",
+    subtitle: "财务拆解 · 估值区间 · 现金流折现",
     ticker: "AAPL",
     skillId: "full-analysis",
     prompt: "对 AAPL 做一次完整基本面与估值分析，协同权益、量化与风险专家核查财报与 DCF 估值区间。",
@@ -275,8 +274,7 @@ const choices = (item: ModelCatalog["model"] | undefined) =>
 const validModel = computed(
   () =>
     !!catalog.value &&
-    choices(catalog.value.model).filter((o) => o.value === modelId.value).length === 1 &&
-    catalog.value.model.currentValue === modelId.value,
+    choices(catalog.value.model).filter((o) => o.value === modelId.value).length === 1,
 );
 const validEffort = computed(() =>
   catalog.value?.effort
@@ -298,17 +296,35 @@ const selectionReady = computed(
     (!requiresCatalog.value || (!catalogBusy.value && validModel.value && validEffort.value)),
 );
 const catalogRequests: Record<"codex" | "agy", number> = { codex: 0, agy: 0 };
-let catalogQueue = Promise.resolve();
-function probeCatalogSerial(
-  model?: string,
-  agentId: "codex" | "agy" = "codex",
+const catalogRefreshes: Record<"codex" | "agy", Promise<void> | null> = {
+  codex: null,
+  agy: null,
+};
+const catalogProbedModel: Record<"codex" | "agy", string | undefined> = {
+  codex: undefined,
+  agy: undefined,
+};
+const CATALOG_PROBE_TIMEOUT_MS = 12_000;
+
+async function probeCatalogWithTimeout(
+  model: string | undefined,
+  agentId: "codex" | "agy",
+  forceRefresh = false,
 ): Promise<ModelCatalog> {
-  const pending = catalogQueue.then(() => bridge.probeCatalog(model, agentId));
-  catalogQueue = pending.then(
-    () => {},
-    () => {},
-  );
-  return pending;
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      bridge.probeCatalog(model, agentId, forceRefresh ? true : undefined),
+      new Promise<ModelCatalog>((_, reject) => {
+        timeoutId = setTimeout(
+          () => reject(new Error(`模型目录探测超时（${CATALOG_PROBE_TIMEOUT_MS / 1000} 秒）`)),
+          CATALOG_PROBE_TIMEOUT_MS,
+        );
+      }),
+    ]);
+  } finally {
+    if (timeoutId !== undefined) clearTimeout(timeoutId);
+  }
 }
 const preferenceError = ref("");
 let preferenceQueue = Promise.resolve();
@@ -321,6 +337,29 @@ function supportsCatalog(agentId: "codex" | "agy"): boolean {
   return true;
 }
 async function refreshCatalogFor(target: "codex" | "agy", explicit = false): Promise<void> {
+  if (!explicit && agentModels[target].catalog !== null && supportsCatalog(target)) {
+    return;
+  }
+  if (catalogRefreshes[target]) {
+    await catalogRefreshes[target];
+    if (explicit && agentModels[target].modelId !== catalogProbedModel[target]) {
+      await refreshCatalogFor(target, true);
+    }
+    return;
+  }
+  const refresh = refreshCatalogForInternal(target, explicit);
+  catalogRefreshes[target] = refresh;
+  try {
+    await refresh;
+  } finally {
+    if (catalogRefreshes[target] === refresh) catalogRefreshes[target] = null;
+  }
+}
+
+async function refreshCatalogForInternal(
+  target: "codex" | "agy",
+  explicit: boolean,
+): Promise<void> {
   const token = ++catalogRequests[target];
   const state = agentModels[target];
   state.error = "";
@@ -329,18 +368,33 @@ async function refreshCatalogFor(target: "codex" | "agy", explicit = false): Pro
     state.busy = false;
     return;
   }
-  state.catalog = null;
+  if (!explicit && state.catalog !== null) {
+    state.busy = false;
+    return;
+  }
+  const requestedModel = state.modelId;
+  catalogProbedModel[target] = requestedModel;
   state.busy = true;
   try {
-    // Read the real list first so an unavailable saved model remains explicitly selectable/recoverable.
-    const initial = await probeCatalogSerial(undefined, target);
+    let initial: ModelCatalog;
+    try {
+      initial = await probeCatalogWithTimeout(requestedModel, target, explicit);
+    } catch (error) {
+      if (requestedModel === undefined || token !== catalogRequests[target]) {
+        throw error;
+      }
+      catalogProbedModel[target] = undefined;
+      initial = await probeCatalogWithTimeout(undefined, target, explicit);
+    }
     if (token !== catalogRequests[target]) return;
     state.catalog = initial;
     if (target === "agy" && !state.modelId) {
       state.modelId = initial.model.currentValue;
       state.effortId = initial.effort?.currentValue;
     }
-    if (choices(initial.model).filter((o) => o.value === state.modelId).length !== 1) {
+    const modelExists =
+      choices(initial.model).filter((o) => o.value === state.modelId).length === 1;
+    if (!modelExists) {
       if (target === "agy") {
         state.modelId = initial.model.currentValue;
       } else {
@@ -348,8 +402,14 @@ async function refreshCatalogFor(target: "codex" | "agy", explicit = false): Pro
         return;
       }
     }
-    if (initial.model.currentValue !== state.modelId && state.modelId) {
-      const updated = await probeCatalogSerial(state.modelId, target);
+    if (
+      initial.model.currentValue !== state.modelId &&
+      state.modelId &&
+      modelExists &&
+      !initial.effort
+    ) {
+      catalogProbedModel[target] = state.modelId;
+      const updated = await probeCatalogWithTimeout(state.modelId, target, explicit);
       if (token !== catalogRequests[target]) return;
       state.catalog = updated;
     }
@@ -481,7 +541,6 @@ const availableAgentCount = computed(
     bridge.preflight.value?.agents.filter((agent) => agent.available && agent.enabled !== false)
       .length ?? 0,
 );
-
 
 const envStatus = computed<{ tone: "ok" | "warn" | "error"; label: string }>(() => {
   if (bridge.connectionError.value) {
@@ -653,7 +712,9 @@ const reportToc = computed<TocItem[]>(() => {
         level: 2,
         selector: "#section-market",
       });
-    for (const heading of extractMarkdownHeadings(turn.report.markdown).slice(0, 12)) {
+    for (const heading of extractMarkdownHeadings(turn.report.markdown)
+      .filter((h) => h.level === 2)
+      .slice(0, 20)) {
       items.push({ id: heading.id, label: heading.text, level: heading.level });
     }
   }
@@ -794,10 +855,9 @@ if (route) {
 
 watch(
   [selectedAgentId, () => bridge.preflight.value],
-  ([nextAgent], [prevAgent]) => {
+  ([nextAgent]) => {
     const key: "codex" | "agy" = nextAgent === "agy" ? "agy" : "codex";
-    const switched = nextAgent !== prevAgent;
-    if (!switched || (!agentModels[key].catalog && !agentModels[key].busy)) {
+    if (!supportsCatalog(key) || (!agentModels[key].catalog && !agentModels[key].busy)) {
       void refreshCatalogFor(key, false);
     }
   },
@@ -1579,7 +1639,6 @@ onUnmounted(() => {
           @open-onboarding="openOnboardingFromSidebar"
           @open-datasource-settings="openSettingsFromSidebar"
         />
-        <div class="border-t p-4"><AppearanceSettings /></div>
       </div>
     </Sheet>
 
@@ -1588,16 +1647,16 @@ onUnmounted(() => {
       <div
         v-if="!bridge.activeSession.value"
         data-testid="research-home"
-        class="flex-1 overflow-y-auto px-4 py-8 sm:px-8 lg:px-10"
+        class="flex-1 overflow-y-auto px-4 py-5 sm:px-8 lg:px-10"
       >
-        <div class="mx-auto flex min-h-full max-w-3xl flex-col justify-center space-y-7 py-4">
-          <div class="space-y-2.5 text-center sm:text-left">
+        <div class="mx-auto flex min-h-full max-w-3xl flex-col justify-center space-y-5 py-2">
+          <div class="space-y-2 text-center sm:text-left">
             <p class="text-[11px] font-semibold uppercase tracking-[0.16em] text-primary">ANCHOR · FINANCE RESEARCH</p>
-            <h1 class="research-heading text-3xl font-semibold tracking-tight text-foreground sm:text-4xl lg:text-[40px] lg:leading-[1.15]">
+            <h1 class="research-heading text-2xl font-semibold tracking-tight text-foreground sm:text-3xl lg:text-[36px] lg:leading-[1.15]">
               深度投研，有据可查
             </h1>
-            <p class="max-w-xl text-sm leading-relaxed text-muted-foreground">
-              输入美港股公司名或市场主题，自动采集行情与财报、测算估值与回撤风险，每条结论皆可点击溯源。
+            <p class="max-w-2xl text-sm leading-relaxed text-muted-foreground">
+              输入美港股公司名或市场主题，自动采集行情与财报、测算估值与风险，每条结论皆可溯源。
             </p>
           </div>
 
@@ -1724,21 +1783,21 @@ onUnmounted(() => {
             </template>
           </ChatComposer>
 
-          <div class="flex items-center justify-between border-b pb-2"><h2 class="text-sm font-semibold">常用研究</h2><span class="text-xs text-muted-foreground">选择模板开始</span></div>
-          <div data-testid="quick-examples" class="grid gap-3 sm:grid-cols-2">
+          <div class="flex items-center justify-between border-b border-border/60 pb-1.5"><h2 class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">常用研究</h2><span class="text-[11px] text-muted-foreground">点击模板快速填充</span></div>
+          <div data-testid="quick-examples" class="grid gap-2.5 sm:grid-cols-2">
             <button
               v-for="(example, idx) in QUICK_EXAMPLES"
               :key="example.title"
               type="button"
               :data-testid="`quick-example-${idx}`"
-              class="group flex flex-col items-start gap-1 rounded-xl border border-border/70 bg-card p-4 text-left shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-all hover:-translate-y-0.5 hover:border-primary/40 hover:shadow-md"
+              class="group flex flex-col items-start gap-1 rounded-xl border border-border/70 bg-card px-3.5 py-3 text-left shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition-all hover:border-primary/40 hover:bg-muted/20"
               @click="applyQuickExample(example)"
             >
               <div class="flex w-full items-center justify-between gap-1.5">
                 <div class="flex items-center gap-1.5">
-                  <Badge variant="outline" class="px-1.5 py-0 text-[10px]">
+                  <span class="text-[11px] font-medium text-primary/90">
                     {{ example.category }}
-                  </Badge>
+                  </span>
                   <Badge
                     v-if="example.ticker"
                     variant="secondary"
@@ -1747,9 +1806,9 @@ onUnmounted(() => {
                     {{ example.ticker }}
                   </Badge>
                 </div>
-                <Sparkles class="h-3 w-3 text-muted-foreground/70 transition-colors group-hover:text-primary" />
+                <span class="text-[11px] text-muted-foreground/50 transition-transform group-hover:translate-x-0.5 group-hover:text-primary">→</span>
               </div>
-              <p class="mt-2 text-sm font-semibold leading-snug text-foreground">
+              <p class="mt-1 text-sm font-semibold leading-snug text-foreground">
                 {{ example.title }}
               </p>
               <p class="text-xs leading-relaxed text-muted-foreground">
@@ -1758,8 +1817,20 @@ onUnmounted(() => {
             </button>
           </div>
           <section v-if="bridge.sessions.value.length" class="space-y-1">
-            <h2 class="border-b pb-2 text-sm font-semibold">最近研究</h2>
-            <button v-for="item in bridge.sessions.value.slice(0, 3)" :key="item.id" type="button" class="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-muted" @click="selectSession(item.id)"><span v-if="item.ticker" class="shrink-0 font-medium text-primary">{{ sanitizeDisplayText(item.ticker) }}</span><span class="truncate">{{ sanitizeDisplayText(item.title) }}</span></button>
+            <h2 class="border-b border-border/60 pb-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">最近研究</h2>
+            <button
+              v-for="item in bridge.sessions.value.slice(0, 3)"
+              :key="item.id"
+              type="button"
+              class="flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left text-sm transition-colors hover:bg-muted/70"
+              @click="selectSession(item.id)"
+            >
+              <div class="flex min-w-0 items-center gap-2">
+                <span v-if="item.ticker" class="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-primary">{{ sanitizeDisplayText(item.ticker) }}</span>
+                <span class="truncate font-medium text-foreground/90">{{ sanitizeDisplayText(item.title) }}</span>
+              </div>
+              <span class="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">{{ formatDateTime(item.updatedAt, "MM/DD HH:mm") }}</span>
+            </button>
           </section>
         </div>
       </div>
@@ -1771,23 +1842,22 @@ onUnmounted(() => {
       >
         <header
           data-testid="conversation-header"
-          class="flex min-h-14 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background/95 px-4 py-2 backdrop-blur sm:h-14 sm:gap-3 sm:px-6 print:hidden"
+          class="flex h-13 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background/95 px-4 backdrop-blur sm:gap-3 sm:px-6 print:hidden"
         >
-          <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1">
+          <div class="flex min-w-0 flex-1 items-center gap-2">
             <Badge v-if="bridge.activeSession.value.ticker" variant="secondary" class="shrink-0 rounded-md font-mono text-xs font-semibold">
               {{ sanitizeDisplayText(bridge.activeSession.value.ticker) }}
             </Badge>
-            <h1 class="min-w-0 truncate text-sm font-semibold tracking-tight text-foreground sm:text-base">
+            <h1 class="min-w-0 truncate text-sm font-semibold tracking-tight text-foreground">
               {{ sanitizeDisplayText(bridge.activeSession.value.title) }}
             </h1>
-            <div class="flex flex-wrap items-center gap-1.5">
+            <div class="hidden shrink-0 items-center gap-1.5 sm:flex">
               <Badge
                 :variant="sessionStatusVariant(bridge.sessionStatus.value)"
                 data-testid="session-status-badge"
                 class="rounded-full px-2 py-0 text-[11px] font-normal"
               >
-                {{ sessionStatusLabel(bridge.sessionStatus.value) }} ·
-                {{ bridge.activeSession.value.preferredAgent }}
+                {{ sessionStatusLabel(bridge.sessionStatus.value) }}<span class="sr-only"> · {{ bridge.activeSession.value.preferredAgent }}</span>
               </Badge>
               <Badge
                 variant="outline"
@@ -1795,15 +1865,12 @@ onUnmounted(() => {
                 class="rounded-full text-[11px] font-normal"
                 :class="
                   bridge.sessionStatus.value !== 'RUNNING' && bridge.wsStatus.value === 'connected'
-                    ? 'border-transparent bg-transparent px-1 text-muted-foreground'
+                    ? 'border-transparent bg-transparent px-1 text-muted-foreground/80'
                     : ''
                 "
               >
                 {{ wsStatusLabel(bridge.wsStatus.value) }}
               </Badge>
-              <span class="text-[11px] text-muted-foreground">
-                {{ displayTurns.length }} 轮对话
-              </span>
             </div>
           </div>
 
@@ -1822,13 +1889,14 @@ onUnmounted(() => {
             </Button>
             <Button
               variant="ghost"
-              size="sm"
+              size="icon"
               data-testid="header-process-drawer-btn"
-              class="h-8 gap-1.5 rounded-full px-2.5 text-xs text-muted-foreground hover:text-foreground"
+              title="审计追踪与运行明细"
+              aria-label="审计追踪与运行明细"
+              class="h-8 w-8 rounded-full text-muted-foreground hover:text-foreground"
               @click="openProcessDrawer()"
             >
               <Terminal class="h-3.5 w-3.5" />
-              <span class="hidden sm:inline">Trace</span>
             </Button>
 
             <Button
@@ -1938,30 +2006,30 @@ onUnmounted(() => {
 
         <div
           data-testid="followup-composer-dock"
-          class="shrink-0 border-t bg-background/95 px-3 py-2 backdrop-blur sm:px-6 sm:py-3 print:hidden"
+          class="shrink-0 border-t border-border/60 bg-background/95 px-3 py-2 backdrop-blur sm:px-6 print:hidden"
         >
           <div class="mx-auto max-w-4xl">
             <div
               v-if="suggestedFollowups.length || canReevaluate"
-              class="mb-2 flex flex-wrap items-center justify-between gap-1.5"
+              class="mb-1.5 flex items-center justify-between gap-2"
             >
               <div
                 v-if="suggestedFollowups.length"
                 data-testid="suggested-followups"
-                class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
+                class="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto"
               >
                 <button
                   v-for="(chip, idx) in suggestedFollowups.slice(0, 2)"
                   :key="idx"
                   type="button"
                   :data-testid="'suggested-followup-' + idx"
-                  class="max-w-full truncate rounded-full border border-border/70 bg-muted/40 px-2.5 py-1 text-[11px] text-foreground/85 transition-colors hover:border-primary/40 hover:bg-primary/10 hover:text-primary"
+                  class="max-w-[260px] shrink-0 truncate rounded-full border border-border/70 bg-muted/35 px-2.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:border-primary/40 hover:bg-primary/10 hover:text-primary"
                   @click="applySuggestedFollowup(chip)"
                 >
                   {{ chip }}
                 </button>
               </div>
-              <Button v-if="canReevaluate" variant="ghost" size="sm" class="h-7 shrink-0 gap-1 rounded-full px-2.5 text-xs text-muted-foreground hover:text-foreground" data-testid="reevaluate-btn" @click="prepareReevaluation"><RefreshCw class="size-3.5" />重新评估</Button>
+              <Button v-if="canReevaluate" variant="ghost" size="sm" class="h-6 shrink-0 gap-1 rounded-full px-2 text-[11px] text-muted-foreground hover:text-foreground" data-testid="reevaluate-btn" @click="prepareReevaluation"><RefreshCw class="size-3" />重新评估</Button>
             </div>
             <ChatComposer ref="followupComposerRef"
               v-model="followupPrompt"

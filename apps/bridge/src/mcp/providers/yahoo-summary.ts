@@ -416,13 +416,28 @@ const forecastPeriods = ["0q", "+1q", "0y", "+1y"];
 const historyPeriods = ["-1q", "-2q", "-3q", "-4q"];
 const recommendationPeriods = ["0m", "-1m", "-2m", "-3m"];
 
-function fields(raw: unknown, validators: Fields, path: string, missing: Set<string>) {
+const FUND_ONLY_PROFILE_FIELDS = new Set(["totalAssets", "navPrice", "yield"]);
+
+function fields(
+  raw: unknown,
+  validators: Fields,
+  path: string,
+  missing: Set<string>,
+  skipAbsentKeys?: ReadonlySet<string>,
+) {
   const input = record(raw);
   const result: Record<string, unknown> = {};
   for (const [key, validate] of Object.entries(validators)) {
-    const v = validate(input[key]);
-    if (v === null) missing.add(`${path}.${key}`);
-    else result[key] = v;
+    const rawVal = input[key];
+    const v = validate(rawVal);
+    if (v === null) {
+      if (skipAbsentKeys?.has(key) && (rawVal === undefined || rawVal === null)) {
+        continue;
+      }
+      missing.add(`${path}.${key}`);
+    } else {
+      result[key] = v;
+    }
   }
   return result;
 }
@@ -697,10 +712,10 @@ function normalize(
         : "Yahoo Finance 未返回数据。",
     );
   const missing = new Set<string>();
-  missing.add("observedAt");
   const result: Record<string, unknown> = {};
   const quoteCurrency = currency(price.currency);
   const type = quoteType(price.quoteType);
+  const isFund = type === "ETF" || type === "MUTUALFUND";
   const marketTime = date(price.regularMarketTime);
   const quoteMarketTime = marketTime && marketTime <= collectedAt ? marketTime : null;
   if (!type) missing.add("price.quoteType");
@@ -724,7 +739,11 @@ function normalize(
     result.price = { ...record(result.price), ...detail };
     hasData = Object.keys(detail).length > 0;
     for (const [key, validators] of Object.entries(profileFields)) {
-      const data = fields(input[key], validators, key, missing);
+      const skipAbsent =
+        !isFund && (key === "summaryDetail" || key === "defaultKeyStatistics")
+          ? FUND_ONLY_PROFILE_FIELDS
+          : undefined;
+      const data = fields(input[key], validators, key, missing, skipAbsent);
       result[key] = data;
       hasData ||= Object.keys(data).some((k) => !["currency", "financialCurrency"].includes(k));
     }

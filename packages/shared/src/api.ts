@@ -58,6 +58,7 @@ export const catalogRequestSchema = z
   .object({
     agentId: z.enum(["codex", "agy"]).default("codex"),
     modelId: z.string().max(512).optional(),
+    forceRefresh: z.boolean().optional(),
   })
   .strict();
 

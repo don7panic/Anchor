@@ -17,6 +17,8 @@
     "@anchor/shared": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.32.3",
     "better-sqlite3": "^13.2.0",
+    "hyparquet": "^1.35.3",
+    "hyparquet-writer": "^0.18.12",
     "ws": "^8.23.4",
     "yahoo-finance2": "^4.0.6",
     "yaml": "^2.9.1"

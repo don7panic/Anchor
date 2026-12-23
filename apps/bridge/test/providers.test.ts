@@ -1,12 +1,11 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { describe, expect, it, vi } from "vitest";
 import { riskOf } from "../src/mcp/compute/risk.js";
 import { align } from "../src/mcp/compute/series.js";
-import {
-  DataSourceError,
-  SecRateLimiter,
-  fetchSecCompanyFacts,
-  fetchSecFilings,
-} from "../src/mcp/providers/data-source-error.js";
+import { DataSourceError } from "../src/mcp/providers/data-source-error.js";
+import { fetchYahooSummary } from "../src/mcp/providers/yahoo-summary.js";
 import {
   type YahooFinanceClient,
   fetchYahooPriceHistory,
@@ -376,5 +375,133 @@ describe("providers/yahoo", () => {
     await expect(fetchYahooQuote("   ", { client: failingClient })).rejects.toBeInstanceOf(
       DataSourceError,
     );
+  });
+
+  it("caches 1d Yahoo price history to local Parquet without repeating chart calls", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "anchor-providers-parquet-"));
+    try {
+      const chartSpy = vi.fn().mockResolvedValue({
+        meta: {
+          symbol: "NVDA",
+          currency: "USD",
+          instrumentType: "EQUITY",
+          exchangeTimezoneName: "America/New_York",
+          dataGranularity: "1d",
+          regularMarketTime: new Date("2025-01-31T21:00:00Z"),
+        },
+        quotes: makeChartQuotes(15).map((q) => ({ ...q, adjclose: q.close })),
+      });
+      const client: YahooFinanceClient = { quote: vi.fn(), chart: chartSpy };
+      const now = () => new Date("2025-01-31T22:00:00Z");
+
+      const first = await fetchYahooPriceHistory("NVDA", {
+        range: "1mo",
+        interval: "1d",
+        client,
+        parquetCacheDir: dir,
+        now,
+      });
+      const second = await fetchYahooPriceHistory("NVDA", {
+        range: "1mo",
+        interval: "1d",
+        client,
+        parquetCacheDir: dir,
+        now,
+      });
+
+      expect(chartSpy).toHaveBeenCalledTimes(1);
+      expect(second.dates).toEqual(first.dates);
+      expect(second.closes).toEqual(first.closes);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not report ETF fields or observedAt as missing for normal equity yahoo_profile", async () => {
+    const result = await fetchYahooSummary("NVDA", "profile", {
+      now: () => new Date("2026-12-21T20:00:00Z"),
+      client: {
+        quoteSummary: async () => ({
+          price: {
+            symbol: "NVDA",
+            quoteType: "EQUITY",
+            currency: "USD",
+            regularMarketTime: new Date("2026-12-21T19:30:00Z"),
+            shortName: "NVIDIA Corporation",
+            longName: "NVIDIA Corporation",
+            marketCap: 3_000_000_000_000,
+          },
+          assetProfile: {
+            sector: "Technology",
+            industry: "Semiconductors",
+            country: "United States",
+            fullTimeEmployees: 29600,
+            longBusinessSummary: "GPU computing",
+          },
+          summaryProfile: {
+            sector: "Technology",
+            industry: "Semiconductors",
+            country: "United States",
+            fullTimeEmployees: 29600,
+            longBusinessSummary: "GPU computing",
+          },
+          summaryDetail: {
+            trailingPE: 45,
+            forwardPE: 32,
+            priceToSalesTrailing12Months: 25,
+            beta: 1.6,
+            marketCap: 3_000_000_000_000,
+            dividendRate: 0.04,
+            dividendYield: 0.0003,
+            payoutRatio: 0.01,
+            currency: "USD",
+          },
+          defaultKeyStatistics: {
+            enterpriseValue: 2_980_000_000_000,
+            forwardPE: 32,
+            priceToBook: 40,
+            enterpriseToRevenue: 25,
+            enterpriseToEbitda: 38,
+            trailingEps: 2.95,
+            forwardEps: 4.15,
+            bookValue: 3.3,
+            beta: 1.6,
+            pegRatio: 1.1,
+            sharesOutstanding: 24_500_000_000,
+            floatShares: 23_500_000_000,
+            profitMargins: 0.55,
+            earningsQuarterlyGrowth: 0.85,
+            lastFiscalYearEnd: new Date("2026-01-25"),
+            nextFiscalYearEnd: new Date("2027-01-25"),
+            mostRecentQuarter: new Date("2026-10-25"),
+          },
+          financialData: {
+            totalCash: 38_000_000_000,
+            totalDebt: 10_000_000_000,
+            totalRevenue: 118_000_000_000,
+            ebitda: 78_000_000_000,
+            grossProfits: 88_000_000_000,
+            freeCashflow: 55_000_000_000,
+            operatingCashflow: 60_000_000_000,
+            debtToEquity: 15.2,
+            currentRatio: 4.1,
+            quickRatio: 3.4,
+            grossMargins: 0.75,
+            operatingMargins: 0.62,
+            profitMargins: 0.55,
+            returnOnAssets: 0.48,
+            returnOnEquity: 0.95,
+            revenueGrowth: 0.94,
+            earningsGrowth: 1.05,
+            financialCurrency: "USD",
+          },
+        }),
+      },
+    });
+
+    expect(result.coverage.missing).toEqual([
+      "financialData.reportingPeriod",
+      "defaultKeyStatistics.currency",
+    ]);
   });
 });

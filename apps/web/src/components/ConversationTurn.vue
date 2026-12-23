@@ -1,20 +1,28 @@
 <script setup lang="ts">
 import DeepResearchProgress from "@/components/DeepResearchProgress.vue";
 import ReportReader from "@/components/ReportReader.vue";
+import ResearchMarkdown from "@/components/ResearchMarkdown.vue";
 import Badge from "@/components/ui/Badge.vue";
 import Button from "@/components/ui/Button.vue";
-import type { SpecialistActivityState, TurnStreamState } from "@/composables/useBridgeClient";
+import {
+  type SpecialistActivityState,
+  type TurnStreamState,
+  extractLiveStreamingMarkdown,
+  isFinalizingOverview,
+  useBridgeClient,
+} from "@/composables/useBridgeClient";
 import { turnProgress } from "@/utils/adapters/research-progress";
 import { sanitizeDisplayText } from "@/utils/export-report";
 import { modelConfigLabel } from "@/utils/model-label";
-import type {
-  CitationSource,
-  EvidenceRecord,
-  ModelCatalog,
-  SessionTurn,
-  WorkbenchEvent,
+import {
+  type CitationSource,
+  type EvidenceRecord,
+  type ModelCatalog,
+  type SessionTurn,
+  type WorkbenchEvent,
+  citationsOf,
 } from "@anchor/shared";
-import { ListChecks, Play, Sparkles, Terminal, Zap } from "lucide-vue-next";
+import { AlertTriangle, ListChecks, Play, Sparkles, Terminal, Zap } from "lucide-vue-next";
 import { computed } from "vue";
 
 interface Props {
@@ -23,6 +31,7 @@ interface Props {
   stream?: TurnStreamState | undefined;
   events?: readonly WorkbenchEvent[];
   sessionTurns?: readonly SessionTurn[];
+  evidence?: readonly EvidenceRecord[];
   ticker?: string | null;
   processEvidenceCount?: number | null;
   isLatestTurn?: boolean;
@@ -55,6 +64,46 @@ const safePrompt = computed(() => sanitizeDisplayText(props.turn.prompt));
 const showExecutePlanBar = computed(
   () => props.turn.mode === "plan" && props.turn.status === "COMPLETED" && props.isLatestTurn,
 );
+
+const bridge = useBridgeClient();
+const sessionEvidence = computed(() => props.evidence ?? bridge.evidence.value);
+
+const liveStreamingMarkdown = computed(() => extractLiveStreamingMarkdown(props.stream?.rawTrace));
+
+const finalizingOverview = computed(() => isFinalizingOverview(props.stream?.rawTrace));
+
+const showLiveStream = computed(
+  () =>
+    !props.turn.report && props.turn.status === "RUNNING" && liveStreamingMarkdown.value.length > 0,
+);
+
+const showPartialStream = computed(
+  () =>
+    !props.turn.report &&
+    (props.turn.status === "FAILED" ||
+      props.turn.status === "INTERRUPTED" ||
+      props.turn.status === "PAUSED_QUOTA") &&
+    liveStreamingMarkdown.value.length > 0,
+);
+
+const liveCitationAudit = computed(() => {
+  if (!showLiveStream.value && !showPartialStream.value) {
+    return {
+      numberedMarkdown: "",
+      sources: [],
+      validCitations: [],
+      missingCitations: [],
+      unusedEvidenceIds: [],
+    };
+  }
+  return citationsOf(liveStreamingMarkdown.value, sessionEvidence.value);
+});
+
+function handleLiveCitationSelect(source: CitationSource): void {
+  const record =
+    sessionEvidence.value.find((item) => item.evidenceId === source.evidenceId) ?? null;
+  emit("selectCitation", { source, evidence: record });
+}
 
 function handleSpecialistViewEvidence(
   evidenceId: string,
@@ -142,6 +191,53 @@ function handleSpecialistViewEvidence(
         @select-citation="emit('selectCitation', $event)"
         @select-unused-evidence="emit('selectUnusedEvidence', $event)"
         @open-process="emit('openProcess', turn.id)"
+      />
+    </div>
+
+    <div
+      v-else-if="showLiveStream"
+      data-testid="turn-live-stream"
+      class="space-y-3 rounded-2xl border border-border/70 bg-card/70 px-5 py-4 shadow-[0_1px_2px_rgba(0,0,0,0.02)]"
+    >
+      <div class="flex items-center gap-2 text-xs font-medium text-muted-foreground">
+        <span class="relative flex h-2 w-2">
+          <span class="absolute inline-flex h-full w-full animate-ping rounded-full bg-primary/60 opacity-75" />
+          <span class="relative inline-flex h-2 w-2 rounded-full bg-primary" />
+        </span>
+        <span>正在实时撰写…</span>
+      </div>
+      <ResearchMarkdown
+        :content="liveStreamingMarkdown"
+        :sources="liveCitationAudit.sources"
+        :missing-citations="liveCitationAudit.missingCitations"
+        :final="false"
+        @select-citation="handleLiveCitationSelect"
+      />
+      <p
+        v-if="finalizingOverview"
+        data-testid="live-finalizing-hint"
+        class="flex items-center gap-2 border-t border-border/50 pt-2.5 text-xs text-muted-foreground"
+      >
+        <span class="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-primary/70" />
+        <span>正在整理核心结论与引用核验…</span>
+      </p>
+    </div>
+
+    <div
+      v-else-if="showPartialStream"
+      data-testid="turn-partial-stream"
+      class="space-y-3 rounded-2xl border border-amber-500/35 bg-card/70 px-5 py-4"
+    >
+      <div class="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-800 dark:text-amber-300">
+        <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
+        <span>已保留中断前生成的分析内容</span>
+      </div>
+      <ResearchMarkdown
+        :content="liveStreamingMarkdown"
+        :sources="liveCitationAudit.sources"
+        :missing-citations="liveCitationAudit.missingCitations"
+        :final="true"
+        @select-citation="handleLiveCitationSelect"
       />
     </div>
 

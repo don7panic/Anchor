@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { localizeSourceName } from "@/components/CitationReference.vue";
 import Alert from "@/components/ui/Alert.vue";
 import Badge from "@/components/ui/Badge.vue";
 import type {
@@ -30,10 +31,14 @@ interface Props {
   runError?: RunErrorState | null;
   newEvidenceCount?: number | undefined;
   trace?: boolean;
+  hasLiveStream?: boolean;
+  finalizingOverview?: boolean;
 }
 
 const props = withDefaults(defineProps<Props>(), {
   runError: null,
+  hasLiveStream: false,
+  finalizingOverview: false,
 });
 
 const emit = defineEmits<{
@@ -94,9 +99,7 @@ function toolDisplayLabel(toolName: string): string {
 
 function sourceDisplayLabel(source: string): string {
   if (SOURCE_GROUP_LABELS[source]) return SOURCE_GROUP_LABELS[source];
-  if (source.startsWith("specialist:")) return "专项研究";
-  if (source.startsWith("longport:")) return "Longbridge 行情";
-  return source;
+  return localizeSourceName(source);
 }
 
 const progress = computed(() => researchProgress(props.events));
@@ -157,38 +160,41 @@ const groupedEvidenceChips = computed<GroupedSourceChip[]>(() => {
 
 const researchPhases = computed(() => {
   const tools = toolCallItems.value;
-  const hasData = tools.some(
-    (t) =>
-      t.toolName.startsWith("yahoo_") ||
-      t.toolName.startsWith("longport_") ||
-      t.toolName.startsWith("longport_"),
-  );
   const hasQuant = tools.some((t) => t.toolName.startsWith("quant_"));
   const done = props.sessionStatus === "COMPLETED";
+  const running = props.sessionStatus === "RUNNING";
+  const streaming = props.hasLiveStream === true;
+  const thirdLabel =
+    running && streaming && props.finalizingOverview ? "整理核心结论与核验" : "撰写研报正文";
+
+  if (done) {
+    return [
+      { label: "采集行情与财报", state: "done" },
+      { label: "量化与多维分析", state: "done" },
+      { label: "撰写研报正文", state: "done" },
+    ] as const;
+  }
+
+  if (streaming) {
+    return [
+      { label: "采集行情与财报", state: "done" },
+      { label: "量化与多维分析", state: "done" },
+      { label: thirdLabel, state: running ? "active" : "pending" },
+    ] as const;
+  }
+
+  if (hasQuant) {
+    return [
+      { label: "采集行情与财报", state: "done" },
+      { label: "量化与多维分析", state: running ? "active" : "pending" },
+      { label: "撰写研报正文", state: "pending" },
+    ] as const;
+  }
+
   return [
-    {
-      label: "采集行情与财报",
-      state:
-        done || hasQuant
-          ? "done"
-          : hasData || props.sessionStatus === "RUNNING"
-            ? "active"
-            : "pending",
-    },
-    {
-      label: "量化与多维分析",
-      state: done ? "done" : hasQuant ? "active" : "pending",
-    },
-    {
-      label: "交叉核验与撰写",
-      state: done
-        ? "done"
-        : hasQuant &&
-            tools.every((t) => t.status !== "started") &&
-            props.sessionStatus === "RUNNING"
-          ? "active"
-          : "pending",
-    },
+    { label: "采集行情与财报", state: running ? "active" : "pending" },
+    { label: "量化与多维分析", state: "pending" },
+    { label: "撰写研报正文", state: "pending" },
   ] as const;
 });
 

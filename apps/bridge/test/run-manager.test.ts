@@ -7,12 +7,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LocalAgentProfile } from "../src/acp/agent-profiles.js";
 import { AUTO_OVERVIEW_REQUIREMENT } from "../src/acp/final-report.js";
 import type { AcpRunResult, AcpSessionRunnerOptions } from "../src/acp/session-runner.js";
+import { CredentialsStore } from "../src/config/credentials.js";
 import { AnchorRepository } from "../src/db/repository.js";
 import { AnchorMcpHttpServer } from "../src/mcp/server.js";
 import {
   type AcpSessionRunnerLike,
   DEFAULT_MAX_TOOL_CALLS,
   DEFAULT_RUN_TIMEOUT_MS,
+  DEFAULT_SPECIALIST_MAX_CONCURRENCY,
+  DEFAULT_SPECIALIST_MAX_TOOL_CALLS,
+  DELTA_BATCH_FLUSH_MS,
+  DELTA_BATCH_MAX_BYTES,
   MAX_PRIOR_EVIDENCE_MANIFEST_BYTES,
   MAX_PRIOR_TURNS_CONTEXT_BYTES,
   MAX_SPECIALIST_BRIEF_CHARS,
@@ -21,6 +26,7 @@ import {
   buildPriorTurnsContext,
   truncateSpecialistBrief,
 } from "../src/orchestrator/run-manager.js";
+import { AnchorHttpWsServer } from "../src/server/http-ws-server.js";
 import type { MockAcpCapture } from "./mock-acp-agent.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -650,11 +656,11 @@ describe("RunManager & AcpSessionRunner integration", () => {
       expect(registered[0]?.options?.sharedBudget).toEqual({
         used: 0,
         limit: DEFAULT_MAX_TOOL_CALLS,
-        softLimit: 26,
+        softLimit: 41,
       });
       expect(registered[1]?.options?.sharedBudget).toEqual({
         used: 0,
-        limit: DEFAULT_MAX_TOOL_CALLS,
+        limit: 3,
         softLimit: 0,
       });
     } finally {
@@ -679,7 +685,7 @@ describe("RunManager & AcpSessionRunner integration", () => {
         // Attempt to pass sensitive datasource keys — must be stripped by buildSafeAgentEnv
         LONGPORT_APP_KEY: "secret-app-key",
         LONGPORT_APP_SECRET: "secret-app-secret",
-        ANCHOR_SEC_USER_AGENT: "Anchor/1.0 secret@example.com",
+        LONGPORT_ACCESS_TOKEN: "secret-access-token",
       },
     });
 
@@ -726,7 +732,7 @@ describe("RunManager & AcpSessionRunner integration", () => {
     // Zero leaked datasource credentials in ACP child env
     expect(capture.envKeys).not.toContain("LONGPORT_APP_KEY");
     expect(capture.envKeys).not.toContain("LONGPORT_APP_SECRET");
-    expect(capture.envKeys).not.toContain("ANCHOR_SEC_USER_AGENT");
+    expect(capture.envKeys).not.toContain("LONGPORT_ACCESS_TOKEN");
 
     // Structured WorkbenchEvents persisted
     expect(events.some((e) => e.type === "session.state" && e.status === "RUNNING")).toBe(true);
@@ -863,7 +869,9 @@ describe("RunManager & AcpSessionRunner integration", () => {
   });
 
   it("TC-ACP-03 (tool limit): aborts run with LOCAL_RUNTIME_ERROR when MCP tool call limit is exceeded", async () => {
-    expect(DEFAULT_MAX_TOOL_CALLS).toBe(30);
+    expect(DEFAULT_MAX_TOOL_CALLS).toBe(45);
+    expect(DEFAULT_SPECIALIST_MAX_TOOL_CALLS).toBe(25);
+    expect(DEFAULT_SPECIALIST_MAX_CONCURRENCY).toBe(4);
     expect(DEFAULT_RUN_TIMEOUT_MS).toBe(10 * 60 * 1000);
 
     const session = repository.createSession({
@@ -1190,7 +1198,7 @@ describe("RunManager & AcpSessionRunner integration", () => {
       expect(registrations[1]?.options?.turnId).toBe(registrations[0]?.options?.turnId);
       expect(registrations[1]?.options?.generation).toBe(registrations[0]?.options?.generation);
       expect(registrations[1]?.options?.sharedBudget).toBe(registrations[0]?.options?.sharedBudget);
-      expect(registrations[0]?.options?.sharedBudget?.used).toBe(2);
+      expect(registrations[0]?.options?.sharedBudget?.used).toBe(1);
       expect(mcpServer.getSessionIdForRun(registrations[0]?.runId ?? "")).toBe(session.id);
       expect(result.reportId).toBeTruthy();
       expect(events.filter((event) => event.type === "run.completed")).toHaveLength(1);
@@ -1334,6 +1342,7 @@ describe("RunManager & AcpSessionRunner integration", () => {
       repository,
       mcpServer,
       agentProfiles: createMockProfiles(),
+      specialistMaxConcurrency: 2,
       shutdownGraceMs: 200,
       onEvent: (event) => {
         events.push(event);
@@ -1549,14 +1558,30 @@ describe("RunManager & AcpSessionRunner integration", () => {
     expect(shutdownResult.status).toBe("INTERRUPTED");
   });
 
-  it("TC-P2-MCP-AGENT-03: enforces specialist concurrency cap (2), queues excess requests, and persists agent_report in shared EvidenceStore", async () => {
+  it("TC-P2-MCP-AGENT-03: enforces explicit specialist concurrency cap (2), queues excess requests, and persists agent_report in shared EvidenceStore", async () => {
     const session = repository.createSession({
       title: "AAPL Multi-Specialist Deep Dive",
       ticker: "AAPL",
       preferredAgent: "agy",
     });
 
-    const handle = runManager.startTurn(session.id, {
+    const cappedManager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      specialistMaxConcurrency: 2,
+      shutdownGraceMs: 250,
+      stdioShimCommand: TSX_BIN_PATH,
+      stdioShimArgs: [SHIM_SCRIPT_PATH],
+      onEvent: (event) => {
+        events.push(event);
+      },
+      now: () => "2026-12-19T12:30:00.000Z",
+    });
+    runManager = cappedManager;
+    mcpServer.setOnRunAgent((request) => cappedManager.runSpecialist(request));
+
+    const handle = cappedManager.startTurn(session.id, {
       prompt: "Run a comprehensive multi-specialist analysis of AAPL.",
       mode: "auto",
       extraEnv: {
@@ -1754,6 +1779,7 @@ describe("RunManager & AcpSessionRunner integration", () => {
       repository,
       mcpServer,
       agentProfiles: createMockProfiles(),
+      specialistMaxConcurrency: 2,
       shutdownGraceMs: 200,
       onEvent: (event) => {
         cancelEvents.push(event);
@@ -2209,4 +2235,962 @@ describe("RunManager & AcpSessionRunner integration", () => {
       await limitMcpServer.close();
     }
   }, 15_000);
+
+  it("P3-T1.1: caches probeCatalog in memory and SQLite, deduplicates in-flight probes, and bypasses cache on forceRefresh", async () => {
+    let nowIso = "2026-12-22T10:00:00.000Z";
+    let probeCalls = 0;
+    let releaseFirstProbe!: () => void;
+    const firstProbeGate = new Promise<void>((resolve) => {
+      releaseFirstProbe = resolve;
+    });
+    const catalogV1 = {
+      model: {
+        id: "model",
+        category: "model",
+        currentValue: "agy-pro",
+        options: [{ value: "agy-pro", name: "Antigravity Pro" }],
+      },
+    };
+    const catalogV2 = {
+      model: {
+        id: "model",
+        category: "model",
+        currentValue: "agy-ultra",
+        options: [
+          { value: "agy-pro", name: "Antigravity Pro" },
+          { value: "agy-ultra", name: "Antigravity Ultra" },
+        ],
+      },
+    };
+
+    const makeManager = (gateFirst = false) =>
+      new RunManager({
+        repository,
+        mcpServer,
+        agentProfiles: createMockProfiles(),
+        catalogCacheTtlMs: 60_000,
+        now: () => nowIso,
+        createRunner: () => {
+          probeCalls += 1;
+          const callIndex = probeCalls;
+          return {
+            run: async () => {
+              throw new Error("unexpected run");
+            },
+            terminate: async () => {},
+            probe: async () => {
+              if (gateFirst && callIndex === 1) {
+                await firstProbeGate;
+              }
+              return callIndex === 1 ? catalogV1 : catalogV2;
+            },
+          };
+        },
+      });
+
+    const manager1 = makeManager(true);
+    try {
+      // 1. Concurrent probes for same key deduplicate into a single runner creation,
+      //    while a different modelId on the same agent queues behind the active runner.
+      const p1 = manager1.probeCatalog("agy-pro", undefined, "agy");
+      const p2 = manager1.probeCatalog("agy-pro", undefined, "agy");
+      const p3 = manager1.probeCatalog(undefined, undefined, "agy");
+      releaseFirstProbe();
+      const [res1, res2, res3] = await Promise.all([p1, p2, p3]);
+      expect(res1).toEqual(catalogV1);
+      expect(res2).toEqual(catalogV1);
+      expect(res3).toEqual(catalogV2);
+      expect(probeCalls).toBe(2);
+
+      // 2. Subsequent call hits memory cache without creating runner
+      const memHit = await manager1.probeCatalog("agy-pro", undefined, "agy");
+      expect(memHit).toEqual(catalogV1);
+      expect(probeCalls).toBe(2);
+
+      // 3. Fresh RunManager sharing the same SQLite DB hits SQLite cache without creating runner
+      const manager2 = makeManager(false);
+      const dbHit = await manager2.probeCatalog("agy-pro", undefined, "agy");
+      expect(dbHit).toEqual(catalogV1);
+      expect(probeCalls).toBe(2);
+
+      // 4. forceRefresh: true bypasses cache and updates both memory and SQLite
+      const refreshed = await manager2.probeCatalog("agy-pro", undefined, "agy", true);
+      expect(refreshed).toEqual(catalogV2);
+      expect(probeCalls).toBe(3);
+
+      // 5. Third RunManager sees the refreshed SQLite cache
+      const manager3 = makeManager(false);
+      expect(await manager3.probeCatalog("agy-pro", undefined, "agy")).toEqual(catalogV2);
+      expect(probeCalls).toBe(3);
+
+      // 6. Expired TTL triggers a fresh probe
+      nowIso = "2026-12-22T10:05:00.000Z";
+      expect(await manager3.probeCatalog("agy-pro", undefined, "agy")).toEqual(catalogV2);
+      expect(probeCalls).toBe(4);
+
+      // 7. Corrupted JSON and invalid schema in SQLite cache safely fall back to probing
+      repository.db
+        .prepare("UPDATE product_settings SET value = ? WHERE key = ?")
+        .run("{corrupt-json", "catalog_cache:agy:agy-pro");
+      const manager4 = makeManager(false);
+      expect(await manager4.probeCatalog("agy-pro", undefined, "agy")).toEqual(catalogV2);
+      expect(probeCalls).toBe(5);
+
+      repository.db
+        .prepare("UPDATE product_settings SET value = ? WHERE key = ?")
+        .run(
+          JSON.stringify({ catalog: { invalid: true }, cachedAt: Date.parse(nowIso) }),
+          "catalog_cache:agy:agy-pro",
+        );
+      const manager5 = makeManager(false);
+      expect(await manager5.probeCatalog("agy-pro", undefined, "agy")).toEqual(catalogV2);
+      expect(probeCalls).toBe(6);
+
+      // 8. Runner without probe() rejects cleanly with normalized message
+      const noProbeManager = new RunManager({
+        repository,
+        mcpServer,
+        agentProfiles: createMockProfiles(),
+        createRunner: () => ({
+          run: async () => {
+            throw new Error("unexpected");
+          },
+          terminate: async () => {},
+        }),
+      });
+      await expect(noProbeManager.probeCatalog("agy-pro", undefined, "agy", true)).rejects.toThrow(
+        "catalog unavailable",
+      );
+    } finally {
+      await manager1.shutdown();
+    }
+  });
+
+  it("P3-T1.1: excludes list_evidence and get_evidence from specialist tool budget and soft limit", async () => {
+    const session = repository.createSession({
+      title: "Meta tool budget exemption",
+      ticker: "AAPL",
+      preferredAgent: "agy",
+    });
+    const seed = repository.recordEvidence({
+      sessionId: session.id,
+      kind: "data",
+      source: "fixture",
+      title: "Seed Quote",
+      asOf: "2026-12-22T10:00:00.000Z",
+      summary: "AAPL $225.75",
+      rawPayload: { ticker: "AAPL", price: 225.75 },
+    });
+
+    let finishMain!: (result: AcpRunResult) => void;
+    const manager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      specialistMaxToolCalls: 6, // softLimit = 2; 6+ meta reads + 2 data calls must NOT trigger soft limit or kill specialist
+      createRunner: (options) => {
+        const role = options.extraEnv?.ANCHOR_SPECIALIST_ROLE;
+        if (role === undefined) {
+          return {
+            run: async () =>
+              new Promise<AcpRunResult>((resolve) => {
+                finishMain = resolve;
+              }),
+            terminate: async () => {},
+          };
+        }
+        return {
+          run: async () => {
+            // Perform 6 read-only meta calls first (exceeds softLimit=2 and limit=6 if counted!)
+            for (let i = 0; i < 4; i++) {
+              const listRes = parseToolResult(
+                await callMcpJsonRpc(options.mcpUrl, {
+                  jsonrpc: "2.0",
+                  id: i + 1,
+                  method: "tools/call",
+                  params: { name: "list_evidence", arguments: {} },
+                }),
+              );
+              expect(listRes.isError).toBe(false);
+            }
+            for (let i = 0; i < 4; i++) {
+              const getRes = parseToolResult(
+                await callMcpJsonRpc(options.mcpUrl, {
+                  jsonrpc: "2.0",
+                  id: 10 + i,
+                  method: "tools/call",
+                  params: { name: "get_evidence", arguments: { evidenceId: seed.evidenceId } },
+                }),
+              );
+              expect(getRes.isError).toBe(false);
+            }
+            // Now perform 2 real data calls — both must succeed because meta reads consumed 0 budget
+            for (let i = 0; i < 2; i++) {
+              const quoteRes = parseToolResult(
+                await callMcpJsonRpc(options.mcpUrl, {
+                  jsonrpc: "2.0",
+                  id: 20 + i,
+                  method: "tools/call",
+                  params: { name: "yahoo_quote", arguments: { ticker: "AAPL" } },
+                }),
+              );
+              expect(quoteRes.isError).toBe(false);
+            }
+            return {
+              acpSessionId: "spec-meta-ok",
+              stopReason: "end_turn",
+              finalMessage: `# Equity Summary [${seed.evidenceId}]`,
+              stderr: "",
+              initializeResponse: { protocolVersion: 1 },
+              newSessionResponse: { sessionId: "spec-meta-ok" },
+            };
+          },
+          terminate: async () => {},
+        };
+      },
+    });
+    runManager = manager;
+    mcpServer.setOnRunAgent((request) => manager.runSpecialist(request));
+
+    const main = manager.startRun(session.id, {
+      prompt: "Check meta tool exemption",
+      mode: "auto",
+    });
+    try {
+      const specResult = await manager.runSpecialist({
+        runId: main.runId,
+        sessionId: session.id,
+        agent: "equity",
+        brief: "Read existing evidence and fetch quote",
+        task: "Read existing evidence and fetch quote",
+        evidenceIds: [seed.evidenceId],
+      });
+      expect(specResult.agent).toBe("equity");
+      expect(specResult.report).toContain(seed.evidenceId);
+    } finally {
+      finishMain({
+        acpSessionId: "main-meta-ok",
+        stopReason: "end_turn",
+        finalMessage: `# Done [${seed.evidenceId}]`,
+        stderr: "",
+        initializeResponse: { protocolVersion: 1 },
+        newSessionResponse: { sessionId: "main-meta-ok" },
+      });
+      await main.done;
+    }
+  });
+
+  it("P3-T1.1: runs up to 4 specialists concurrently by default without queuing", async () => {
+    expect(DEFAULT_SPECIALIST_MAX_CONCURRENCY).toBe(4);
+    const session = repository.createSession({
+      title: "Default 4-way specialist concurrency",
+      ticker: "AAPL",
+      preferredAgent: "agy",
+    });
+    const seed = repository.recordEvidence({
+      sessionId: session.id,
+      kind: "data",
+      source: "fixture",
+      title: "Seed",
+      asOf: "2026-12-22T10:00:00.000Z",
+      summary: "AAPL $225.75",
+      rawPayload: { price: 225.75 },
+    });
+
+    let finishMain!: (result: AcpRunResult) => void;
+    let activeNow = 0;
+    let peakConcurrent = 0;
+    let releaseBarrier!: () => void;
+    const allFourStarted = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+    const localEvents: WorkbenchEvent[] = [];
+
+    const manager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      onEvent: (event) => localEvents.push(event),
+      createRunner: (options) => {
+        const role = options.extraEnv?.ANCHOR_SPECIALIST_ROLE;
+        if (role === undefined) {
+          return {
+            run: async () =>
+              new Promise<AcpRunResult>((resolve) => {
+                finishMain = resolve;
+              }),
+            terminate: async () => {},
+          };
+        }
+        return {
+          run: async () => {
+            activeNow += 1;
+            peakConcurrent = Math.max(peakConcurrent, activeNow);
+            if (activeNow === 4) {
+              releaseBarrier();
+            }
+            await allFourStarted;
+            activeNow -= 1;
+            return {
+              acpSessionId: `spec-${role}`,
+              stopReason: "end_turn",
+              finalMessage: `# ${role} [${seed.evidenceId}]`,
+              stderr: "",
+              initializeResponse: { protocolVersion: 1 },
+              newSessionResponse: { sessionId: `spec-${role}` },
+            };
+          },
+          terminate: async () => {},
+        };
+      },
+    });
+    runManager = manager;
+    mcpServer.setOnRunAgent((request) => manager.runSpecialist(request));
+
+    const main = manager.startRun(session.id, { prompt: "4-way parallel", mode: "auto" });
+    try {
+      const roles = ["equity", "macro", "quant", "risk"] as const;
+      await Promise.all(
+        roles.map((role) =>
+          manager.runSpecialist({
+            runId: main.runId,
+            sessionId: session.id,
+            agent: role,
+            brief: `Analyze ${role}`,
+            task: `Analyze ${role}`,
+            evidenceIds: [seed.evidenceId],
+          }),
+        ),
+      );
+      expect(peakConcurrent).toBe(4);
+      expect(
+        localEvents.filter((e) => e.type === "specialist.status" && e.status === "queued"),
+      ).toHaveLength(0);
+    } finally {
+      finishMain({
+        acpSessionId: "main-4way",
+        stopReason: "end_turn",
+        finalMessage: `# All 4 done [${seed.evidenceId}]`,
+        stderr: "",
+        initializeResponse: { protocolVersion: 1 },
+        newSessionResponse: { sessionId: "main-4way" },
+      });
+      await main.done;
+    }
+  });
+
+  it("P3-T1.1: salvages streamed draft report snapshot on timeout while preserving FAILED/LOCAL_RUNTIME_ERROR semantics", async () => {
+    const session = repository.createSession({
+      title: "Timeout Draft Salvage",
+      ticker: "AAPL",
+      preferredAgent: "agy",
+    });
+    const seed = repository.recordEvidence({
+      sessionId: session.id,
+      kind: "data",
+      source: "fixture",
+      title: "AAPL Quote",
+      asOf: "2026-12-22T10:00:00.000Z",
+      summary: "AAPL $225.75",
+      rawPayload: { price: 225.75 },
+    });
+
+    const repeatedParagraph =
+      "本段为已经流式输出的长篇分析草稿，包含估值拆解、风险提示与关键财务假设，长度远超过二百字符以确保超时前已生成的分析内容不会被白白丢弃。".repeat(
+        3,
+      );
+    const longDraftBody = `# AAPL 深度研究报告\n\n核心结论：苹果当前股价为 $225.75 [${seed.evidenceId}]，服务业务毛利率持续提升，现金流稳健。${repeatedParagraph}`;
+
+    let resolveRun!: (result: AcpRunResult) => void;
+    const manager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      onEvent: (event) => events.push(event),
+      createRunner: (options) => ({
+        run: async () => {
+          options.callbacks?.onAgentDelta?.({
+            stream: "thought",
+            text: "internal reasoning should not be salvaged",
+          });
+          options.callbacks?.onAgentDelta?.({
+            stream: "message",
+            text: `<anchor-final>${longDraftBody}</anchor-final><anchor-overview>{"version":1`,
+          });
+          return await new Promise<AcpRunResult>((resolve) => {
+            resolveRun = resolve;
+          });
+        },
+        terminate: async () => {
+          resolveRun?.({
+            acpSessionId: "salvage-timeout",
+            stopReason: "cancelled",
+            finalMessage: "",
+            stderr: "",
+            initializeResponse: { protocolVersion: 1 },
+            newSessionResponse: { sessionId: "salvage-timeout" },
+          });
+        },
+      }),
+    });
+    runManager = manager;
+
+    const handle = manager.startRun(session.id, {
+      prompt: "Analyze AAPL deeply",
+      runTimeoutMs: 60,
+    });
+    const result = await handle.done;
+
+    expect(result.status).toBe("FAILED");
+    expect(result.errorCode).toBe("LOCAL_RUNTIME_ERROR");
+    expect(result.reportId).toBeDefined();
+    expect(result.bundle).toBeDefined();
+    expect(result.bundle?.markdown).toContain(
+      "> ⚠️ 本轮研究在收尾前达到运行上限，以下为已生成的分析内容",
+    );
+    expect(result.bundle?.markdown).toContain("AAPL 深度研究报告");
+    expect(result.bundle?.markdown).not.toContain("<anchor-final>");
+    expect(result.bundle?.markdown).not.toContain("<anchor-overview>");
+    expect(result.bundle?.markdown).not.toContain("internal reasoning");
+    expect(result.bundle?.audit.validCitations).toContain(seed.evidenceId);
+
+    const persistedTurn = repository.getTurn(handle.turnId);
+    expect(persistedTurn?.status).toBe("FAILED");
+    expect(persistedTurn?.report?.markdown).toBe(result.bundle?.markdown);
+
+    // Short (< 200 chars) streamed draft should NOT create a salvaged snapshot
+    const shortSession = repository.createSession({
+      title: "Short Draft Timeout",
+      preferredAgent: "agy",
+    });
+    let resolveShortRun!: (result: AcpRunResult) => void;
+    const shortManager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      createRunner: (options) => ({
+        run: async () => {
+          options.callbacks?.onAgentDelta?.({ stream: "message", text: "short partial" });
+          return await new Promise<AcpRunResult>((resolve) => {
+            resolveShortRun = resolve;
+          });
+        },
+        terminate: async () => {
+          resolveShortRun?.({
+            acpSessionId: "short-timeout",
+            stopReason: "cancelled",
+            finalMessage: "",
+            stderr: "",
+            initializeResponse: { protocolVersion: 1 },
+            newSessionResponse: { sessionId: "short-timeout" },
+          });
+        },
+      }),
+    });
+    const shortResult = await shortManager.startRun(shortSession.id, {
+      prompt: "Short timeout",
+      runTimeoutMs: 50,
+    }).done;
+    expect(shortResult.status).toBe("FAILED");
+    expect(shortResult.reportId).toBeUndefined();
+    expect(shortResult.bundle).toBeUndefined();
+  });
+
+  it("P3-T1.1 R1: forceRefresh waits for same-key in-flight probe and starts a brand-new probe", async () => {
+    const timeline: string[] = [];
+    let probeCalls = 0;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const catalogOld = {
+      model: {
+        id: "model",
+        category: "model",
+        currentValue: "agy-old",
+        options: [{ value: "agy-old", name: "Old" }],
+      },
+    };
+    const catalogFresh = {
+      model: {
+        id: "model",
+        category: "model",
+        currentValue: "agy-fresh",
+        options: [{ value: "agy-fresh", name: "Fresh" }],
+      },
+    };
+
+    const manager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      catalogCacheTtlMs: 60_000,
+      now: () => "2026-12-22T12:00:00.000Z",
+      createRunner: () => {
+        probeCalls += 1;
+        const callIndex = probeCalls;
+        timeline.push(`start:${callIndex}`);
+        return {
+          run: async () => {
+            throw new Error("unexpected run");
+          },
+          terminate: async () => {},
+          probe: async () => {
+            if (callIndex === 1) {
+              await firstGate;
+              timeline.push("end:1");
+              return catalogOld;
+            }
+            timeline.push(`end:${callIndex}`);
+            return catalogFresh;
+          },
+        };
+      },
+    });
+
+    try {
+      const inFlight = manager.probeCatalog("agy-old", undefined, "agy", false);
+      const forced = manager.probeCatalog("agy-old", undefined, "agy", true);
+      const cachedWaiter = manager.probeCatalog("agy-old", undefined, "agy", false);
+
+      // Give microtasks a chance to settle; only the first probe should be running
+      await Promise.resolve();
+      expect(probeCalls).toBe(1);
+
+      releaseFirst();
+      const [inFlightRes, forcedRes, cachedWaiterRes] = await Promise.all([
+        inFlight,
+        forced,
+        cachedWaiter,
+      ]);
+
+      expect(inFlightRes).toEqual(catalogOld);
+      expect(cachedWaiterRes).toEqual(catalogOld);
+      expect(forcedRes).toEqual(catalogFresh);
+      expect(probeCalls).toBe(2);
+      expect(timeline).toEqual(["start:1", "end:1", "start:2", "end:2"]);
+      // Subsequent non-forced call reads the newly refreshed cache
+      expect(await manager.probeCatalog("agy-old", undefined, "agy", false)).toEqual(catalogFresh);
+      expect(probeCalls).toBe(2);
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  it("P3-T1.1 R1: preserves Turn 1 COMPLETED session report when Turn 2 times out or Turn 3 hits max_tool_calls with salvaged draft", async () => {
+    const session = repository.createSession({
+      title: "Multi-turn Salvage Guard",
+      ticker: "AAPL",
+      preferredAgent: "agy",
+    });
+    const seed = repository.recordEvidence({
+      sessionId: session.id,
+      kind: "data",
+      source: "fixture",
+      title: "AAPL Quote",
+      asOf: "2026-12-22T12:00:00.000Z",
+      summary: "AAPL $225.75",
+      rawPayload: { price: 225.75 },
+    });
+    const draftPadding =
+      "本段用于验证多轮研究超时或达到工具上限时，已流式输出的阶段性分析草稿会绑定到当前失败轮次，而不会覆盖前序已完成轮次的会话顶层正式报告快照。".repeat(
+        4,
+      );
+    const turn1Markdown = `# Turn 1 正式研究报告\n\n基准结论 [${seed.evidenceId}]：已完成完整核验。`;
+    const turn2Draft = `# Turn 2 超时草稿\n\n核心观察 [${seed.evidenceId}]。${draftPadding}`;
+    const staleDraft = `# 过期残留草稿\n\n这段旧内容不应被拼接进来 [${seed.evidenceId}]。${draftPadding}`;
+    const turn3LatestDraft = `# Turn 3 工具上限草稿\n\n最新内容 [${seed.evidenceId}]。${draftPadding}`;
+
+    let scenario: "complete" | "timeout_draft" | "max_tool_calls_draft" = "complete";
+    let resolveHanging!: (result: AcpRunResult) => void;
+    let resolveTurn3DraftReady!: () => void;
+    const turn3DraftReady = new Promise<void>((resolve) => {
+      resolveTurn3DraftReady = resolve;
+    });
+    let activeManager!: RunManager;
+    const localMcp = new AnchorMcpHttpServer({
+      repository,
+      providers: {
+        yahooQuote: async (ticker) => ({
+          ticker,
+          marketTimeKnown: true,
+          marketSymbolKnown: true,
+          price: 225.75,
+          currency: "USD",
+          asOf: "2026-12-22T12:00:00.000Z",
+          sourceUrl: `https://finance.yahoo.com/quote/${ticker}`,
+        }),
+      },
+      onEvidenceRecorded: (record) => activeManager.handleEvidenceRecorded(record),
+      onToolCalled: (event) => activeManager.handleToolCalled(event),
+      onDataSourceError: (event) => activeManager.handleDataSourceError(event),
+    });
+    await localMcp.listen(0);
+
+    activeManager = new RunManager({
+      repository,
+      mcpServer: localMcp,
+      agentProfiles: createMockProfiles(),
+      onEvent: (event) => events.push(event),
+      createRunner: (options) => ({
+        run: async () => {
+          if (scenario === "complete") {
+            return {
+              acpSessionId: "turn-1-ok",
+              stopReason: "end_turn",
+              finalMessage: turn1Markdown,
+              stderr: "",
+              initializeResponse: { protocolVersion: 1 },
+              newSessionResponse: { sessionId: "turn-1-ok" },
+            };
+          }
+          if (scenario === "timeout_draft") {
+            options.callbacks?.onAgentDelta?.({
+              stream: "message",
+              text: `<anchor-final>${turn2Draft}</anchor-final>`,
+            });
+            return await new Promise<AcpRunResult>((resolve) => {
+              resolveHanging = resolve;
+            });
+          }
+          // Emit two <anchor-final> blocks to verify extractSalvagedDraft uses lastIndexOf
+          options.callbacks?.onAgentDelta?.({
+            stream: "message",
+            text: `<anchor-final>${staleDraft}</anchor-final><anchor-final>${turn3LatestDraft}`,
+          });
+          resolveTurn3DraftReady();
+          return await new Promise<AcpRunResult>((resolve) => {
+            resolveHanging = resolve;
+          });
+        },
+        terminate: async () => {
+          resolveHanging?.({
+            acpSessionId: "aborted",
+            stopReason: "cancelled",
+            finalMessage: "",
+            stderr: "",
+            initializeResponse: { protocolVersion: 1 },
+            newSessionResponse: { sessionId: "aborted" },
+          });
+        },
+      }),
+    });
+
+    const httpServer = new AnchorHttpWsServer({
+      repository,
+      credentialsStore: new CredentialsStore(path.join(tempDir, "credentials.json")),
+      mcpServer: localMcp,
+      runManager: activeManager,
+    });
+    await httpServer.listen(0);
+
+    try {
+      const fetchSessionDetail = async (id: string) => {
+        const authRes = await fetch(`${httpServer.getBaseUrl()}/auth/session`, {
+          method: "POST",
+          headers: { Origin: httpServer.getBaseUrl() },
+        });
+        expect(authRes.status).toBe(204);
+        const cookie = authRes.headers.get("set-cookie")?.split(";")[0] ?? "";
+        const detailRes = await fetch(`${httpServer.getBaseUrl()}/api/sessions/${id}`, {
+          headers: { Cookie: cookie },
+        });
+        expect(detailRes.status).toBe(200);
+        return (await detailRes.json()) as {
+          report: { markdown: string } | null;
+          turns: Array<{ id: string; status: string; report: { markdown: string } | null }>;
+        };
+      };
+
+      // Turn 1: COMPLETED
+      scenario = "complete";
+      const t1 = await activeManager.startRun(session.id, { prompt: "Turn 1", mode: "plan" }).done;
+      expect(t1.status).toBe("COMPLETED");
+
+      // Turn 2: timeout with salvaged draft
+      scenario = "timeout_draft";
+      const t2Handle = activeManager.startTurn(session.id, {
+        prompt: "Turn 2 timeout",
+        mode: "plan",
+        runTimeoutMs: 60,
+      });
+      const t2 = await t2Handle.done;
+      expect(t2.status).toBe("FAILED");
+      expect(t2.bundle?.markdown).toContain("Turn 2 超时草稿");
+
+      const afterT2 = await fetchSessionDetail(session.id);
+      expect(afterT2.report?.markdown).toBe(turn1Markdown);
+      const t2Persisted = afterT2.turns.find((t) => t.id === t2Handle.turnId);
+      expect(t2Persisted?.status).toBe("FAILED");
+      expect(t2Persisted?.report?.markdown).toContain("Turn 2 超时草稿");
+
+      // Turn 3: max_tool_calls abort with salvaged draft (and duplicate <anchor-final>)
+      scenario = "max_tool_calls_draft";
+      const t3Handle = activeManager.startTurn(session.id, {
+        prompt: "Turn 3 max tool calls",
+        mode: "plan",
+        maxToolCalls: 1,
+        runTimeoutMs: 5_000,
+      });
+      await turn3DraftReady;
+      activeManager.handleToolCalled({
+        runId: t3Handle.runId,
+        sessionId: session.id,
+        turnId: t3Handle.turnId,
+        toolName: "yahoo_quote",
+        callId: "call-limit-hit",
+        status: "failed",
+        errorCode: "TOOL_BUDGET_EXCEEDED",
+        error: "Tool call limit exceeded",
+      });
+      const t3 = await t3Handle.done;
+      expect(t3.status).toBe("FAILED");
+      expect(t3.errorCode).toBe("LOCAL_RUNTIME_ERROR");
+      expect(t3.bundle?.markdown).toContain("Turn 3 工具上限草稿");
+      expect(t3.bundle?.markdown).not.toContain("过期残留草稿");
+
+      const afterT3 = await fetchSessionDetail(session.id);
+      expect(afterT3.report?.markdown).toBe(turn1Markdown);
+      const t3Persisted = afterT3.turns.find((t) => t.id === t3Handle.turnId);
+      expect(t3Persisted?.status).toBe("FAILED");
+      expect(t3Persisted?.report?.markdown).toContain("Turn 3 工具上限草稿");
+      expect(t3Persisted?.report?.markdown).not.toContain("过期残留草稿");
+
+      // Separate session with NO completed turn falls back to the salvaged draft snapshot
+      const noCompleteSession = repository.createSession({
+        title: "No Completed Turn Fallback",
+        preferredAgent: "agy",
+      });
+      scenario = "timeout_draft";
+      const onlyTurn = await activeManager.startRun(noCompleteSession.id, {
+        prompt: "Only turn times out",
+        mode: "plan",
+        runTimeoutMs: 60,
+      }).done;
+      expect(onlyTurn.status).toBe("FAILED");
+      const fallbackDetail = await fetchSessionDetail(noCompleteSession.id);
+      expect(fallbackDetail.report?.markdown).toContain("Turn 2 超时草稿");
+    } finally {
+      await httpServer.close();
+      await activeManager.shutdown();
+      await localMcp.close();
+    }
+  });
+
+  it("P4-T1.1: batches high-frequency agent.delta chunks by window and byte threshold with exact text fidelity", async () => {
+    const session = repository.createSession({
+      title: "Delta Batching Aggregation",
+      preferredAgent: "agy",
+    });
+    const batchEvents: WorkbenchEvent[] = [];
+    const chunks = Array.from({ length: 10 }, (_, i) => `chunk-${i + 1} `);
+    const oversizedChunk = "x".repeat(DELTA_BATCH_MAX_BYTES);
+
+    let finishRun!: (result: AcpRunResult) => void;
+    let emitDelta!: (delta: { stream: "message" | "thought"; text: string }) => void;
+
+    const manager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      deltaBatchFlushMs: DELTA_BATCH_FLUSH_MS,
+      onEvent: (event) => batchEvents.push(event),
+      createRunner: (options) => ({
+        run: async () => {
+          emitDelta = (delta) => options.callbacks?.onAgentDelta?.(delta);
+          return await new Promise<AcpRunResult>((resolve) => {
+            finishRun = resolve;
+          });
+        },
+        terminate: async () => {},
+      }),
+    });
+
+    try {
+      const handle = manager.startRun(session.id, { prompt: "Batch deltas", mode: "plan" });
+
+      // Empty text delta should be ignored without scheduling or emitting
+      emitDelta({ stream: "message", text: "" });
+      expect(batchEvents.filter((e) => e.type === "agent.delta")).toHaveLength(0);
+
+      // Push 10 rapid chunks on the same stream — buffered until 40ms timer fires
+      for (const chunk of chunks) {
+        emitDelta({ stream: "message", text: chunk });
+      }
+      expect(batchEvents.filter((e) => e.type === "agent.delta")).toHaveLength(0);
+
+      // Wait for the 40ms batch window to flush
+      await new Promise((resolve) => setTimeout(resolve, DELTA_BATCH_FLUSH_MS + 30));
+
+      const afterWindow = batchEvents.filter((e) => e.type === "agent.delta");
+      expect(afterWindow).toHaveLength(1);
+      expect(afterWindow[0]?.type === "agent.delta" ? afterWindow[0].text : "").toBe(
+        chunks.join(""),
+      );
+
+      // Exceeding 2048 bytes flushes synchronously without waiting for the timer
+      emitDelta({ stream: "message", text: oversizedChunk });
+      const afterOversized = batchEvents.filter((e) => e.type === "agent.delta");
+      expect(afterOversized).toHaveLength(2);
+      expect(afterOversized[1]?.type === "agent.delta" ? afterOversized[1].text : "").toBe(
+        oversizedChunk,
+      );
+
+      // Finalize run with a trailing buffered delta that must flush before run.completed
+      emitDelta({ stream: "message", text: "tail-segment" });
+      finishRun({
+        acpSessionId: "batch-ok",
+        stopReason: "end_turn",
+        finalMessage: "# Batched Plan\n\nAll chunks delivered.",
+        stderr: "",
+        initializeResponse: { protocolVersion: 1 },
+        newSessionResponse: { sessionId: "batch-ok" },
+      });
+      const result = await handle.done;
+      expect(result.status).toBe("COMPLETED");
+
+      const allDeltas = batchEvents.filter(
+        (e): e is Extract<WorkbenchEvent, { type: "agent.delta" }> => e.type === "agent.delta",
+      );
+      expect(allDeltas).toHaveLength(3);
+      expect(allDeltas.map((d) => d.text).join("")).toBe(
+        `${chunks.join("")}${oversizedChunk}tail-segment`,
+      );
+
+      // Verify persisted SQLite event log matches emitted batches 1:1
+      const persistedDeltas = repository
+        .listEventsAfter(session.id)
+        .filter((e) => e.type === "agent.delta");
+      expect(persistedDeltas).toEqual(allDeltas);
+
+      // Wait past another flush window to ensure no dangling timers fire after completion
+      const countAtDone = batchEvents.length;
+      await new Promise((resolve) => setTimeout(resolve, DELTA_BATCH_FLUSH_MS + 30));
+      expect(batchEvents.length).toBe(countAtDone);
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  it("P4-T1.1: flushes pending delta synchronously on stream switch, non-delta events, and immediate-mode (0ms)", async () => {
+    const session = repository.createSession({
+      title: "Delta Ordering Guard",
+      preferredAgent: "agy",
+    });
+    const orderedEvents: WorkbenchEvent[] = [];
+    let finishRun!: (result: AcpRunResult) => void;
+    let emitDelta!: (delta: { stream: "message" | "thought"; text: string }) => void;
+
+    const manager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      deltaBatchFlushMs: 5_000,
+      onEvent: (event) => orderedEvents.push(event),
+      createRunner: (options) => ({
+        run: async () => {
+          emitDelta = (delta) => options.callbacks?.onAgentDelta?.(delta);
+          return await new Promise<AcpRunResult>((resolve) => {
+            finishRun = resolve;
+          });
+        },
+        terminate: async () => {},
+      }),
+    });
+
+    try {
+      const handle = manager.startRun(session.id, { prompt: "Check ordering", mode: "plan" });
+
+      // 1. Buffer thought chunks, then switch to message -> thought must flush immediately
+      emitDelta({ stream: "thought", text: "step-1 " });
+      emitDelta({ stream: "thought", text: "step-2" });
+      expect(orderedEvents.filter((e) => e.type === "agent.delta")).toHaveLength(0);
+
+      emitDelta({ stream: "message", text: "draft-part-1" });
+      const afterSwitch = orderedEvents.filter(
+        (e): e is Extract<WorkbenchEvent, { type: "agent.delta" }> => e.type === "agent.delta",
+      );
+      expect(afterSwitch).toHaveLength(1);
+      expect(afterSwitch[0]?.stream).toBe("thought");
+      expect(afterSwitch[0]?.text).toBe("step-1 step-2");
+
+      // 2. Emit tool.called -> pending message delta must flush strictly BEFORE tool.called
+      manager.handleToolCalled({
+        runId: handle.runId,
+        sessionId: session.id,
+        turnId: handle.turnId,
+        toolName: "yahoo_quote",
+        callId: "call-order-1",
+        status: "started",
+      });
+
+      const relevant = orderedEvents.filter(
+        (e) => e.type === "agent.delta" || e.type === "tool.called",
+      );
+      expect(relevant.map((e) => e.type)).toEqual(["agent.delta", "agent.delta", "tool.called"]);
+      expect(relevant[1]?.type === "agent.delta" ? relevant[1].text : "").toBe("draft-part-1");
+
+      // 3. Buffer another message delta and finish -> must flush strictly BEFORE session.state(COMPLETED) & run.completed
+      emitDelta({ stream: "message", text: "draft-part-2" });
+      finishRun({
+        acpSessionId: "order-ok",
+        stopReason: "end_turn",
+        finalMessage: "# Ordered Plan\n\nComplete.",
+        stderr: "",
+        initializeResponse: { protocolVersion: 1 },
+        newSessionResponse: { sessionId: "order-ok" },
+      });
+      const result = await handle.done;
+      expect(result.status).toBe("COMPLETED");
+
+      const tailTypes = orderedEvents.slice(-3).map((e) => e.type);
+      expect(tailTypes).toEqual(["agent.delta", "session.state", "run.completed"]);
+      const lastDelta = orderedEvents.at(-3);
+      expect(lastDelta?.type === "agent.delta" ? lastDelta.text : "").toBe("draft-part-2");
+
+      // Verify deltaBatchFlushMs: 0 flushes synchronously on every chunk
+      const immediateEvents: WorkbenchEvent[] = [];
+      const immediateManager = new RunManager({
+        repository,
+        mcpServer,
+        agentProfiles: createMockProfiles(),
+        deltaBatchFlushMs: 0,
+        onEvent: (event) => immediateEvents.push(event),
+        createRunner: (options) => ({
+          run: async () => {
+            options.callbacks?.onAgentDelta?.({ stream: "message", text: "a" });
+            options.callbacks?.onAgentDelta?.({ stream: "message", text: "b" });
+            return {
+              acpSessionId: "imm-ok",
+              stopReason: "end_turn",
+              finalMessage: "# Immediate Plan\n\nDone.",
+              stderr: "",
+              initializeResponse: { protocolVersion: 1 },
+              newSessionResponse: { sessionId: "imm-ok" },
+            };
+          },
+          terminate: async () => {},
+        }),
+      });
+      try {
+        const immSession = repository.createSession({
+          title: "Immediate Delta Flush",
+          preferredAgent: "agy",
+        });
+        const immRes = await immediateManager.startRun(immSession.id, {
+          prompt: "Immediate",
+          mode: "plan",
+        }).done;
+        expect(immRes.status).toBe("COMPLETED");
+        const immDeltas = immediateEvents.filter(
+          (e): e is Extract<WorkbenchEvent, { type: "agent.delta" }> => e.type === "agent.delta",
+        );
+        expect(immDeltas.map((d) => d.text)).toEqual(["a", "b"]);
+      } finally {
+        await immediateManager.shutdown();
+      }
+    } finally {
+      await manager.shutdown();
+    }
+  });
 });

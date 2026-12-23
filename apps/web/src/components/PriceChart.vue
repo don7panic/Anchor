@@ -8,11 +8,11 @@ import {
   selectPriceWindow,
 } from "@/utils/price-history";
 import {
+  AreaSeries,
   ColorType,
   CrosshairMode,
   type IChartApi,
   type ISeriesApi,
-  LineSeries,
   type MouseEventParams,
   createChart,
 } from "lightweight-charts";
@@ -58,26 +58,53 @@ const periodCoverage = computed(() => {
   };
 });
 let chart: IChartApi | undefined;
-let series: ISeriesApi<"Line"> | undefined;
+let series: ISeriesApi<"Area"> | undefined;
+
+function semanticSeriesColors() {
+  const dark = isDark.value;
+  const pct = periodReturnPct.value;
+  if (pct !== null && pct !== 0) {
+    const isBull = pct > 0;
+    const isRed = isBull ? redUp.value : !redUp.value;
+    if (isRed) {
+      return dark
+        ? { line: "#f87171", top: "rgba(248, 113, 113, 0.24)", bottom: "rgba(248, 113, 113, 0.01)" }
+        : { line: "#dc2626", top: "rgba(220, 38, 38, 0.16)", bottom: "rgba(220, 38, 38, 0.01)" };
+    }
+    return dark
+      ? { line: "#34d399", top: "rgba(52, 211, 153, 0.24)", bottom: "rgba(52, 211, 153, 0.01)" }
+      : { line: "#059669", top: "rgba(5, 150, 105, 0.16)", bottom: "rgba(5, 150, 105, 0.01)" };
+  }
+  return dark
+    ? { line: "#31cfc1", top: "rgba(49, 207, 193, 0.22)", bottom: "rgba(49, 207, 193, 0.01)" }
+    : { line: "#11746d", top: "rgba(17, 116, 109, 0.14)", bottom: "rgba(17, 116, 109, 0.01)" };
+}
 
 function applyTheme() {
   const dark = isDark.value;
-  const border = dark ? "#232a35" : "#e5e7eb";
+  const border = dark ? "#232a35" : "#eef0f3";
+  const colors = semanticSeriesColors();
   chart?.applyOptions({
     layout: {
       background: { type: ColorType.Solid, color: dark ? "#161b22" : "#ffffff" },
-      textColor: dark ? "#9ca3af" : "#526071",
+      textColor: dark ? "#9ca3af" : "#64748b",
+      attributionLogo: false,
     },
     grid: { vertLines: { color: "transparent" }, horzLines: { color: border } },
-    rightPriceScale: { borderColor: border },
+    rightPriceScale: { borderColor: "transparent" },
     timeScale: { borderColor: border },
     crosshair: {
       mode: CrosshairMode.Normal,
-      vertLine: { color: dark ? "#4b5563" : "#94a3b8" },
-      horzLine: { color: dark ? "#4b5563" : "#94a3b8" },
+      vertLine: { color: dark ? "#4b5563" : "#cbd5e1", style: 3 },
+      horzLine: { color: dark ? "#4b5563" : "#cbd5e1", style: 3 },
     },
   });
-  series?.applyOptions({ color: dark ? "#31cfc1" : "#11746d" });
+  series?.applyOptions({
+    lineColor: colors.line,
+    topColor: colors.top,
+    bottomColor: colors.bottom,
+    lineWidth: 2,
+  });
 }
 function updateData() {
   hovered.value = null;
@@ -93,6 +120,7 @@ function updateData() {
     },
   });
   series?.setData(visible.value.points.map((point) => ({ time: point.date, value: point.close })));
+  applyTheme();
   chart?.timeScale().fitContent();
 }
 function onCrosshair(event: MouseEventParams) {
@@ -113,10 +141,11 @@ onMounted(() => {
   if (!container.value) return;
   chart = createChart(container.value, {
     autoSize: true,
-    height: props.compact ? 110 : 220,
+    height: props.compact ? 196 : 240,
+    layout: { attributionLogo: false },
     localization: { priceFormatter: (price: number) => formatPrice(price, props.currency) },
   });
-  series = chart.addSeries(LineSeries, { lineWidth: 2, priceLineVisible: false });
+  series = chart.addSeries(AreaSeries, { lineWidth: 2, priceLineVisible: false });
   chart.subscribeCrosshairMove(onCrosshair);
   applyTheme();
   updateData();
@@ -175,10 +204,10 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
-    <div class="relative" :class="compact ? 'mt-1' : 'mt-3'">
-      <div ref="container" class="w-full" :class="compact ? 'h-[110px]' : 'h-[220px]'" aria-label="历史收盘价走势图" />
+    <div class="relative" :class="compact ? 'mt-2' : 'mt-3'">
+      <div ref="container" class="w-full" :class="compact ? 'h-[196px]' : 'h-[240px]'" aria-label="历史收盘价走势图" />
       <p v-if="visible.points.length === 0" class="absolute inset-0 grid place-items-center bg-card text-sm text-muted-foreground">暂无可用行情数据</p>
     </div>
-    <p v-if="visible.points.length > 0" class="mt-2 text-xs text-muted-foreground" data-testid="price-chart-coverage">{{ visible.points[0]?.date }} — {{ visible.points.at(-1)?.date }} · {{ visible.points.length }} 个观测日<span v-if="visible.partial"> · {{ selectedPeriod }} 历史覆盖不确定（仅展示已有数据）</span></p>
+    <p v-if="visible.points.length > 0" class="mt-2 text-[11px] text-muted-foreground tabular-nums" data-testid="price-chart-coverage">{{ visible.points[0]?.date }} — {{ visible.points.at(-1)?.date }} · {{ visible.points.length }} 个观测日<span v-if="visible.partial"> · 仅展示当前区间已有数据<span class="sr-only"> {{ selectedPeriod }} 历史覆盖不确定</span></span></p>
   </section>
 </template>

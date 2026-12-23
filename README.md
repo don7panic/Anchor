@@ -1,6 +1,6 @@
 # Anchor
 
-**Anchor** 是一个独立开源的本地单用户金融研究 Web 工作台。它作为 **ACP（Agent Client Protocol）Client** 驱动本机已登录的 Coding Agent（如 `agy`、`codex`），复用用户已有订阅套餐算力，并通过本地单实例 **MCP（Model Context Protocol）服务端与只读薄透传代理**提供内置免费数据源（Yahoo Finance、SEC EDGAR）、确定性量化计算工具与 SQLite 证据溯源账本（`EvidenceStore`）。
+**Anchor** 是一个独立开源的本地单用户金融研究 Web 工作台。它作为 **ACP（Agent Client Protocol）Client** 驱动本机已登录的 Coding Agent（如 `agy`、`codex`），复用用户已有订阅套餐算力，并通过本地单实例 **MCP（Model Context Protocol）服务端与只读薄透传代理**提供 Yahoo Finance、Longbridge、公开宏观与 Polymarket 等当前已接入的数据能力、确定性量化计算工具与 SQLite 证据溯源账本（`EvidenceStore`）。SEC EDGAR 已从运行时代码移除，Longbridge 承担财报和披露能力的主替代来源。
 
 ## 前置要求
 
@@ -65,3 +65,10 @@ pnpm start
 ## License
 
 Apache-2.0
+## 当前进度基线
+
+当前 `main` 已完成 Phase 3 的稳定性、缓存、流式报告和设置体验改动。Yahoo 行情与公司研究、Longbridge 财报和披露入口、公开宏观、Polymarket 预测市场、四类 specialist、证据账本、共享预算、受限终局恢复、计划关联与有界历史召回已接入。
+
+SEC EDGAR 已从运行时代码和运行时工具目录移除。Longbridge 是财报、披露和财务报表链路的主替代来源。BLS、Treasury 的公开宏观入口按真实取数结果写入数据缺口，Polymarket 没有可读开放市场时保留 `data_gap`。Longbridge 真实账户、真实 ACP 研究闭环和 Tauric 专有 `tauric_view` 仍未验收或实现。
+
+当前优先级缺口包括 `ask_user` 运行时闭环、结构化 `plan.updated`、用户记忆与投资判断、SPY 五交易日结算、跨会话 recall 与 Lessons、16 Skills 真实 ACP 验收，以及 Longbridge 真实账户验收。澄清功能的共享契约、SQLite 存储、REST 入口和事件契约已完成，运行时接入与前端交互仍在进行。

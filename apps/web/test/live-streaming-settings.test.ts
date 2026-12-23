@@ -1,0 +1,1115 @@
+// @vitest-environment happy-dom
+import type {
+  EvidenceRecord,
+  ModelCatalog,
+  ReportBundle,
+  SessionTurn,
+  WorkbenchEvent,
+} from "@anchor/shared";
+import { WORKBENCH_SCHEMA_VERSION } from "@anchor/shared";
+import { mount } from "@vue/test-utils";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { nextTick, watch } from "vue";
+import App from "../src/App.vue";
+import ConversationTurn from "../src/components/ConversationTurn.vue";
+import DeepResearchProgress from "../src/components/DeepResearchProgress.vue";
+import ReportReader from "../src/components/ReportReader.vue";
+import ReportReferences, {
+  localizeEvidenceTitle,
+  localizeSourceName,
+} from "../src/components/ReportReferences.vue";
+import StageTimeline from "../src/components/StageTimeline.vue";
+import {
+  type BridgeWebSocket,
+  type TurnStreamState,
+  type WebSocketConstructor,
+  createBridgeClient,
+  extractLiveStreamingMarkdown,
+  isFinalizingOverview,
+  resetBridgeClient,
+  useBridgeClient,
+} from "../src/composables/useBridgeClient.js";
+
+function makeTurn(overrides: Partial<SessionTurn> = {}): SessionTurn {
+  return {
+    id: "turn_stream_1",
+    sessionId: "sess_stream_1",
+    turnIndex: 1,
+    prompt: "分析 NVDA 估值与风险",
+    mode: "auto",
+    agentId: "agy",
+    skillId: "full-analysis",
+    status: "RUNNING",
+    report: null,
+    createdAt: "2026-12-22T10:00:00Z",
+    completedAt: null,
+    ...overrides,
+  };
+}
+
+function makeStream(overrides: Partial<TurnStreamState> = {}): TurnStreamState {
+  return {
+    rawTrace: "",
+    thoughtTrace: "",
+    toolCalls: [],
+    deniedTools: [],
+    specialistRuns: [],
+    runError: null,
+    ...overrides,
+  };
+}
+
+function makeToolEvents(): WorkbenchEvent[] {
+  return [
+    {
+      seq: 1,
+      sessionId: "sess_stream_1",
+      turnId: "turn_stream_1",
+      timestamp: "2026-12-22T10:00:01Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "tool.called",
+      callId: "call_1",
+      toolName: "yahoo_quote",
+      status: "succeeded",
+    },
+  ];
+}
+
+describe("Live streaming markdown & zero-spinner agy settings", () => {
+  const mountedWrappers: Array<{ unmount: () => void }> = [];
+
+  afterEach(() => {
+    while (mountedWrappers.length > 0) {
+      mountedWrappers.pop()?.unmount();
+    }
+    resetBridgeClient();
+    document.body.innerHTML = "";
+    vi.restoreAllMocks();
+  });
+
+  it("renders sanitized live streaming Markdown, hides skeleton, and auto-collapses process panel while RUNNING", async () => {
+    const rawTrace = [
+      "<anchor-final>",
+      "## 核心结论",
+      "营收同比稳健增长。",
+      '[安全链接](https://example.com/report) [危险链接](javascript:alert(1)) <script>alert("xss")</script>',
+      "</anchor-final>",
+      '<anchor-overview>{"version":1,"verdict":{"summary":"tail',
+    ].join("\n");
+
+    const wrapper = mount(ConversationTurn, {
+      props: {
+        turn: makeTurn({ status: "RUNNING" }),
+        stream: makeStream({ rawTrace }),
+        events: makeToolEvents(),
+      },
+    });
+    mountedWrappers.push(wrapper);
+    await nextTick();
+
+    const liveStream = wrapper.find('[data-testid="turn-live-stream"]');
+    expect(liveStream.exists()).toBe(true);
+    expect(liveStream.text()).toContain("正在实时撰写…");
+    expect(liveStream.text()).toContain("核心结论");
+    expect(liveStream.text()).toContain("营收同比稳健增长");
+    expect(liveStream.text()).not.toContain("<anchor-final>");
+    expect(liveStream.text()).not.toContain("<anchor-overview>");
+    expect(liveStream.text()).not.toContain('alert("xss")');
+    expect(liveStream.find("script").exists()).toBe(false);
+    expect(liveStream.find('a[href^="javascript:"]').exists()).toBe(false);
+    expect(liveStream.findAll("a[href]").map((a) => a.attributes("href"))).toEqual([
+      "https://example.com/report",
+    ]);
+
+    expect(wrapper.find('[data-testid="turn-live-skeleton"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="turn-process-body"]').exists()).toBe(false);
+
+    // User can still expand process details manually, while skeleton remains hidden.
+    await wrapper.get('[data-testid="turn-process-toggle"]').trigger("click");
+    await nextTick();
+    expect(wrapper.find('[data-testid="turn-process-body"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="turn-live-skeleton"]').exists()).toBe(false);
+  });
+
+  it("shows skeleton while RUNNING with empty rawTrace and transitions smoothly once text arrives", async () => {
+    const wrapper = mount(ConversationTurn, {
+      props: {
+        turn: makeTurn({ status: "RUNNING" }),
+        stream: makeStream({ rawTrace: "   " }),
+        events: makeToolEvents(),
+      },
+    });
+    mountedWrappers.push(wrapper);
+    await nextTick();
+
+    expect(wrapper.find('[data-testid="turn-live-skeleton"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="turn-process-body"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="turn-live-stream"]').exists()).toBe(false);
+
+    await wrapper.setProps({
+      stream: makeStream({
+        rawTrace: '## 实时洞察\n已收到首批分析文本。\n```json\n{"partial":true',
+      }),
+    });
+    await nextTick();
+
+    expect(wrapper.find('[data-testid="turn-live-stream"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="turn-live-stream"]').text()).toContain("已收到首批分析文本");
+    expect(wrapper.find('[data-testid="turn-live-stream"]').text()).not.toContain('"partial"');
+    expect(wrapper.find('[data-testid="turn-live-skeleton"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="turn-process-body"]').exists()).toBe(false);
+  });
+
+  it("preserves partial streamed Markdown on FAILED, INTERRUPTED, and PAUSED_QUOTA without report", async () => {
+    for (const status of ["FAILED", "INTERRUPTED", "PAUSED_QUOTA"] as const) {
+      const wrapper = mount(ConversationTurn, {
+        props: {
+          turn: makeTurn({ status, report: null }),
+          stream: makeStream({
+            rawTrace:
+              '## 中断前分析\n已完成收入拆解。<img src=x onerror="alert(1)"><script>bad()</script>',
+          }),
+          events: makeToolEvents(),
+        },
+      });
+      mountedWrappers.push(wrapper);
+      await nextTick();
+
+      const partial = wrapper.find('[data-testid="turn-partial-stream"]');
+      expect(partial.exists()).toBe(true);
+      expect(partial.text()).toContain("已保留中断前生成的分析内容");
+      expect(partial.text()).toContain("中断前分析");
+      expect(partial.text()).toContain("已完成收入拆解");
+      expect(partial.find("script, [onerror]").exists()).toBe(false);
+      expect(wrapper.find('[data-testid="turn-live-stream"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="turn-live-skeleton"]').exists()).toBe(false);
+    }
+  });
+
+  it("passes forceRefresh in probeCatalog only when explicitly true", async () => {
+    class StubSocket implements BridgeWebSocket {
+      readyState = 1;
+      send(): void {}
+      close(): void {}
+    }
+
+    const bodies: Array<Record<string, unknown>> = [];
+    const sampleCatalog: ModelCatalog = {
+      model: {
+        id: "model",
+        category: "model",
+        currentValue: "gemini-2.5-pro",
+        options: [{ value: "gemini-2.5-pro", name: "Gemini 2.5 Pro" }],
+      },
+    };
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/auth/session") return new Response(null, { status: 204 });
+      if (url.endsWith("/api/model-catalog")) {
+        bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(JSON.stringify(sampleCatalog), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    const client = useBridgeClient({
+      fetchImpl,
+      WebSocketImpl: StubSocket as unknown as WebSocketConstructor,
+      autoReconnect: false,
+    });
+
+    await client.probeCatalog("gemini-2.5-pro", "agy");
+    await client.probeCatalog("gemini-2.5-pro", "agy", false);
+    await client.probeCatalog("gemini-2.5-pro", "agy", true);
+
+    expect(bodies).toEqual([
+      { agentId: "agy", modelId: "gemini-2.5-pro" },
+      { agentId: "agy", modelId: "gemini-2.5-pro" },
+      { agentId: "agy", modelId: "gemini-2.5-pro", forceRefresh: true },
+    ]);
+  });
+
+  it("caches agy catalog across settings visits without spinner and keeps catalog visible on explicit refresh", async () => {
+    class StubSocket implements BridgeWebSocket {
+      readyState = 1;
+      send(): void {}
+      close(): void {}
+    }
+
+    const agyCatalog: ModelCatalog = {
+      model: {
+        id: "model",
+        category: "model",
+        currentValue: "gemini-2.5-pro",
+        options: [
+          { value: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+          { value: "claude-sonnet-4", name: "Claude Sonnet 4" },
+        ],
+      },
+      effort: {
+        id: "effort",
+        category: "thought_level",
+        currentValue: "medium",
+        options: [{ value: "medium", name: "Medium" }],
+      },
+    };
+    const codexCatalog: ModelCatalog = {
+      model: {
+        id: "model",
+        category: "model",
+        currentValue: "dim-oauth/gpt-6.2-sol",
+        options: [{ value: "dim-oauth/gpt-6.2-sol", name: "GPT-6.2 Sol" }],
+      },
+      effort: {
+        id: "effort",
+        category: "thought_level",
+        currentValue: "medium",
+        options: [{ value: "medium", name: "Medium" }],
+      },
+    };
+
+    const catalogCalls: Array<{ agentId?: string; modelId?: string; forceRefresh?: boolean }> = [];
+    let resolveDeferredAgyRefresh: ((catalog: ModelCatalog) => void) | null = null;
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/auth/session") return new Response(null, { status: 204 });
+      const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+
+      if (url.endsWith("/api/preflight")) {
+        return json({
+          preference: { agentId: "codex", modelId: "dim-oauth/gpt-6.2-sol", effortId: "medium" },
+          agents: [
+            { id: "codex", name: "Codex", command: "codex-acp", available: true, enabled: true },
+            { id: "agy", name: "Antigravity", command: "agy", available: true, enabled: true },
+          ],
+          datasources: { yahoo: true, longport: { configured: false } },
+        });
+      }
+      if (url.endsWith("/api/model-catalog")) {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+          agentId?: string;
+          modelId?: string;
+          forceRefresh?: boolean;
+        };
+        catalogCalls.push(parsed);
+        if (parsed.agentId === "agy") {
+          if (parsed.forceRefresh) {
+            const refreshed = await new Promise<ModelCatalog>((resolve) => {
+              resolveDeferredAgyRefresh = resolve;
+            });
+            return json(refreshed);
+          }
+          return json(agyCatalog);
+        }
+        return json(codexCatalog);
+      }
+      if (url.endsWith("/api/datasources")) {
+        return json({
+          yahoo: { enabled: true },
+          longport: { enabled: false, configured: false, masked: "" },
+        });
+      }
+      if (url.endsWith("/api/mcp/discover")) return json({ candidates: [] });
+      if (url.endsWith("/api/skills")) return json({ skills: [] });
+      if (url.endsWith("/api/sessions")) return json({ sessions: [] });
+      if (url.endsWith("/api/research-preference"))
+        return json(JSON.parse(String(init?.body ?? "{}")));
+      return json({});
+    });
+
+    const client = useBridgeClient({
+      fetchImpl,
+      WebSocketImpl: StubSocket as unknown as WebSocketConstructor,
+      autoReconnect: false,
+    });
+    const wrapper = mount(App, { attachTo: document.body });
+    mountedWrappers.push(wrapper);
+
+    await vi.waitFor(() => expect(client.preflight.value).not.toBeNull());
+    await vi.waitFor(() =>
+      expect(catalogCalls.some((call) => call.agentId === "codex")).toBe(true),
+    );
+    expect(catalogCalls.filter((call) => call.agentId === "agy")).toHaveLength(0);
+
+    // First entry into Settings -> acp tab probes agy once (no forceRefresh, no duplicate probe).
+    await wrapper.get('[data-testid="open-onboarding-btn"]').trigger("click");
+    await vi.waitFor(() =>
+      expect(catalogCalls.filter((call) => call.agentId === "agy")).toHaveLength(1),
+    );
+    const agySection = () => wrapper.get('[data-testid="agy-agent-model-config"]');
+    await vi.waitFor(() =>
+      expect(
+        agySection().get('[data-testid="research-model-select"]').attributes("data-value"),
+      ).toBe("gemini-2.5-pro"),
+    );
+    expect(catalogCalls.filter((call) => call.agentId === "agy")[0]).toEqual({
+      agentId: "agy",
+    });
+
+    // Switch to mcp tab and back to acp tab -> zero additional agy probes, no spinner.
+    await wrapper.get('[data-testid="settings-tab-mcp"]').trigger("click");
+    await nextTick();
+    await wrapper.get('[data-testid="settings-tab-acp"]').trigger("click");
+    await nextTick();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(catalogCalls.filter((call) => call.agentId === "agy")).toHaveLength(1);
+    expect(agySection().text()).not.toContain("刷新中…");
+
+    // Close settings and re-open settings -> still zero additional agy probes, 0ms instant open.
+    await wrapper.get('[data-testid="onboarding-continue-btn"]').trigger("click");
+    await nextTick();
+    await wrapper.get('[data-testid="open-onboarding-btn"]').trigger("click");
+    await nextTick();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(catalogCalls.filter((call) => call.agentId === "agy")).toHaveLength(1);
+    expect(agySection().get('[data-testid="research-model-select"]').attributes("data-value")).toBe(
+      "gemini-2.5-pro",
+    );
+
+    // Explicit refresh sends forceRefresh: true and keeps existing catalog visible while in-flight.
+    await agySection().get("button:not([role='combobox'])").trigger("click");
+    await vi.waitFor(() =>
+      expect(catalogCalls.filter((call) => call.agentId === "agy")).toHaveLength(2),
+    );
+    expect(catalogCalls.filter((call) => call.agentId === "agy")[1]).toEqual({
+      agentId: "agy",
+      modelId: "gemini-2.5-pro",
+      forceRefresh: true,
+    });
+    expect(
+      agySection().get<HTMLButtonElement>('[data-testid="research-model-select"]').element.disabled,
+    ).toBe(false);
+    expect(agySection().get('[data-testid="research-model-select"]').attributes("data-value")).toBe(
+      "gemini-2.5-pro",
+    );
+
+    resolveDeferredAgyRefresh?.(agyCatalog);
+    await vi.waitFor(() => expect(agySection().text()).not.toContain("刷新中…"));
+  });
+
+  it("avoids duplicate secondary probe when effort is present and only re-probes when effort is missing", async () => {
+    class StubSocket implements BridgeWebSocket {
+      readyState = 1;
+      send(): void {}
+      close(): void {}
+    }
+
+    const catalogCalls: Array<{ agentId?: string; modelId?: string }> = [];
+    let includeEffort = true;
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/auth/session") return new Response(null, { status: 204 });
+      const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+
+      if (url.endsWith("/api/preflight")) {
+        return json({
+          preference: { agentId: "codex", modelId: "model-b", effortId: "medium" },
+          agents: [{ id: "codex", name: "Codex", command: "codex-acp", available: true }],
+          datasources: { yahoo: true, longport: { configured: false } },
+        });
+      }
+      if (url.endsWith("/api/model-catalog")) {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+          agentId?: string;
+          modelId?: string;
+        };
+        catalogCalls.push(parsed);
+        const currentValue = includeEffort ? "model-a" : (parsed.modelId ?? "model-a");
+        return json({
+          model: {
+            id: "model",
+            category: "model",
+            currentValue,
+            options: [
+              { value: "model-a", name: "Model A" },
+              { value: "model-b", name: "Model B" },
+            ],
+          },
+          ...(includeEffort || catalogCalls.length > 1
+            ? {
+                effort: {
+                  id: "effort",
+                  category: "thought_level",
+                  currentValue: "medium",
+                  options: [{ value: "medium", name: "Medium" }],
+                },
+              }
+            : {}),
+        });
+      }
+      if (url.endsWith("/api/skills")) return json({ skills: [] });
+      if (url.endsWith("/api/sessions")) return json({ sessions: [] });
+      if (url.endsWith("/api/research-preference"))
+        return json(JSON.parse(String(init?.body ?? "{}")));
+      return json({});
+    });
+
+    const client = useBridgeClient({
+      fetchImpl,
+      WebSocketImpl: StubSocket as unknown as WebSocketConstructor,
+      autoReconnect: false,
+    });
+    const wrapper = mount(App);
+    mountedWrappers.push(wrapper);
+
+    await vi.waitFor(() => expect(client.preflight.value).not.toBeNull());
+    await new Promise((r) => setTimeout(r, 20));
+    // Initial probe passes saved modelId ("model-b"); even though currentValue was "model-a",
+    // effort is already present so no duplicate secondary probe is triggered, and submit stays enabled.
+    expect(catalogCalls).toEqual([{ agentId: "codex", modelId: "model-b" }]);
+    await wrapper.get('[data-testid="research-prompt-input"]').setValue("分析 AAPL 估值");
+    await vi.waitFor(() =>
+      expect(
+        wrapper.get<HTMLButtonElement>('[data-testid="start-research-btn"]').element.disabled,
+      ).toBe(false),
+    );
+
+    // Now test when effort is missing and currentValue !== modelId: secondary probe is triggered.
+    wrapper.unmount();
+    mountedWrappers.pop();
+    resetBridgeClient();
+    catalogCalls.length = 0;
+    includeEffort = false;
+
+    const client2 = useBridgeClient({
+      fetchImpl: vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/auth/session") return new Response(null, { status: 204 });
+        const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+        if (url.endsWith("/api/preflight")) {
+          return json({
+            preference: { agentId: "codex", modelId: "model-b", effortId: "medium" },
+            agents: [{ id: "codex", name: "Codex", command: "codex-acp", available: true }],
+            datasources: { yahoo: true, longport: { configured: false } },
+          });
+        }
+        if (url.endsWith("/api/model-catalog")) {
+          const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+            agentId?: string;
+            modelId?: string;
+          };
+          catalogCalls.push(parsed);
+          const isSecond = catalogCalls.length > 1;
+          return json({
+            model: {
+              id: "model",
+              category: "model",
+              currentValue: isSecond ? "model-b" : "model-a",
+              options: [
+                { value: "model-a", name: "Model A" },
+                { value: "model-b", name: "Model B" },
+              ],
+            },
+            ...(isSecond
+              ? {
+                  effort: {
+                    id: "effort",
+                    category: "thought_level",
+                    currentValue: "medium",
+                    options: [{ value: "medium", name: "Medium" }],
+                  },
+                }
+              : {}),
+          });
+        }
+        if (url.endsWith("/api/skills")) return json({ skills: [] });
+        if (url.endsWith("/api/sessions")) return json({ sessions: [] });
+        if (url.endsWith("/api/research-preference"))
+          return json(JSON.parse(String(init?.body ?? "{}")));
+        return json({});
+      }),
+      WebSocketImpl: StubSocket as unknown as WebSocketConstructor,
+      autoReconnect: false,
+    });
+    const wrapper2 = mount(App);
+    mountedWrappers.push(wrapper2);
+
+    await vi.waitFor(() => expect(client2.preflight.value).not.toBeNull());
+    await vi.waitFor(() => expect(catalogCalls).toHaveLength(2));
+    expect(catalogCalls).toEqual([
+      { agentId: "codex", modelId: "model-b" },
+      { agentId: "codex", modelId: "model-b" },
+    ]);
+  });
+
+  it("falls back to probing without retired modelId when initial saved-model probe fails", async () => {
+    class StubSocket implements BridgeWebSocket {
+      readyState = 1;
+      send(): void {}
+      close(): void {}
+    }
+
+    const catalogCalls: Array<{ agentId?: string; modelId?: string }> = [];
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/auth/session") return new Response(null, { status: 204 });
+      const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+
+      if (url.endsWith("/api/preflight")) {
+        return json({
+          preference: { agentId: "codex", modelId: "retired-model", effortId: "medium" },
+          agents: [{ id: "codex", name: "Codex", command: "codex-acp", available: true }],
+          datasources: { yahoo: true, longport: { configured: false } },
+        });
+      }
+      if (url.endsWith("/api/model-catalog")) {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+          agentId?: string;
+          modelId?: string;
+        };
+        catalogCalls.push(parsed);
+        if (parsed.modelId === "retired-model") {
+          return new Response(JSON.stringify({ message: "Model retired" }), { status: 400 });
+        }
+        return json({
+          model: {
+            id: "model",
+            category: "model",
+            currentValue: "model-a",
+            options: [{ value: "model-a", name: "Model A" }],
+          },
+          effort: {
+            id: "effort",
+            category: "thought_level",
+            currentValue: "medium",
+            options: [{ value: "medium", name: "Medium" }],
+          },
+        });
+      }
+      if (url.endsWith("/api/skills")) return json({ skills: [] });
+      if (url.endsWith("/api/sessions")) return json({ sessions: [] });
+      return json({});
+    });
+
+    const client = useBridgeClient({
+      fetchImpl,
+      WebSocketImpl: StubSocket as unknown as WebSocketConstructor,
+      autoReconnect: false,
+    });
+    const wrapper = mount(App);
+    mountedWrappers.push(wrapper);
+
+    await vi.waitFor(() => expect(client.preflight.value).not.toBeNull());
+    await vi.waitFor(() => expect(catalogCalls).toHaveLength(2));
+    expect(catalogCalls).toEqual([
+      { agentId: "codex", modelId: "retired-model" },
+      { agentId: "codex" },
+    ]);
+    await vi.waitFor(() =>
+      expect(wrapper.get('[data-testid="research-model-select"]').text()).not.toContain(
+        "加载模型中",
+      ),
+    );
+    expect(wrapper.text()).toContain("所选模型不可用，请重新选择");
+  });
+
+  it("extractLiveStreamingMarkdown handles comparison operators, closed/unclosed JSON fences, and partial anchor tags", () => {
+    expect(extractLiveStreamingMarkdown("当前 PE < 15，估值较低。")).toBe(
+      "当前 PE < 15，估值较低。",
+    );
+
+    const closedJson = '## 示例\n```json\n{"a": 1}\n```\n结论完成';
+    expect(extractLiveStreamingMarkdown(closedJson)).toBe(closedJson);
+
+    const closedPlusTrailingUnclosed =
+      '## 示例\n```json\n{"a": 1}\n```\n中间正文\n```json\n{"partial": true';
+    expect(extractLiveStreamingMarkdown(closedPlusTrailingUnclosed)).toBe(
+      '## 示例\n```json\n{"a": 1}\n```\n中间正文',
+    );
+
+    expect(extractLiveStreamingMarkdown("分析完成 <anchor-ov")).toBe("分析完成");
+    expect(extractLiveStreamingMarkdown("分析完成 </anchor-fi")).toBe("分析完成");
+
+    // Trailing incomplete citation hashes are stripped without hiding completed ones.
+    expect(extractLiveStreamingMarkdown("营收增速亮眼 [ev_761")).toBe("营收增速亮眼");
+    expect(extractLiveStreamingMarkdown("营收增速亮眼 [ev_76150986, ev_9ca")).toBe("营收增速亮眼");
+    expect(extractLiveStreamingMarkdown("营收增速亮眼 [ev_76150986, ")).toBe("营收增速亮眼");
+    expect(extractLiveStreamingMarkdown("营收增速亮眼 [ev_76150986]")).toBe(
+      "营收增速亮眼 [ev_76150986]",
+    );
+
+    expect(isFinalizingOverview("正文写作中")).toBe(false);
+    expect(isFinalizingOverview("正文完成</anchor-final>")).toBe(true);
+    expect(isFinalizingOverview('正文完成<anchor-overview>{"version":1')).toBe(true);
+  });
+
+  it("renders live [1] citation pills instead of raw ev_ hashes during streaming and emits selectCitation", async () => {
+    const ev1: EvidenceRecord = {
+      evidenceId: "ev_76150986",
+      sessionId: "sess_stream_1",
+      kind: "data",
+      source: "yahoo:quote",
+      title: "Yahoo Finance Quote: NVDA",
+      asOf: "2026-12-22T10:00:00Z",
+      summary: "NVDA spot price $140.50",
+      rawPayload: { price: 140.5 },
+      contentHash: "h1",
+      createdAt: "2026-12-22T10:00:00Z",
+    };
+
+    const rawTrace = [
+      "<anchor-final>",
+      "英伟达当前估值具备支撑 [ev_76150986]，且暂未同步证据 [ev_99999999] 不应出现报错红字 [ev_761",
+    ].join("\n");
+
+    const wrapper = mount(ConversationTurn, {
+      props: {
+        turn: makeTurn({ status: "RUNNING" }),
+        stream: makeStream({ rawTrace }),
+        events: makeToolEvents(),
+        evidence: [ev1],
+      },
+    });
+    mountedWrappers.push(wrapper);
+    await nextTick();
+
+    const liveStream = wrapper.get('[data-testid="turn-live-stream"]');
+    expect(liveStream.text()).not.toContain("ev_76150986");
+    expect(liveStream.text()).not.toContain("ev_99999999");
+    expect(liveStream.text()).not.toContain("ev_761");
+    expect(liveStream.text()).not.toContain("未核验引用");
+    expect(liveStream.find('[data-testid="streaming-pending-citation-ev_99999999"]').exists()).toBe(
+      true,
+    );
+
+    const badge = liveStream.get('[data-testid="citation-badge-1"]');
+    expect(badge.text()).toBe("[1]");
+    await badge.trigger("click");
+
+    const emitted = wrapper.emitted("selectCitation");
+    expect(emitted).toHaveLength(1);
+    expect(emitted?.[0]?.[0]).toMatchObject({
+      source: { n: 1, evidenceId: "ev_76150986" },
+      evidence: ev1,
+    });
+
+    await wrapper.setProps({
+      stream: makeStream({
+        rawTrace: `${rawTrace}]\n</anchor-final>\n<anchor-overview>{"version":1}`,
+      }),
+    });
+    await nextTick();
+    expect(wrapper.find('[data-testid="live-finalizing-hint"]').text()).toContain(
+      "正在整理核心结论与引用核验…",
+    );
+  });
+
+  it("enforces strict single-active-stage FSM in StageTimeline and live status text in DeepResearchProgress", async () => {
+    const quantEvents: WorkbenchEvent[] = [
+      ...makeToolEvents(),
+      {
+        seq: 2,
+        sessionId: "sess_stream_1",
+        turnId: "turn_stream_1",
+        timestamp: "2026-12-22T10:00:02Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "tool.called",
+        callId: "call_2",
+        toolName: "quant_risk",
+        status: "succeeded",
+      },
+    ];
+
+    const timeline = mount(StageTimeline, {
+      props: {
+        events: quantEvents,
+        sessionStatus: "RUNNING",
+        hasLiveStream: false,
+      },
+    });
+    mountedWrappers.push(timeline);
+
+    const stepItems = () => timeline.findAll('[data-testid="timeline-phase-stepper"] li');
+    const activeSteps = () =>
+      stepItems().filter((li) => li.classes().some((cls) => cls.includes("text-primary")));
+
+    // With quant tools finished and no live stream yet: only stage 2 is active (never 2 spinners).
+    expect(activeSteps()).toHaveLength(1);
+    expect(stepItems()[1]?.text()).toContain("量化与多维分析");
+    expect(stepItems()[1]?.classes().join(" ")).toContain("text-primary");
+    expect(stepItems()[2]?.classes().join(" ")).toContain("text-muted-foreground");
+
+    // Once live stream begins: stage 1 & 2 are done, only stage 3 is active.
+    await timeline.setProps({ hasLiveStream: true });
+    expect(activeSteps()).toHaveLength(1);
+    expect(stepItems()[0]?.classes().join(" ")).not.toContain("text-primary");
+    expect(stepItems()[1]?.classes().join(" ")).not.toContain("text-primary");
+    expect(stepItems()[2]?.text()).toContain("撰写研报正文");
+    expect(stepItems()[2]?.classes().join(" ")).toContain("text-primary");
+
+    // When finalizing overview: stage 3 updates label while staying the single active stage.
+    await timeline.setProps({ finalizingOverview: true });
+    expect(activeSteps()).toHaveLength(1);
+    expect(stepItems()[2]?.text()).toContain("整理核心结论与核验");
+
+    // When completed: 0 active stages.
+    await timeline.setProps({ sessionStatus: "COMPLETED" });
+    expect(activeSteps()).toHaveLength(0);
+
+    // DeepResearchProgress header displays live status and hides skeleton when streaming.
+    const progressWrapper = mount(DeepResearchProgress, {
+      props: {
+        turn: makeTurn({ status: "RUNNING" }),
+        stream: makeStream({ rawTrace: "## 实时研报\n正文开始" }),
+        events: quantEvents,
+        sessionTurns: [makeTurn({ status: "RUNNING" })],
+      },
+    });
+    mountedWrappers.push(progressWrapper);
+    expect(progressWrapper.get('[data-testid="turn-process-toggle"]').text()).toContain(
+      "正在实时撰写研报",
+    );
+    expect(progressWrapper.find('[data-testid="turn-live-skeleton"]').exists()).toBe(false);
+
+    await progressWrapper.setProps({
+      stream: makeStream({ rawTrace: "## 实时研报\n正文结束</anchor-final>" }),
+    });
+    expect(progressWrapper.get('[data-testid="turn-process-toggle"]').text()).toContain(
+      "正在整理核心结论与核验",
+    );
+  });
+
+  it("removes top horizontal sources strip, collapses bottom ReportReferences by default, and localizes source names", async () => {
+    expect(localizeEvidenceTitle("longport_financial_report_latest data")).toBe(
+      "Longbridge 财务报表",
+    );
+    expect(localizeEvidenceTitle("longport_financial_report data")).toBe("Longbridge 财务报表");
+    expect(localizeEvidenceTitle("longport_filings data")).toBe("Longbridge 监管公告");
+    expect(localizeEvidenceTitle("Yahoo Finance Quote: NVDA")).toBe("Yahoo 实时行情 · NVDA");
+    expect(localizeEvidenceTitle("Yahoo Finance Profile: NVDA")).toBe("Yahoo 公司概况 · NVDA");
+    expect(localizeEvidenceTitle("Yahoo Finance Price History: NVDA")).toBe(
+      "Yahoo 历史行情 · NVDA",
+    );
+    expect(localizeEvidenceTitle("Yahoo Finance Estimates: NVDA")).toBe("Yahoo 盈利预期 · NVDA");
+    expect(localizeEvidenceTitle("Yahoo Finance Comps: NVDA")).toBe("Yahoo 同业估值 · NVDA");
+    expect(localizeEvidenceTitle("Risk Metrics (NVDA)")).toBe("量化风险回撤模型 · NVDA");
+    expect(localizeEvidenceTitle("Technical Indicators (NVDA)")).toBe("技术趋势指标模型 · NVDA");
+    expect(localizeSourceName("longport:financial_report")).toBe("Longbridge 财务报表");
+    expect(localizeSourceName("yahoo:quote")).toBe("Yahoo 实时行情");
+
+    const frozenEvidence: EvidenceRecord[] = [
+      {
+        evidenceId: "ev_11111111",
+        sessionId: "sess_nvda",
+        kind: "data",
+        source: "longport:financial_report",
+        title: "longport_financial_report_latest data",
+        asOf: "2026-12-22T08:00:00Z",
+        summary: "FY26 revenue surged YoY.",
+        rawPayload: null,
+        contentHash: "h1",
+        createdAt: "2026-12-22T08:00:00Z",
+      },
+      {
+        evidenceId: "ev_22222222",
+        sessionId: "sess_nvda",
+        kind: "data",
+        source: "yahoo:quote",
+        title: "Yahoo Finance Quote: NVDA",
+        asOf: "2026-12-22T08:05:00Z",
+        summary: "NVDA quote snapshot.",
+        rawPayload: null,
+        contentHash: "h2",
+        createdAt: "2026-12-22T08:05:00Z",
+      },
+      {
+        evidenceId: "ev_33333333",
+        sessionId: "sess_nvda",
+        kind: "compute",
+        source: "quant:risk",
+        title: "Risk Metrics (NVDA)",
+        asOf: "2026-12-22T08:06:00Z",
+        summary: "Annualized volatility 42%.",
+        rawPayload: null,
+        contentHash: "h3",
+        createdAt: "2026-12-22T08:06:00Z",
+      },
+    ];
+
+    const bundle: ReportBundle = {
+      schemaVersion: 1,
+      sessionId: "sess_nvda",
+      title: "NVDA 深度投研报告",
+      markdown:
+        "营收增长强劲 [ev_11111111]，实时行情支撑估值 [ev_22222222]，风险可控 [ev_33333333]。",
+      frozenEvidence,
+      audit: {
+        validCitations: ["ev_11111111", "ev_22222222", "ev_33333333"],
+        missingCitations: [],
+        unusedEvidenceIds: [],
+      },
+      generatedAt: "2026-12-22T09:00:00Z",
+    };
+
+    const wrapper = mount(ReportReader, {
+      props: { bundle, ticker: "NVDA", agentId: "codex" },
+      attachTo: document.body,
+    });
+    mountedWrappers.push(wrapper);
+
+    // Top horizontal card strip is removed.
+    expect(wrapper.find('[data-testid="top-sources-strip"]').exists()).toBe(false);
+
+    // Header has clickable link to sources.
+    const headerLink = wrapper.get('[data-testid="header-sources-link"]');
+    expect(headerLink.text()).toContain("3 条已核验来源");
+
+    // Bottom ReportReferences is collapsed by default.
+    const toggle = wrapper.get('[data-testid="sources-section-toggle"]');
+    expect(toggle.attributes("aria-expanded")).toBe("false");
+    expect(wrapper.get('[data-testid="sources-section-content"]').isVisible()).toBe(false);
+
+    // Clicking header link expands bottom references and displays Chinese business names only.
+    await headerLink.trigger("click");
+    await nextTick();
+    expect(toggle.attributes("aria-expanded")).toBe("true");
+    const sourcesContent = wrapper.get('[data-testid="sources-section-content"]');
+    expect(sourcesContent.isVisible()).toBe(true);
+    expect(sourcesContent.text()).toContain("Longbridge 财务报表");
+    expect(sourcesContent.text()).toContain("Yahoo 实时行情 · NVDA");
+    expect(sourcesContent.text()).toContain("量化风险回撤模型 · NVDA");
+    expect(sourcesContent.text()).not.toContain("longport_financial_report_latest");
+
+    // Standalone ReportReferences inline pill mode remains functional.
+    const inlineRefs = mount(ReportReferences, {
+      props: {
+        ids: ["ev_11111111"],
+        sources: [
+          {
+            n: 1,
+            evidenceId: "ev_11111111",
+            kind: "data",
+            source: "longport:financial_report",
+            title: "longport_financial_report_latest data",
+            asOf: "2026-12-22T08:00:00Z",
+            summary: "FY26 revenue",
+          },
+        ],
+      },
+    });
+    mountedWrappers.push(inlineRefs);
+    expect(inlineRefs.get('[data-testid="overview-reference-1"]').text()).toBe("[1]");
+  });
+
+  it("batches high-frequency WS agent.delta events via rAF without waking events watchers or breaking seq dedup", async () => {
+    class MockSocket implements BridgeWebSocket {
+      static instances: MockSocket[] = [];
+      readyState = 1;
+      onopen: ((event: unknown) => void) | null = null;
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      onclose: ((event: unknown) => void) | null = null;
+      onerror: ((event: unknown) => void) | null = null;
+      constructor(_url: string) {
+        MockSocket.instances.push(this);
+      }
+      send(): void {}
+      close(): void {}
+      triggerOpen(): void {
+        this.onopen?.({});
+      }
+      triggerEvent(event: WorkbenchEvent): void {
+        this.onmessage?.({ data: JSON.stringify({ type: "event", event }) });
+      }
+    }
+
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.stubGlobal(
+      "requestAnimationFrame",
+      vi.fn((cb: FrameRequestCallback) => {
+        rafCallbacks.push(cb);
+        return rafCallbacks.length;
+      }),
+    );
+
+    const client = createBridgeClient({
+      fetchImpl: vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === "/auth/session") return new Response(null, { status: 204 });
+        return new Response("{}", { status: 200 });
+      }),
+      WebSocketImpl: MockSocket as unknown as WebSocketConstructor,
+      autoReconnect: false,
+    });
+
+    await client.connect("sess_perf_1");
+    const socket = MockSocket.instances[0];
+    socket?.triggerOpen();
+
+    let eventsWatchHits = 0;
+    const stopWatch = watch(
+      () => client.events.value,
+      () => {
+        eventsWatchHits += 1;
+      },
+    );
+
+    const chunkCount = 5000;
+    for (let i = 1; i <= chunkCount; i += 1) {
+      socket?.triggerEvent({
+        seq: i,
+        sessionId: "sess_perf_1",
+        turnId: "turn_perf_1",
+        timestamp: "2026-12-22T10:00:00Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "agent.delta",
+        stream: "message",
+        text: "a",
+      });
+    }
+    // Duplicate seq should be ignored cleanly.
+    socket?.triggerEvent({
+      seq: 5000,
+      sessionId: "sess_perf_1",
+      turnId: "turn_perf_1",
+      timestamp: "2026-12-22T10:00:00Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "agent.delta",
+      stream: "message",
+      text: "DUP",
+    });
+
+    expect(client.lastSeq.value).toBe(5000);
+    expect(eventsWatchHits).toBe(0);
+    expect(rafCallbacks).toHaveLength(1);
+    expect(client.liveRawTraces.value.turn_perf_1).toBeUndefined();
+
+    // Flush the single coalesced animation frame.
+    rafCallbacks[0]?.(16);
+    await nextTick();
+
+    expect(client.liveRawTraces.value.turn_perf_1).toBe("a".repeat(5000));
+    expect(client.turnStreams.value.turn_perf_1?.rawTrace).toBe("a".repeat(5000));
+    expect(client.rawTrace.value).toBe("a".repeat(5000));
+    expect(client.events.value).toHaveLength(5000);
+
+    stopWatch();
+    client.disconnect();
+  });
+
+  it("cancels pending rAF flush on disconnect() and session switch without leaking stale buffers", async () => {
+    class MockSocket implements BridgeWebSocket {
+      static instances: MockSocket[] = [];
+      readyState = 1;
+      onopen: ((event: unknown) => void) | null = null;
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      onclose: ((event: unknown) => void) | null = null;
+      onerror: ((event: unknown) => void) | null = null;
+      constructor(_url: string) {
+        MockSocket.instances.push(this);
+      }
+      send(): void {}
+      close(): void {}
+      triggerOpen(): void {
+        this.onopen?.({});
+      }
+      triggerEvent(event: WorkbenchEvent): void {
+        this.onmessage?.({ data: JSON.stringify({ type: "event", event }) });
+      }
+    }
+
+    const rafCallbacks: Array<{ id: number; cb: FrameRequestCallback }> = [];
+    const cancelledIds: number[] = [];
+    let nextRafId = 100;
+
+    vi.stubGlobal(
+      "requestAnimationFrame",
+      vi.fn((cb: FrameRequestCallback) => {
+        const id = ++nextRafId;
+        rafCallbacks.push({ id, cb });
+        return id;
+      }),
+    );
+    vi.stubGlobal(
+      "cancelAnimationFrame",
+      vi.fn((id: number) => {
+        cancelledIds.push(id);
+      }),
+    );
+
+    const client = createBridgeClient({
+      fetchImpl: vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === "/auth/session") return new Response(null, { status: 204 });
+        return new Response("{}", { status: 200 });
+      }),
+      WebSocketImpl: MockSocket as unknown as WebSocketConstructor,
+      autoReconnect: false,
+    });
+
+    // 1. Pending rAF flush is cancelled immediately on disconnect().
+    await client.connect("sess_cancel_a");
+    const socketA = MockSocket.instances[0];
+    socketA?.triggerOpen();
+    socketA?.triggerEvent({
+      seq: 1,
+      sessionId: "sess_cancel_a",
+      turnId: "turn_a",
+      timestamp: "2026-12-22T10:00:00Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "agent.delta",
+      stream: "message",
+      text: "stale session A output",
+    });
+
+    expect(rafCallbacks).toHaveLength(1);
+    const firstRaf = rafCallbacks[0];
+    expect(firstRaf).toBeDefined();
+
+    client.disconnect();
+    expect(cancelledIds).toEqual([firstRaf?.id]);
+
+    // Even if a stale rAF callback fires after disconnect, buffers are not flushed.
+    firstRaf?.cb(16);
+    await nextTick();
+    expect(client.liveRawTraces.value.turn_a).toBeUndefined();
+
+    // 2. Pending rAF flush is cancelled on session switch and never leaks into the new session.
+    await client.connect("sess_cancel_a");
+    const socketA2 = MockSocket.instances[1];
+    socketA2?.triggerOpen();
+    socketA2?.triggerEvent({
+      seq: 2,
+      sessionId: "sess_cancel_a",
+      turnId: "turn_a",
+      timestamp: "2026-12-22T10:01:00Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "agent.delta",
+      stream: "message",
+      text: "old buffer before switch",
+    });
+    expect(rafCallbacks).toHaveLength(2);
+    const secondRaf = rafCallbacks[1];
+
+    await client.connect("sess_cancel_b");
+    expect(cancelledIds).toEqual([firstRaf?.id, secondRaf?.id]);
+    expect(client.liveRawTraces.value).toEqual({});
+
+    // Stale rAF from sess_cancel_a must not pollute sess_cancel_b.
+    secondRaf?.cb(32);
+    await nextTick();
+    expect(client.liveRawTraces.value.turn_a).toBeUndefined();
+
+    const socketB = MockSocket.instances[2];
+    socketB?.triggerOpen();
+    socketB?.triggerEvent({
+      seq: 1,
+      sessionId: "sess_cancel_b",
+      turnId: "turn_b",
+      timestamp: "2026-12-22T10:02:00Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "agent.delta",
+      stream: "message",
+      text: "clean session B output",
+    });
+    expect(rafCallbacks).toHaveLength(3);
+    rafCallbacks[2]?.cb(48);
+    await nextTick();
+
+    expect(client.liveRawTraces.value).toEqual({ turn_b: "clean session B output" });
+    expect(client.turnStreams.value.turn_a).toBeUndefined();
+    expect(client.turnStreams.value.turn_b?.rawTrace).toBe("clean session B output");
+
+    client.disconnect();
+  });
+});

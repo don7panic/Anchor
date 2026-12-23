@@ -1,6 +1,7 @@
 import YahooFinance from "yahoo-finance2";
 import { ExtendedCookieJar } from "yahoo-finance2/lib/cookieJar";
 import { DataSourceError } from "./data-source-error.js";
+import { type ParquetPriceRow, ParquetPriceStore } from "./parquet-price-store.js";
 
 export { DataSourceError };
 
@@ -98,6 +99,8 @@ export interface YahooProviderOptions {
 export interface YahooPriceHistoryOptions extends YahooProviderOptions {
   range?: YahooPriceRange | undefined;
   interval?: YahooPriceInterval | undefined;
+  parquetCacheDir?: string | null | undefined;
+  parquetFreshnessMs?: number | undefined;
 }
 
 export interface YahooQuoteResult {
@@ -407,108 +410,54 @@ export async function searchYahooSymbols(
   }
 }
 
-export async function fetchYahooPriceHistory(
-  ticker: string,
-  options: YahooPriceHistoryOptions = {},
-): Promise<YahooPriceHistoryResult> {
-  const normalizedTicker = normalizeTicker(ticker);
-  const range: YahooPriceRange = options.range ?? "1y";
-  const interval: YahooPriceInterval = options.interval ?? "1d";
-  const client = options.client ?? (options.signal ? createYahooClient() : getDefaultClient());
-  const now = options.now ?? (() => new Date());
-  const period2 = now();
-  const period1 = computePeriodStart(range, period2);
+interface PricePoint {
+  close: number;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  volume: number | null;
+  adjclose: number | null;
+}
 
-  let raw: YahooRawChartResult;
-  try {
-    const query = {
-      period1,
-      period2,
-      interval,
-    };
-    raw = options.signal
-      ? await client.chart(normalizedTicker, query, { fetchOptions: { signal: options.signal } })
-      : await client.chart(normalizedTicker, query);
-  } catch (error) {
-    throw wrapYahooError(error, normalizedTicker, "历史行情");
-  }
-
-  if (raw.meta?.dataGranularity && raw.meta.dataGranularity !== interval) {
-    throw wrapYahooError(
-      new Error("Yahoo returned a different interval"),
-      normalizedTicker,
-      "历史行情",
-    );
-  }
-  const formatter = exchangeDateFormatter(raw.meta?.exchangeTimezoneName);
-  const exchangeTimezone = formatter ? (raw.meta?.exchangeTimezoneName ?? null) : null;
-  const instrumentType = raw.meta?.instrumentType?.toUpperCase() ?? null;
+function buildYahooPriceHistoryResult(params: {
+  normalizedTicker: string;
+  resolvedTicker: string;
+  marketSymbolKnown: boolean;
+  marketTimeKnown: boolean;
+  range: YahooPriceRange;
+  interval: YahooPriceInterval;
+  currency: string | null;
+  exchangeTimezone: string | null;
+  instrumentType: string | null;
+  marketDate: string | null;
+  cutoffDate: string | undefined;
+  cutoffClosed: boolean;
+  sessionKnown: boolean;
+  asOf: string;
+  byDate: Map<string, PricePoint>;
+  sortedDates: string[];
+  missingObservationDates: Set<string>;
+}): YahooPriceHistoryResult {
+  const {
+    normalizedTicker,
+    resolvedTicker,
+    marketSymbolKnown,
+    marketTimeKnown,
+    range,
+    interval,
+    currency,
+    exchangeTimezone,
+    instrumentType,
+    marketDate,
+    cutoffDate,
+    cutoffClosed,
+    sessionKnown,
+    asOf,
+    byDate,
+    sortedDates,
+    missingObservationDates,
+  } = params;
   const perYear = observationsPerYear(interval, instrumentType === "CRYPTOCURRENCY");
-  const marketTime = toIsoTimestamp(raw.meta?.regularMarketTime);
-  const marketDate = marketTime && formatter ? formatter.format(new Date(marketTime)) : null;
-  const cutoffDate =
-    marketTime && new Date(marketTime) <= period2 ? (marketDate ?? undefined) : undefined;
-  const regular = raw.meta?.currentTradingPeriod?.regular;
-  const sessionStart = toIsoTimestamp(regular?.start);
-  const sessionEnd = toIsoTimestamp(regular?.end);
-  const sessionKnown = Boolean(
-    sessionStart &&
-      sessionEnd &&
-      cutoffDate &&
-      formatter?.format(new Date(sessionStart)) === cutoffDate &&
-      sessionStart < sessionEnd,
-  );
-  // A stale observation stays incomplete across request dates. Only a session
-  // matching the vendor cutoff date can establish that its closing bar exists.
-  const cutoffClosed = Boolean(
-    sessionKnown &&
-      sessionEnd &&
-      marketTime &&
-      new Date(sessionEnd) <= period2 &&
-      marketTime >= sessionEnd &&
-      new Date(marketTime) <= period2,
-  );
-  const missingObservationDates = new Set<string>();
-  const byDate = new Map<
-    string,
-    {
-      close: number;
-      open: number | null;
-      high: number | null;
-      low: number | null;
-      volume: number | null;
-      adjclose: number | null;
-    }
-  >();
-
-  for (const row of raw?.quotes ?? []) {
-    const utcDate = toIsoDate(row.date);
-    const date = utcDate && formatter ? formatter.format(new Date(row.date)) : utcDate;
-    const close = toFiniteNumberOrNull(row.close);
-    if (!date) continue;
-    if (close === null || close <= 0) {
-      missingObservationDates.add(date);
-      continue;
-    }
-    byDate.set(date, {
-      close,
-      open: toFiniteNumberOrNull(row.open),
-      high: toFiniteNumberOrNull(row.high),
-      low: toFiniteNumberOrNull(row.low),
-      volume: toFiniteNumberOrNull(row.volume),
-      adjclose: toFiniteNumberOrNull(row.adjclose),
-    });
-  }
-
-  const sortedDates = [...byDate.keys()].sort();
-  if (sortedDates.length === 0) {
-    throw new DataSourceError({
-      source: "yahoo",
-      message: `Yahoo Finance 未返回 ${normalizedTicker} 的有效历史价格序列。`,
-      guidance: `请检查标的 ${normalizedTicker} 或尝试调整查询时间区间（当前 range=${range}）。`,
-    });
-  }
-
   const dates: string[] = [];
   const closes: number[] = [];
   const opens: (number | null)[] = [];
@@ -526,12 +475,6 @@ export async function fetchYahooPriceHistory(
     lows.push(point.low);
     volumes.push(point.volume);
   }
-
-  const resolvedTicker = raw.meta?.symbol?.trim().toUpperCase() || normalizedTicker;
-  const currency =
-    typeof raw.meta?.currency === "string" && raw.meta.currency.length > 0
-      ? raw.meta.currency
-      : null;
 
   const adjusted: YahooAdjustedHistory = {
     ticker: resolvedTicker,
@@ -612,7 +555,7 @@ export async function fetchYahooPriceHistory(
   }
   return {
     ticker: resolvedTicker,
-    marketSymbolKnown: raw.meta?.symbol?.trim().toUpperCase() === normalizedTicker,
+    marketSymbolKnown,
     range,
     interval,
     currency,
@@ -629,8 +572,226 @@ export async function fetchYahooPriceHistory(
     instrumentType,
     status: dates.map((date) => statusByDate.get(date) ?? "unknown"),
     adjusted,
-    asOf: marketTime ?? period2.toISOString(),
-    marketTimeKnown: marketTime !== undefined,
+    asOf,
+    marketTimeKnown,
     sourceUrl: `https://finance.yahoo.com/quote/${encodeURIComponent(normalizedTicker)}/history`,
   };
+}
+
+export async function fetchYahooPriceHistory(
+  ticker: string,
+  options: YahooPriceHistoryOptions = {},
+): Promise<YahooPriceHistoryResult> {
+  const normalizedTicker = normalizeTicker(ticker);
+  const range: YahooPriceRange = options.range ?? "1y";
+  const interval: YahooPriceInterval = options.interval ?? "1d";
+  const now = options.now ?? (() => new Date());
+  const period2 = now();
+  const period1 = computePeriodStart(range, period2);
+
+  const parquetStore =
+    interval === "1d" && (options.parquetCacheDir !== undefined || options.client === undefined)
+      ? new ParquetPriceStore({
+          cacheDir: options.parquetCacheDir,
+          freshnessMs: options.parquetFreshnessMs,
+        })
+      : undefined;
+
+  if (parquetStore?.isEnabled()) {
+    try {
+      const cached = await parquetStore.readPriceHistory(normalizedTicker, range, period2);
+      if (cached) {
+        const byDate = new Map<string, PricePoint>();
+        for (const row of cached.rows) {
+          byDate.set(row.date, {
+            close: row.close,
+            open: row.open,
+            high: row.high,
+            low: row.low,
+            volume: row.volume,
+            adjclose: row.adj_close,
+          });
+        }
+        const sortedDates = [...byDate.keys()].sort();
+        const latestCachedDate = sortedDates.at(-1);
+        const resolvedTicker = cached.metadata.ticker?.trim().toUpperCase() || normalizedTicker;
+        const instrumentType = cached.metadata.instrumentType?.toUpperCase() ?? null;
+        return buildYahooPriceHistoryResult({
+          normalizedTicker,
+          resolvedTicker,
+          marketSymbolKnown: cached.metadata.marketSymbolKnown ?? false,
+          marketTimeKnown: cached.metadata.marketTimeKnown ?? false,
+          range,
+          interval,
+          currency: cached.metadata.currency ?? null,
+          exchangeTimezone: cached.metadata.exchangeTimezone ?? null,
+          instrumentType,
+          marketDate: cached.metadata.marketDate ?? null,
+          cutoffDate:
+            cached.metadata.cutoffDate === undefined
+              ? latestCachedDate
+              : (cached.metadata.cutoffDate ?? undefined),
+          cutoffClosed: cached.metadata.cutoffClosed ?? true,
+          sessionKnown: cached.metadata.sessionKnown ?? true,
+          asOf: cached.metadata.asOf ?? new Date(cached.updatedAtMs).toISOString(),
+          byDate,
+          sortedDates,
+          missingObservationDates: new Set<string>(),
+        });
+      }
+    } catch {
+      // Silently fall back to Yahoo network fetch if local parquet cache read fails.
+    }
+  }
+
+  const client = options.client ?? (options.signal ? createYahooClient() : getDefaultClient());
+
+  let raw: YahooRawChartResult;
+  try {
+    const query = {
+      period1,
+      period2,
+      interval,
+    };
+    raw = options.signal
+      ? await client.chart(normalizedTicker, query, { fetchOptions: { signal: options.signal } })
+      : await client.chart(normalizedTicker, query);
+  } catch (error) {
+    throw wrapYahooError(error, normalizedTicker, "历史行情");
+  }
+
+  if (raw.meta?.dataGranularity && raw.meta.dataGranularity !== interval) {
+    throw wrapYahooError(
+      new Error("Yahoo returned a different interval"),
+      normalizedTicker,
+      "历史行情",
+    );
+  }
+  const formatter = exchangeDateFormatter(raw.meta?.exchangeTimezoneName);
+  const exchangeTimezone = formatter ? (raw.meta?.exchangeTimezoneName ?? null) : null;
+  const instrumentType = raw.meta?.instrumentType?.toUpperCase() ?? null;
+  const marketTime = toIsoTimestamp(raw.meta?.regularMarketTime);
+  const marketDate = marketTime && formatter ? formatter.format(new Date(marketTime)) : null;
+  const cutoffDate =
+    marketTime && new Date(marketTime) <= period2 ? (marketDate ?? undefined) : undefined;
+  const regular = raw.meta?.currentTradingPeriod?.regular;
+  const sessionStart = toIsoTimestamp(regular?.start);
+  const sessionEnd = toIsoTimestamp(regular?.end);
+  const sessionKnown = Boolean(
+    sessionStart &&
+      sessionEnd &&
+      cutoffDate &&
+      formatter?.format(new Date(sessionStart)) === cutoffDate &&
+      sessionStart < sessionEnd,
+  );
+  // A stale observation stays incomplete across request dates. Only a session
+  // matching the vendor cutoff date can establish that its closing bar exists.
+  const cutoffClosed = Boolean(
+    sessionKnown &&
+      sessionEnd &&
+      marketTime &&
+      new Date(sessionEnd) <= period2 &&
+      marketTime >= sessionEnd &&
+      new Date(marketTime) <= period2,
+  );
+  const missingObservationDates = new Set<string>();
+  const byDate = new Map<string, PricePoint>();
+
+  for (const row of raw?.quotes ?? []) {
+    const utcDate = toIsoDate(row.date);
+    const date = utcDate && formatter ? formatter.format(new Date(row.date)) : utcDate;
+    const close = toFiniteNumberOrNull(row.close);
+    if (!date) continue;
+    if (close === null || close <= 0) {
+      missingObservationDates.add(date);
+      continue;
+    }
+    byDate.set(date, {
+      close,
+      open: toFiniteNumberOrNull(row.open),
+      high: toFiniteNumberOrNull(row.high),
+      low: toFiniteNumberOrNull(row.low),
+      volume: toFiniteNumberOrNull(row.volume),
+      adjclose: toFiniteNumberOrNull(row.adjclose),
+    });
+  }
+
+  const sortedDates = [...byDate.keys()].sort();
+  if (sortedDates.length === 0) {
+    throw new DataSourceError({
+      source: "yahoo",
+      message: `Yahoo Finance 未返回 ${normalizedTicker} 的有效历史价格序列。`,
+      guidance: `请检查标的 ${normalizedTicker} 或尝试调整查询时间区间（当前 range=${range}）。`,
+    });
+  }
+
+  const resolvedTicker = raw.meta?.symbol?.trim().toUpperCase() || normalizedTicker;
+  const currency =
+    typeof raw.meta?.currency === "string" && raw.meta.currency.length > 0
+      ? raw.meta.currency
+      : null;
+  const marketSymbolKnown = raw.meta?.symbol?.trim().toUpperCase() === normalizedTicker;
+  const marketTimeKnown = marketTime !== undefined;
+  const asOf = marketTime ?? period2.toISOString();
+
+  const result = buildYahooPriceHistoryResult({
+    normalizedTicker,
+    resolvedTicker,
+    marketSymbolKnown,
+    marketTimeKnown,
+    range,
+    interval,
+    currency,
+    exchangeTimezone,
+    instrumentType,
+    marketDate,
+    cutoffDate,
+    cutoffClosed,
+    sessionKnown,
+    asOf,
+    byDate,
+    sortedDates,
+    missingObservationDates,
+  });
+
+  if (parquetStore?.isEnabled()) {
+    const parquetRows: ParquetPriceRow[] = sortedDates.flatMap((date) => {
+      const point = byDate.get(date);
+      if (!point) return [];
+      return [
+        {
+          date,
+          open: point.open,
+          high: point.high,
+          low: point.low,
+          close: point.close,
+          adj_close: point.adjclose,
+          volume: point.volume,
+        },
+      ];
+    });
+    try {
+      await parquetStore.upsertPriceHistory(normalizedTicker, parquetRows, {
+        updatedAt: period2,
+        metadata: {
+          ticker: resolvedTicker,
+          currency,
+          exchangeTimezone,
+          instrumentType,
+          marketTimeKnown,
+          marketSymbolKnown,
+          asOf,
+          marketDate,
+          cutoffDate: cutoffDate ?? null,
+          cutoffClosed,
+          sessionKnown,
+          maxCovered: range === "max",
+        },
+      });
+    } catch {
+      // Cache write failure must not fail primary market data response.
+    }
+  }
+
+  return result;
 }

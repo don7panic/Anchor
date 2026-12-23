@@ -47,6 +47,12 @@ importers:
       better-sqlite3:
         specifier: ^13.2.0
         version: 13.2.0
+      hyparquet:
+        specifier: ^1.35.3
+        version: 1.35.3
+      hyparquet-writer:
+        specifier: ^0.18.12
+        version: 0.18.12
       ws:
         specifier: ^8.23.4
         version: 8.23.4
@@ -1398,6 +1404,12 @@ packages:
   humanize-url@3.0.0:
     resolution: {integrity: sha512-oWcYrKNVa+bCX9ACFZ85H8l1+QcwBJ64xH5+PHYoLe/Y5aToOfw3s3OZqRA/OyJPcWOXuDLo3qil5CYvTMtp0A==}
     engines: {node: '>=12.20'}
+
+  hyparquet-writer@0.18.12:
+    resolution: {integrity: sha512-KHEqhDnaxRSuUKFTIBnR8CbR8DsUnw4+1ri+AHqB6adAeyxd6xVAVnlfdrXuZSY1banvN67u0oX8OCZjKVlJtA==}
+
+  hyparquet@1.35.3:
+    resolution: {integrity: sha512-iBBq9l7g5oVRDO7y9x0/Sst8/hcH3NSNuJ2lsIiDDasi3eRFsKK89pjv6gDjZSShWsHjdH7MW0HjtqvXZyRWRQ==}
 
   iconv-lite@0.7.3:
     resolution: {integrity: sha512-IKXpvIzjnC9XTAUbVBcMfGS0EPaIXtW6v+zr+RRp+hqULEpo0owZax6wyRwPOJbWbzjYspQwusTsfVr0ifh4uQ==}
@@ -3586,6 +3598,12 @@ snapshots:
   humanize-url@3.0.0:
     dependencies:
       normalize-url: 7.2.0
+
+  hyparquet-writer@0.18.12:
+    dependencies:
+      hyparquet: 1.35.3
+
+  hyparquet@1.35.3: {}
 
   iconv-lite@0.7.3:
     dependencies:

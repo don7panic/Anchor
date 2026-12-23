@@ -757,7 +757,12 @@ export class AnchorHttpWsServer {
           sendJson(
             res,
             200,
-            await this.runManager.probeCatalog(input.modelId, undefined, input.agentId),
+            await this.runManager.probeCatalog(
+              input.modelId,
+              undefined,
+              input.agentId,
+              input.forceRefresh,
+            ),
           );
         } else {
           const input = researchPreferenceSchema.strict().parse(body.value);
@@ -1170,6 +1175,10 @@ export class AnchorHttpWsServer {
 
     const latestSnapshot = this.repository.getLatestReportSnapshot(sessionId);
     const turns = this.repository.listTurns(sessionId);
+    const latestCompletedReport = [...turns]
+      .reverse()
+      .find((turn) => turn.status === "COMPLETED" && turn.report !== null)?.report;
+    const sessionReport = latestCompletedReport ?? latestSnapshot?.bundle ?? null;
     const evidence = this.repository.listEvidence(sessionId);
     const events = this.repository.listEventsAfter(sessionId, 0);
 
@@ -1179,7 +1188,7 @@ export class AnchorHttpWsServer {
         ...turn,
         report: turn.report ? reportView(turn.report) : null,
       })),
-      report: latestSnapshot ? reportView(latestSnapshot.bundle) : null,
+      report: sessionReport ? reportView(sessionReport) : null,
       evidence: evidence.map(evidenceView),
       events: events.map((event) => this.publicEvent(event)),
     });

@@ -33,11 +33,12 @@ const emit = defineEmits<{
             <button
               type="button"
               :data-testid="'toc-item-' + item.id"
-              class="block w-full truncate rounded-md px-2 py-1.5 text-left text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              :title="item.label"
+              class="block w-full rounded-md px-2 py-1.5 text-left leading-snug text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               :class="item.level >= 3 ? 'pl-4 text-[11px]' : 'font-medium'"
               @click="emit('jump', item)"
             >
-              {{ item.label }}
+              <span class="line-clamp-2">{{ item.label }}</span>
             </button>
           </li>
         </ul>

@@ -46,7 +46,15 @@ import {
   sessionDetailResponseSchema,
   wsServerFrameSchema,
 } from "@anchor/shared";
-import { type ComputedRef, type Ref, computed, ref } from "vue";
+import {
+  type ComputedRef,
+  type Ref,
+  type ShallowRef,
+  computed,
+  customRef,
+  ref,
+  shallowRef,
+} from "vue";
 
 export const LEGACY_TURN_KEY = "__legacy__" as const;
 
@@ -170,6 +178,8 @@ export interface BridgeClient {
   specialistRuns: Ref<SpecialistActivityState[]>;
   eventsByTurn: ComputedRef<Record<string, WorkbenchEvent[]>>;
   turnStreams: ComputedRef<Record<string, TurnStreamState>>;
+  liveRawTraces: ShallowRef<Record<string, string>>;
+  liveThoughtTraces: ShallowRef<Record<string, string>>;
   evidence: Ref<EvidenceRecord[]>;
   report: Ref<ReportBundle | null>;
   rawTrace: Ref<string>;
@@ -196,7 +206,11 @@ export interface BridgeClient {
   readSessionDetail(id: string, signal?: AbortSignal): Promise<SessionDetailResponse>;
   clearCurrentSession(): void;
   resumeSession(id: string, agentId?: string, selection?: ModelSelection): Promise<ResearchSession>;
-  probeCatalog(modelId?: string, agentId?: "codex" | "agy"): Promise<ModelCatalog>;
+  probeCatalog(
+    modelId?: string,
+    agentId?: "codex" | "agy",
+    forceRefresh?: boolean,
+  ): Promise<ModelCatalog>;
   setEngineEnabled(agentId: string, enabled: boolean): Promise<PreflightResponse>;
   setPreference(preference: ResearchPreference): Promise<ResearchPreference>;
   cancelSession(id: string): Promise<CancelSessionResponse>;
@@ -443,6 +457,40 @@ export function applyTurnConfigEvents(
   return turn;
 }
 
+export function isFinalizingOverview(rawTrace: string | undefined): boolean {
+  if (!rawTrace) {
+    return false;
+  }
+  return rawTrace.includes("</anchor-final>") || rawTrace.includes("<anchor-overview>");
+}
+
+export function extractLiveStreamingMarkdown(rawTrace: string | undefined): string {
+  if (!rawTrace) {
+    return "";
+  }
+  let text = rawTrace;
+  const overviewIdx = text.indexOf("<anchor-overview>");
+  if (overviewIdx !== -1) {
+    text = text.slice(0, overviewIdx);
+  }
+  text = text.replace(/<\/?anchor-final>/g, "");
+  text = text.replace(/<\/?anchor-(?:final|overview)?[a-z-]*$/i, "");
+  const lower = text.toLowerCase();
+  const lastFenceIdx = lower.lastIndexOf("```json");
+  if (lastFenceIdx !== -1) {
+    const afterLang = text.slice(lastFenceIdx + "```json".length);
+    if (/^(?:$|\s)/.test(afterLang) && !afterLang.includes("```")) {
+      text = text.slice(0, lastFenceIdx);
+    }
+  }
+  // Strip incomplete trailing [ev_...] citation brackets so raw hashes never flicker mid-stream.
+  text = text.replace(
+    /\[\s*(?:ev|ev_[0-9a-f]{0,8}(?:\s*[,;]\s*(?:e(?:v(?:_[0-9a-f]{0,8})?)?)?)*)\s*$/,
+    "",
+  );
+  return text.trim();
+}
+
 export function createBridgeClient(options: BridgeClientOptions = {}): BridgeClient {
   const fetchImpl = options.fetchImpl ?? defaultFetch;
   const WebSocketImpl =
@@ -459,15 +507,57 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
   const sessionStatus = ref<SessionStatus>("IDLE");
   const turns = ref<SessionTurn[]>([]);
   const skills = ref<SkillSummary[]>([]);
-  const events = ref<WorkbenchEvent[]>([]);
+  let rawEventsList: WorkbenchEvent[] = [];
+  let eventsTrigger: (() => void) | null = null;
+  const events = customRef<WorkbenchEvent[]>((track, trigger) => {
+    eventsTrigger = trigger;
+    return {
+      get() {
+        track();
+        return rawEventsList;
+      },
+      set(next) {
+        rawEventsList = next;
+        trigger();
+      },
+    };
+  });
   const lastSeq = ref(0);
   const toolCalls = ref<ToolCallProgressItem[]>([]);
   const deniedTools = ref<DeniedToolAlert[]>([]);
   const specialistRuns = ref<SpecialistActivityState[]>([]);
   const evidence = ref<EvidenceRecord[]>([]);
   const report = ref<ReportBundle | null>(null);
-  const rawTrace = ref("");
-  const thoughtTrace = ref("");
+  let rawTraceBuffer = "";
+  let rawTraceTrigger: (() => void) | null = null;
+  const rawTrace = customRef<string>((track, trigger) => {
+    rawTraceTrigger = trigger;
+    return {
+      get() {
+        track();
+        return rawTraceBuffer;
+      },
+      set(next) {
+        rawTraceBuffer = next;
+        trigger();
+      },
+    };
+  });
+  let thoughtTraceBuffer = "";
+  let thoughtTraceTrigger: (() => void) | null = null;
+  const thoughtTrace = customRef<string>((track, trigger) => {
+    thoughtTraceTrigger = trigger;
+    return {
+      get() {
+        track();
+        return thoughtTraceBuffer;
+      },
+      set(next) {
+        thoughtTraceBuffer = next;
+        trigger();
+      },
+    };
+  });
   const runError = ref<RunErrorState | null>(null);
   const datasources = ref<DatasourceConfig | null>(null);
   const mcpDiscovery = ref<McpDiscoveryResponse | null>(null);
@@ -476,31 +566,28 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
   const apiError = ref<string | null>(null);
   const connectionError = ref<string | null>(null);
 
+  let eventsByTurnMap: Record<string, WorkbenchEvent[]> = {};
+  let turnStreamsMap: Record<string, TurnStreamState> = {};
+  let liveRawBuffer: Record<string, string> = {};
+  let liveThoughtBuffer: Record<string, string> = {};
+  const liveRawTraces = shallowRef<Record<string, string>>({});
+  const liveThoughtTraces = shallowRef<Record<string, string>>({});
+  const dirtyLiveTurnKeys = new Set<string>();
+  let pendingRafId: number | null = null;
+  let pendingMicrotaskFlush = false;
+  let liveFlushGeneration = 0;
+
+  const eventsByTurnVersion = ref(0);
+  const turnStreamsVersion = ref(0);
+
   const eventsByTurn = computed<Record<string, WorkbenchEvent[]>>(() => {
-    const grouped: Record<string, WorkbenchEvent[]> = {};
-    for (const event of events.value) {
-      const key = resolveTurnBucketKey(event.turnId, turns.value);
-      const bucket = grouped[key];
-      if (bucket) {
-        bucket.push(event);
-      } else {
-        grouped[key] = [event];
-      }
-    }
-    return grouped;
+    void eventsByTurnVersion.value;
+    return eventsByTurnMap;
   });
 
   const turnStreams = computed<Record<string, TurnStreamState>>(() => {
-    const grouped = eventsByTurn.value;
-    const result: Record<string, TurnStreamState> = {};
-    for (const [key, turnEvents] of Object.entries(grouped)) {
-      const streamState = createEmptyTurnStreamState();
-      for (const event of turnEvents) {
-        applyEventToTurnStream(streamState, event);
-      }
-      result[key] = streamState;
-    }
-    return result;
+    void turnStreamsVersion.value;
+    return turnStreamsMap;
   });
 
   const seenSeqs = new Set<number>();
@@ -626,11 +713,150 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     }
   }
 
+  function flushLiveBuffers(): void {
+    if (dirtyLiveTurnKeys.size === 0) {
+      return;
+    }
+    liveRawTraces.value = { ...liveRawBuffer };
+    liveThoughtTraces.value = { ...liveThoughtBuffer };
+    for (const key of dirtyLiveTurnKeys) {
+      const current = turnStreamsMap[key];
+      if (current) {
+        turnStreamsMap[key] = { ...current };
+      }
+    }
+    turnStreamsMap = { ...turnStreamsMap };
+    dirtyLiveTurnKeys.clear();
+    turnStreamsVersion.value += 1;
+    rawTraceTrigger?.();
+    thoughtTraceTrigger?.();
+  }
+
+  function scheduleLiveFlush(): void {
+    if (pendingRafId !== null || pendingMicrotaskFlush) {
+      return;
+    }
+    const gen = liveFlushGeneration;
+    if (typeof globalThis.requestAnimationFrame === "function") {
+      pendingRafId = globalThis.requestAnimationFrame(() => {
+        pendingRafId = null;
+        if (gen === liveFlushGeneration) {
+          flushLiveBuffers();
+        }
+      });
+    } else {
+      pendingMicrotaskFlush = true;
+      queueMicrotask(() => {
+        pendingMicrotaskFlush = false;
+        if (gen === liveFlushGeneration) {
+          flushLiveBuffers();
+        }
+      });
+    }
+  }
+
+  function cancelScheduledLiveFlush(): void {
+    liveFlushGeneration += 1;
+    if (pendingRafId !== null && typeof globalThis.cancelAnimationFrame === "function") {
+      globalThis.cancelAnimationFrame(pendingRafId);
+    }
+    pendingRafId = null;
+    pendingMicrotaskFlush = false;
+    dirtyLiveTurnKeys.clear();
+  }
+
+  function appendEventToTurnCaches(event: WorkbenchEvent, cloneState: boolean): void {
+    const key = resolveTurnBucketKey(event.turnId, turns.value);
+    let bucket = eventsByTurnMap[key];
+    if (bucket) {
+      bucket.push(event);
+    } else {
+      bucket = [event];
+      eventsByTurnMap[key] = bucket;
+    }
+
+    let streamState = turnStreamsMap[key];
+    if (!streamState) {
+      streamState = createEmptyTurnStreamState();
+      turnStreamsMap[key] = streamState;
+    } else if (cloneState) {
+      streamState = { ...streamState };
+      turnStreamsMap[key] = streamState;
+    }
+    applyEventToTurnStream(streamState, event);
+
+    if (event.type === "agent.delta") {
+      if (event.stream === "thought") {
+        liveThoughtBuffer[key] = (liveThoughtBuffer[key] ?? "") + event.text;
+      } else {
+        liveRawBuffer[key] = (liveRawBuffer[key] ?? "") + event.text;
+      }
+    }
+  }
+
+  function rebuildTurnCachesFromRawEvents(): void {
+    const grouped: Record<string, WorkbenchEvent[]> = {};
+    const streams: Record<string, TurnStreamState> = {};
+    const nextLiveRaw: Record<string, string> = {};
+    const nextLiveThought: Record<string, string> = {};
+    for (const event of rawEventsList) {
+      const key = resolveTurnBucketKey(event.turnId, turns.value);
+      const bucket = grouped[key];
+      if (bucket) {
+        bucket.push(event);
+      } else {
+        grouped[key] = [event];
+      }
+      let streamState = streams[key];
+      if (!streamState) {
+        streamState = createEmptyTurnStreamState();
+        streams[key] = streamState;
+      }
+      applyEventToTurnStream(streamState, event);
+      if (event.type === "agent.delta") {
+        if (event.stream === "thought") {
+          nextLiveThought[key] = (nextLiveThought[key] ?? "") + event.text;
+        } else {
+          nextLiveRaw[key] = (nextLiveRaw[key] ?? "") + event.text;
+        }
+      }
+    }
+    eventsByTurnMap = grouped;
+    turnStreamsMap = streams;
+    liveRawBuffer = nextLiveRaw;
+    liveThoughtBuffer = nextLiveThought;
+    liveRawTraces.value = { ...nextLiveRaw };
+    liveThoughtTraces.value = { ...nextLiveThought };
+    dirtyLiveTurnKeys.clear();
+    eventsByTurnVersion.value += 1;
+    turnStreamsVersion.value += 1;
+  }
+
+  function ingestLiveAgentDelta(event: WorkbenchEvent & { type: "agent.delta" }): void {
+    if (seenSeqs.has(event.seq)) {
+      return;
+    }
+    seenSeqs.add(event.seq);
+    if (event.seq > lastSeq.value) {
+      lastSeq.value = event.seq;
+    }
+    rawEventsList.push(event);
+    if (event.stream === "thought") {
+      thoughtTraceBuffer += event.text;
+    } else {
+      rawTraceBuffer += event.text;
+    }
+    appendEventToTurnCaches(event, false);
+    const key = resolveTurnBucketKey(event.turnId, turns.value);
+    dirtyLiveTurnKeys.add(key);
+    scheduleLiveFlush();
+  }
+
   function upsertTurn(initial: SessionTurn, afterSeq = 0): void {
     // WS can confirm a turn before its HTTP creation/resume response arrives.
     const turn = applyTurnConfigEvents(
       initial,
-      events.value.filter((event) => event.seq > afterSeq),
+      rawEventsList.filter((event) => event.seq > afterSeq),
     );
     const idx = turns.value.findIndex((item) => item.id === turn.id);
     if (idx >= 0) {
@@ -639,6 +865,9 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
       turns.value = next.sort((a, b) => a.turnIndex - b.turnIndex);
     } else {
       turns.value = [...turns.value, turn].sort((a, b) => a.turnIndex - b.turnIndex);
+    }
+    if (rawEventsList.some((event) => event.turnId === undefined)) {
+      rebuildTurnCachesFromRawEvents();
     }
   }
 
@@ -671,8 +900,10 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     toolCalls.value = [];
     deniedTools.value = [];
     specialistRuns.value = [];
-    rawTrace.value = "";
-    thoughtTrace.value = "";
+    rawTraceBuffer = "";
+    thoughtTraceBuffer = "";
+    rawTraceTrigger?.();
+    thoughtTraceTrigger?.();
     runError.value = null;
   }
 
@@ -685,10 +916,20 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
 
   function resetSessionState(): void {
     abortBackgroundRefresh();
+    cancelScheduledLiveFlush();
     socketAttempt += 1;
     subscribedSessionId = null;
     seenSeqs.clear();
-    events.value = [];
+    rawEventsList = [];
+    eventsTrigger?.();
+    eventsByTurnMap = {};
+    turnStreamsMap = {};
+    liveRawBuffer = {};
+    liveThoughtBuffer = {};
+    liveRawTraces.value = {};
+    liveThoughtTraces.value = {};
+    eventsByTurnVersion.value += 1;
+    turnStreamsVersion.value += 1;
     turns.value = [];
     lastSeq.value = 0;
     evidence.value = [];
@@ -760,9 +1001,11 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
       }
       case "agent.delta": {
         if (event.stream === "thought") {
-          thoughtTrace.value += event.text;
+          thoughtTraceBuffer += event.text;
+          thoughtTraceTrigger?.();
         } else {
-          rawTrace.value += event.text;
+          rawTraceBuffer += event.text;
+          rawTraceTrigger?.();
         }
         break;
       }
@@ -813,6 +1056,7 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     for (const item of sorted) {
       applySingleEvent(item);
     }
+    rebuildTurnCachesFromRawEvents();
   }
 
   function ingestEvents(incoming: readonly WorkbenchEvent[]): void {
@@ -834,14 +1078,23 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     }
 
     fresh.sort((a, b) => a.seq - b.seq);
-    const currentLast = events.value[events.value.length - 1]?.seq ?? -1;
+    const currentLast = rawEventsList[rawEventsList.length - 1]?.seq ?? -1;
     const firstFresh = fresh[0];
 
     if (firstFresh && firstFresh.seq > currentLast) {
-      events.value = [...events.value, ...fresh];
+      rawEventsList = [...rawEventsList, ...fresh];
       for (const item of fresh) {
         applySingleEvent(item);
+        appendEventToTurnCaches(item, true);
       }
+      eventsByTurnMap = { ...eventsByTurnMap };
+      turnStreamsMap = { ...turnStreamsMap };
+      liveRawTraces.value = { ...liveRawBuffer };
+      liveThoughtTraces.value = { ...liveThoughtBuffer };
+      dirtyLiveTurnKeys.clear();
+      eventsTrigger?.();
+      eventsByTurnVersion.value += 1;
+      turnStreamsVersion.value += 1;
       const tail = fresh[fresh.length - 1];
       if (tail && tail.seq > lastSeq.value) {
         lastSeq.value = tail.seq;
@@ -849,8 +1102,9 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
       return;
     }
 
-    const merged = [...events.value, ...fresh].sort((a, b) => a.seq - b.seq);
-    events.value = merged;
+    const merged = [...rawEventsList, ...fresh].sort((a, b) => a.seq - b.seq);
+    rawEventsList = merged;
+    eventsTrigger?.();
     const highest = merged[merged.length - 1];
     if (highest && highest.seq > lastSeq.value) {
       lastSeq.value = highest.seq;
@@ -1017,6 +1271,9 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     activeSession.value = data.session;
     sessionStatus.value = data.session.status;
     turns.value = [...(data.turns ?? [])].sort((a, b) => a.turnIndex - b.turnIndex);
+    if (rawEventsList.some((event) => event.turnId === undefined)) {
+      rebuildTurnCachesFromRawEvents();
+    }
     report.value = data.report;
     upsertSessionInList(data.session);
     // Already-seen WS events may be newer than the detail snapshot.
@@ -1177,13 +1434,18 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
   function probeCatalog(
     modelId?: string,
     agentId: "codex" | "agy" = "codex",
+    forceRefresh?: boolean,
   ): Promise<ModelCatalog> {
     return requestJson(
       "/api/model-catalog",
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ agentId, ...(modelId ? { modelId } : {}) }),
+        body: JSON.stringify({
+          agentId,
+          ...(modelId ? { modelId } : {}),
+          ...(forceRefresh === true ? { forceRefresh: true } : {}),
+        }),
       },
       catalogSchema,
     );
@@ -1432,10 +1694,21 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
         if (parsed.data.event.sessionId !== subscribedSessionId) {
           return;
         }
-        const isNewEvent = !seenSeqs.has(parsed.data.event.seq);
-        ingestEvents([parsed.data.event]);
-        if (isNewEvent && isTerminalRefreshEvent(parsed.data.event)) {
-          void refreshSessionDetailQuietly(parsed.data.event.sessionId);
+        const incomingEvent = parsed.data.event;
+        if (seenSeqs.has(incomingEvent.seq)) {
+          return;
+        }
+        const currentLast = rawEventsList[rawEventsList.length - 1]?.seq ?? -1;
+        if (incomingEvent.type === "agent.delta" && incomingEvent.seq > currentLast) {
+          ingestLiveAgentDelta(incomingEvent);
+          return;
+        }
+        if (dirtyLiveTurnKeys.size > 0) {
+          flushLiveBuffers();
+        }
+        ingestEvents([incomingEvent]);
+        if (isTerminalRefreshEvent(incomingEvent)) {
+          void refreshSessionDetailQuietly(incomingEvent.sessionId);
         }
       }
     };
@@ -1479,6 +1752,7 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     socketAttempt += 1;
     abortBackgroundRefresh();
     clearReconnectTimer();
+    cancelScheduledLiveFlush();
     const previous = activeSocket;
     activeSocket = null;
     detachAndCloseSocket(previous);
@@ -1503,6 +1777,8 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     specialistRuns,
     eventsByTurn,
     turnStreams,
+    liveRawTraces,
+    liveThoughtTraces,
     evidence,
     report,
     rawTrace,

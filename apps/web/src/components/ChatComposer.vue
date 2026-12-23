@@ -539,14 +539,14 @@ defineExpose({
               :title="'当前配置：' + displayConfigSummary"
             >
               <SlidersHorizontal class="h-3.5 w-3.5 shrink-0" />
-              <span class="max-w-[140px] truncate">{{ displayConfigSummary }}</span>
+              <span class="max-w-[168px] truncate">{{ displayConfigSummary }}</span>
             </summary>
             <div
               class="absolute right-0 z-40 w-[min(340px,calc(100vw-2rem))] space-y-3 rounded-xl border border-border/80 bg-popover p-3.5 text-popover-foreground shadow-xl"
               :class="popoverPlacement === 'bottom' ? 'top-full mt-2' : 'bottom-full mb-2'"
             >
               <div class="flex items-center justify-between border-b border-border/60 pb-2">
-                <span class="text-xs font-semibold text-foreground">研究引擎与模型配置</span>
+                <span class="text-xs font-semibold text-foreground">分析模型配置</span>
                 <span class="text-[10px] text-muted-foreground">自动保存</span>
               </div>
               <div class="space-y-2.5">
@@ -589,7 +589,7 @@ defineExpose({
             :disabled="isRunning || submitting || disabled || submitDisabled || !canSubmit"
             class="h-8 gap-1.5 rounded-full px-3.5 text-xs font-medium shadow-sm"
           >
-            <span>{{ submitting ? "正在启动..." : enginePreparing ? "引擎准备中..." : submitLabel }}</span>
+            <span>{{ submitting ? "正在启动..." : submitLabel }}</span>
             <ArrowUp class="h-3.5 w-3.5" />
           </Button>
         </div>

@@ -3,7 +3,12 @@ import SpecialistActivityCard from "@/components/SpecialistActivityCard.vue";
 import StageTimeline from "@/components/StageTimeline.vue";
 import Badge from "@/components/ui/Badge.vue";
 import Collapsible from "@/components/ui/Collapsible.vue";
-import type { SpecialistActivityState, TurnStreamState } from "@/composables/useBridgeClient";
+import {
+  type SpecialistActivityState,
+  type TurnStreamState,
+  extractLiveStreamingMarkdown,
+  isFinalizingOverview,
+} from "@/composables/useBridgeClient";
 import { turnProgress } from "@/utils/adapters/research-progress";
 import { sanitizeDisplayText } from "@/utils/export-report";
 import type { SessionTurn, WorkbenchEvent } from "@anchor/shared";
@@ -19,7 +24,11 @@ const props = defineProps<{
 const emit = defineEmits<{
   selectEvidence: [evidenceId: string, specialist?: SpecialistActivityState];
 }>();
-const processOpen = ref(props.turn.status !== "COMPLETED");
+const hasLiveStream = computed(
+  () => extractLiveStreamingMarkdown(props.stream?.rawTrace).length > 0,
+);
+const finalizingOverview = computed(() => isFinalizingOverview(props.stream?.rawTrace));
+const processOpen = ref(props.turn.status !== "COMPLETED" && !hasLiveStream.value);
 const nowTick = ref(Date.now());
 let elapsedTimer: ReturnType<typeof setInterval> | undefined;
 function syncElapsedTimer(status: SessionTurn["status"]) {
@@ -40,9 +49,14 @@ watch(
   (next, previous) => {
     syncElapsedTimer(next);
     if (next === "COMPLETED") processOpen.value = false;
-    else if (next !== previous) processOpen.value = true;
+    else if (next !== previous) processOpen.value = next !== "RUNNING" || !hasLiveStream.value;
   },
 );
+watch(hasLiveStream, (next, previous) => {
+  if (next && !previous && props.turn.status === "RUNNING") {
+    processOpen.value = false;
+  }
+});
 onUnmounted(() => {
   if (elapsedTimer) clearInterval(elapsedTimer);
 });
@@ -56,6 +70,18 @@ const elapsedLabel = computed(() => {
 const progress = computed(() => turnProgress(props.turn, props.events, props.sessionTurns));
 const specialistRuns = computed(() => progress.value.specialists);
 const processSummaryText = computed(() => progress.value.summary);
+const headerStatusTitle = computed(() => {
+  if (props.turn.status === "RUNNING") {
+    if (hasLiveStream.value) {
+      return finalizingOverview.value ? "正在整理核心结论与核验" : "正在实时撰写研报";
+    }
+    return props.turn.mode === "plan" ? "计划制定中" : "研究进行中";
+  }
+  if (props.turn.status === "FAILED") return "研究失败";
+  if (props.turn.status === "INTERRUPTED") return "研究已中断";
+  if (props.turn.status === "PAUSED_QUOTA") return "研究已暂停";
+  return props.turn.mode === "plan" ? "计划已完成" : "研究过程与专家协作";
+});
 function handleSpecialistViewEvidence(id: string, specialist: SpecialistActivityState) {
   emit("selectEvidence", id, specialist);
 }
@@ -88,7 +114,7 @@ function handleSpecialistViewEvidence(id: string, specialist: SpecialistActivity
               <XCircle v-else class="h-3.5 w-3.5 shrink-0 text-destructive" />
 
               <span class="font-medium text-foreground">
-                {{ turn.status === "RUNNING" ? (turn.mode === "plan" ? "计划制定中" : "研究进行中") : turn.status === "FAILED" ? "研究失败" : turn.status === "INTERRUPTED" ? "研究已中断" : turn.status === "PAUSED_QUOTA" ? "研究已暂停" : turn.mode === "plan" ? "计划已完成" : "研究过程与专家协作" }}
+                {{ headerStatusTitle }}
               </span>
               <span class="min-w-0 text-left text-muted-foreground">{{ processSummaryText }}</span>
             </div>
@@ -140,11 +166,13 @@ function handleSpecialistViewEvidence(id: string, specialist: SpecialistActivity
             :new-evidence-count="progress.newEvidence.length"
             :session-status="turn.status"
             :run-error="stream?.runError ?? null"
+            :has-live-stream="hasLiveStream"
+            :finalizing-overview="finalizingOverview"
             @select-evidence="id => emit('selectEvidence', id)"
           />
 
           <div
-            v-if="turn.status === 'RUNNING'"
+            v-if="turn.status === 'RUNNING' && !hasLiveStream"
             data-testid="turn-live-skeleton"
             class="space-y-2 rounded-xl border border-border/60 bg-card/60 p-3.5"
           >

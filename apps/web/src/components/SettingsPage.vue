@@ -180,20 +180,20 @@ const navItems: ReadonlyArray<{
 }> = [
   {
     id: "acp",
-    label: "AI 引擎 (ACP)",
-    subtitle: "本机代理与专属模型",
+    label: "分析模型",
+    subtitle: "本地模型与推理深度",
     keywords: "acp agent engine codex agy antigravity model effort 引擎 模型 推理",
   },
   {
     id: "mcp",
-    label: "数据源 (MCP)",
-    subtitle: "行情、财报与凭证",
-    keywords: "mcp datasource yahoo longbridge longport 行情 财报 凭证 数据源",
+    label: "行情与数据",
+    subtitle: "实时行情源与授权",
+    keywords: "mcp datasource yahoo longbridge longport oauth 行情 财报 凭证 数据源",
   },
   {
     id: "appearance",
-    label: "界面与偏好",
-    subtitle: "主题与涨跌色",
+    label: "外观与习惯",
+    subtitle: "主题风格与涨跌色",
     keywords: "appearance theme dark light color red green 外观 主题 深色 浅色 红涨绿跌",
   },
 ];
@@ -245,7 +245,7 @@ watch(filteredNavItems, (items) => {
             v-model="searchQuery"
             type="text"
             aria-label="搜索设置"
-            placeholder="搜索设置 (ACP / MCP)…"
+            placeholder="搜索设置项…"
             class="h-8 w-full rounded-lg border border-border/70 bg-background pl-8 pr-2.5 text-xs placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           />
         </div>
@@ -291,9 +291,9 @@ watch(filteredNavItems, (items) => {
         <div v-if="activeTab === 'acp'" data-testid="onboarding-wizard" class="space-y-6">
           <header class="flex flex-wrap items-start justify-between gap-3 border-b border-border/60 pb-4">
             <div class="space-y-1">
-              <h1 class="research-heading text-xl font-semibold tracking-tight text-foreground">AI 引擎 (ACP)</h1>
+              <h1 class="research-heading text-xl font-semibold tracking-tight text-foreground">分析模型</h1>
               <p class="text-xs text-muted-foreground">
-                管理本机已安装的 ACP 代理引擎，每个引擎独立绑定各自的可用模型与推理强度。
+                管理本机已登录的分析引擎，为每个引擎独立配置默认模型与推理深度。
               </p>
             </div>
             <div class="flex items-center gap-2">
@@ -346,15 +346,12 @@ watch(filteredNavItems, (items) => {
                     : 'border-border/80'
                 "
               >
-                <div class="flex items-start justify-between gap-4 p-5">
-                  <div class="min-w-0 flex-1 space-y-1.5">
+                <div class="flex items-start justify-between gap-4 px-5 py-4">
+                  <div class="min-w-0 flex-1 space-y-1">
                     <div class="flex flex-wrap items-center gap-2">
                       <CheckCircle2 v-if="agent.available" class="size-4 shrink-0 text-emerald-600" />
                       <XCircle v-else class="size-4 shrink-0 text-destructive" />
                       <span class="text-sm font-semibold text-foreground">{{ agent.name ?? agent.id }}</span>
-                      <code class="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                        {{ agent.command }}
-                      </code>
                       <Badge
                         :data-testid="`onboarding-agent-status-${agent.id}`"
                         :variant="agent.available ? 'secondary' : 'outline'"
@@ -410,12 +407,10 @@ watch(filteredNavItems, (items) => {
                 <div
                   v-if="agent.available && agent.enabled !== false && (agent.id === 'codex' || agent.id === 'agy')"
                   :data-testid="`${agent.id}-agent-model-config`"
-                  class="border-t border-border/60 bg-muted/20 px-5 py-4"
+                  class="border-t border-border/60 bg-muted/15 px-5 py-3.5"
                 >
-                  <p class="mb-3 text-[11px] font-medium text-muted-foreground">
-                    {{ agent.name ?? agent.id }} 专属模型与推理强度（从当前 {{ agent.command }} 会话实时获取）
-                  </p>
                   <ModelSelector
+                    layout="inline"
                     :catalog="agentModels[agent.id]?.catalog ?? null"
                     :model-id="agentModels[agent.id]?.modelId"
                     :effort-id="agentModels[agent.id]?.effortId"
@@ -440,7 +435,7 @@ watch(filteredNavItems, (items) => {
 
           <section class="space-y-3 border-t border-border/60 pt-5" data-testid="onboarding-datasources">
             <div class="flex items-center justify-between">
-              <h2 class="text-sm font-semibold text-foreground">数据源连接概览</h2>
+              <h2 class="text-sm font-semibold text-foreground">行情数据源状态</h2>
               <Button
                 size="sm"
                 variant="ghost"
@@ -448,30 +443,23 @@ watch(filteredNavItems, (items) => {
                 class="h-7 text-xs text-primary"
                 @click="emit('update:activeTab', 'mcp')"
               >
-                管理 MCP 数据源 →
+                管理行情与数据 →
               </Button>
             </div>
-            <div class="grid gap-3 sm:grid-cols-3">
+            <div class="grid gap-3 sm:grid-cols-2">
               <div data-testid="onboarding-ds-yahoo" class="rounded-xl border border-border/70 bg-card p-3.5">
                 <div class="flex items-center justify-between">
                   <span class="text-xs font-semibold">Yahoo Finance</span>
                   <span class="h-2 w-2 rounded-full" :class="preflight?.datasources.yahoo ? 'bg-emerald-500' : 'bg-muted-foreground'" />
                 </div>
-                <p class="mt-1 text-[11px] text-muted-foreground">{{ preflight?.datasources.yahoo ? "内置免费行情 · 就绪" : "未连接" }}</p>
-              </div>
-              <div data-testid="onboarding-ds-longport-duplicate" class="hidden">
-                <div class="flex items-center justify-between">
-                  <span class="text-xs font-semibold">Longbridge</span>
-                  <span class="h-2 w-2 rounded-full" :class="preflight?.datasources.longport.configured ? 'bg-emerald-500' : 'bg-amber-500'" />
-                </div>
-                <p class="mt-1 text-[11px] text-muted-foreground">{{ preflight?.datasources.longport.configured ? "已连接" : "需要 OAuth 授权" }}</p>
+                <p class="mt-1 text-[11px] text-muted-foreground">{{ preflight?.datasources.yahoo ? "内置免费行情 · 已就绪" : "未连接" }}</p>
               </div>
               <div data-testid="onboarding-ds-longport" class="rounded-xl border border-border/70 bg-card p-3.5">
                 <div class="flex items-center justify-between">
-                  <span class="text-xs font-semibold">Longbridge</span>
+                  <span class="text-xs font-semibold">Longbridge 长桥行情</span>
                   <span class="h-2 w-2 rounded-full" :class="preflight?.datasources.longport.configured ? 'bg-emerald-500' : 'bg-muted-foreground/40'" />
                 </div>
-                <p class="mt-1 text-[11px] text-muted-foreground">{{ preflight?.datasources.longport.configured ? "已配置" : "可选只读行情" }}</p>
+                <p class="mt-1 text-[11px] text-muted-foreground">{{ preflight?.datasources.longport.configured ? "已授权 · 只读行情就绪" : "可选增强行情" }}</p>
               </div>
             </div>
           </section>
@@ -484,22 +472,38 @@ watch(filteredNavItems, (items) => {
           class="space-y-6"
           @submit.prevent="handleSaveDatasources"
         >
-          <header class="space-y-1 border-b border-border/60 pb-4">
-            <h1 class="research-heading text-xl font-semibold tracking-tight text-foreground">数据源 (MCP)</h1>
-            <p class="text-xs text-muted-foreground">
-              所有外部数据源通过 Bridge 只读 MCP 代理接入，凭证仅保存在本机 0600 权限文件中。
-            </p>
+          <header class="sticky top-0 z-10 -mx-2 flex flex-wrap items-center justify-between gap-3 border-b border-border/60 bg-background/95 px-2 pb-4 pt-1 backdrop-blur">
+            <div class="space-y-0.5">
+              <h1 class="research-heading text-xl font-semibold tracking-tight text-foreground">行情与数据</h1>
+              <p class="text-xs text-muted-foreground">
+                管理实时行情、财务与市场数据源授权。
+              </p>
+            </div>
+            <div class="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="refresh-datasources-btn"
+                class="h-8 gap-1.5 text-xs"
+                @click="emit('refreshDatasources')"
+              >
+                <RefreshCw class="size-3.5" />
+                刷新
+              </Button>
+              <Button type="submit" size="sm" data-testid="save-datasources-btn" :disabled="savingDatasources" class="h-8 px-3.5 text-xs">
+                {{ savingDatasources ? "保存中..." : "保存配置" }}
+              </Button>
+            </div>
           </header>
 
-          <Alert
+          <div
             data-testid="datasource-security-notice"
-            title="安全保障：仅只读行情白名单、物理屏蔽下单工具"
-            description="所有外部 MCP 数据源均经过只读白名单物理过滤，禁止任何下单、撤单或资金写操作；凭证仅注入本地数据子进程，不会传入 AI 模型。"
+            class="flex items-center gap-2 rounded-xl border border-border/60 bg-muted/20 px-3.5 py-2.5 text-[11px] text-muted-foreground"
           >
-            <template #icon>
-              <ShieldCheck class="size-4 text-primary" />
-            </template>
-          </Alert>
+            <ShieldCheck class="size-4 shrink-0 text-primary" />
+            <span>安全保护：所有外部行情源均经只读白名单过滤，物理禁止下单与资金操作，授权凭证仅保存在本机。</span>
+          </div>
 
           <Alert
             v-if="localValidationError || datasourceError"
@@ -641,29 +645,44 @@ watch(filteredNavItems, (items) => {
                 <span>启用 Longbridge 只读行情数据源</span>
               </label>
 
-              <p v-if="datasources?.longport.runtime" data-testid="longport-runtime" class="text-xs text-muted-foreground">
-                {{ datasources.longport.runtime.guidance }} {{ datasources.longport.runtime.reachable ? '可用接口：' + datasources.longport.runtime.tools.length : '' }}
+              <p v-if="datasources?.longport.runtime" data-testid="longport-runtime" class="flex items-center gap-2 text-xs text-muted-foreground">
+                <span class="h-1.5 w-1.5 shrink-0 rounded-full" :class="datasources.longport.runtime.reachable ? 'bg-emerald-500' : 'bg-amber-500'" />
+                <span>{{ datasources.longport.runtime.guidance }} {{ datasources.longport.runtime.reachable ? `（当前已启用 ${datasources.longport.runtime.tools.length} 项行情接口）` : '' }}</span>
               </p>
-              <div v-if="longportEnabled || datasources?.longport.configured" class="space-y-2.5">
-                <label class="block text-xs font-medium">接入方式
-                  <select v-model="longportTransport" data-testid="longport-transport" class="ml-2 rounded border border-input bg-background p-1">
-                    <option value="hosted">官方在线 OAuth</option>
+              <div v-if="longportEnabled || datasources?.longport.configured" class="space-y-3 rounded-xl border border-border/60 bg-muted/15 p-4">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <label for="longport-transport-select" class="text-xs font-medium text-foreground">接入方式</label>
+                  <select
+                    id="longport-transport-select"
+                    v-model="longportTransport"
+                    data-testid="longport-transport"
+                    class="h-8 rounded-lg border border-input bg-background px-2.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <option value="hosted">官方在线 OAuth（推荐）</option>
                     <option value="stdio">本机兼容程序（三项凭证）</option>
                   </select>
-                </label>
-                <label v-if="longportTransport === 'hosted'" class="block space-y-1 text-xs">
-                  <span>LongPort OAuth access token（官方账户授权后取得）</span>
-                  <input v-model="longportOAuthToken" data-testid="longport-oauth-token-input" type="password" autocomplete="off" class="block h-9 w-full rounded-lg border border-input bg-background px-2.5 text-xs" />
-                </label>
-                <button
-                  v-if="longportTransport === 'hosted'"
-                  type="button"
-                  data-testid="longport-oauth-connect"
-                  class="rounded-lg border border-primary/40 px-3 py-2 text-xs font-medium text-primary hover:bg-primary/10"
-                  @click="emit('startLongbridgeOAuth')"
-                >
-                  扫码连接 Longbridge
-                </button>
+                </div>
+                <div v-if="longportTransport === 'hosted'" class="space-y-2.5">
+                  <label class="block space-y-1 text-xs">
+                    <span class="text-[11px] font-medium text-muted-foreground">Longbridge OAuth 授权令牌</span>
+                    <input
+                      v-model="longportOAuthToken"
+                      data-testid="longport-oauth-token-input"
+                      type="password"
+                      autocomplete="off"
+                      :placeholder="datasources?.longport.configured ? '已授权并安全保存（留空保持不变，输入新令牌可更新）' : '输入授权后的 Access Token，或点击下方扫码连接'"
+                      class="block h-9 w-full rounded-lg border border-input bg-background px-2.5 text-xs placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    data-testid="longport-oauth-connect"
+                    class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-primary/40 bg-background px-3 text-xs font-medium text-primary transition-colors hover:bg-primary/10"
+                    @click="emit('startLongbridgeOAuth')"
+                  >
+                    扫码连接 Longbridge
+                  </button>
+                </div>
                 <template v-else>
                 <p class="text-[11px] leading-relaxed text-muted-foreground">
                   本机模式仅支持已有可执行的 stdio 兼容版本，请填入 <code class="font-mono">open.longportapp.com</code> 的三项凭证：
@@ -721,7 +740,7 @@ watch(filteredNavItems, (items) => {
                 class="pt-1"
               >
                 <summary class="cursor-pointer text-xs text-muted-foreground hover:text-foreground">
-                  查看已开放的 {{ datasources.longport.readOnlyAllowlist.length }} 项只读行情接口白名单
+                  查看支持的 {{ datasources.longport.readOnlyAllowlist.length }} 项只读白名单范围
                 </summary>
                 <div class="mt-2 flex flex-wrap gap-1.5">
                   <Badge
@@ -736,37 +755,15 @@ watch(filteredNavItems, (items) => {
               </details>
             </div>
           </div>
-
-          <div class="flex items-center justify-between border-t border-border/60 pt-4">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              data-testid="refresh-datasources-btn"
-              class="h-8 gap-1.5 text-xs"
-              @click="emit('refreshDatasources')"
-            >
-              <RefreshCw class="size-3.5" />
-              刷新状态
-            </Button>
-            <div class="flex items-center gap-2">
-              <Button type="button" variant="ghost" size="sm" class="h-8 text-xs" @click="emit('back')">
-                返回工作台
-              </Button>
-              <Button type="submit" size="sm" data-testid="save-datasources-btn" :disabled="savingDatasources" class="h-8 text-xs">
-                {{ savingDatasources ? "保存中..." : "保存配置" }}
-              </Button>
-            </div>
-          </div>
         </form>
 
         <!-- Appearance Tab -->
         <div v-else class="space-y-6">
           <header class="space-y-1 border-b border-border/60 pb-4">
-            <h1 class="research-heading text-xl font-semibold tracking-tight text-foreground">界面与偏好</h1>
-            <p class="text-xs text-muted-foreground">切换深浅色主题与美港股 / A 股涨跌色习惯，即时生效并自动保存。</p>
+            <h1 class="research-heading text-xl font-semibold tracking-tight text-foreground">外观与习惯</h1>
+            <p class="text-xs text-muted-foreground">调整界面主题与美港股 / A 股行情涨跌色，所有更改即时生效。</p>
           </header>
-          <div class="rounded-xl border border-border/80 bg-card p-5">
+          <div class="rounded-2xl border border-border/80 bg-card p-5 shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
             <AppearanceSettings />
           </div>
         </div>

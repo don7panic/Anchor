@@ -10,6 +10,7 @@ import {
   type SpecialistRole,
   WORKBENCH_SCHEMA_VERSION,
   type WorkbenchEvent,
+  catalogSchema,
   citationsOf,
   modelSelectionSchema,
 } from "@anchor/shared";
@@ -20,7 +21,7 @@ import {
   resolveCodexAcpExecutable,
   resolveCodexExecutable,
 } from "../acp/agent-profiles.js";
-import { AUTO_OVERVIEW_REQUIREMENT } from "../acp/final-report.js";
+import { AUTO_OVERVIEW_REQUIREMENT, FINAL_END, FINAL_START } from "../acp/final-report.js";
 import {
   type AcpRunResult,
   AcpRunnerError,
@@ -49,19 +50,31 @@ import { validatedOverview } from "../server/research-overview.js";
 import { listSkillSummaries, loadCatalogSkill } from "../skills/loader.js";
 
 export const DEFAULT_RUN_TIMEOUT_MS = 10 * 60 * 1000;
-export const DEFAULT_MAX_TOOL_CALLS = 30;
+export const DEFAULT_MAX_TOOL_CALLS = 45;
 export const MAX_PRIOR_EVIDENCE_MANIFEST_BYTES = 4096;
 export const MAX_PRIOR_TURNS_CONTEXT_BYTES = 8192;
 export const MAX_APPROVED_PLAN_BYTES = 32 * 1024;
 export const DEFAULT_SKILL_ID = "equity-full-analysis";
-export const DEFAULT_SPECIALIST_MAX_CONCURRENCY = 2;
+export const DEFAULT_SPECIALIST_MAX_CONCURRENCY = 4;
 export const DEFAULT_SPECIALIST_TIMEOUT_MS = 3 * 60 * 1000;
-export const DEFAULT_SPECIALIST_MAX_TOOL_CALLS = 15;
+export const DEFAULT_SPECIALIST_MAX_TOOL_CALLS = 25;
 export const MAX_SPECIALIST_BRIEF_CHARS = 240;
+export const DEFAULT_CATALOG_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+export const DELTA_BATCH_FLUSH_MS = 40;
+export const DELTA_BATCH_MAX_BYTES = 2048;
 
 const EVIDENCE_ID_GLOBAL_RE = /\bev_[0-9a-f]{8}\b/g;
-const SHARED_TOOL_BUDGET_LIMIT = 30;
+const SHARED_TOOL_BUDGET_LIMIT = 45;
 const EVIDENCE_READ_RESERVE = 4;
+const META_TOOL_CIRCUIT_BREAKER_LIMIT = 100;
+const READ_ONLY_META_TOOLS = new Set(["list_evidence", "get_evidence", "use_skill"]);
+const MIN_SALVAGE_DRAFT_CHARS = 200;
+const SALVAGE_DRAFT_BANNER = "> ⚠️ 本轮研究在收尾前达到运行上限，以下为已生成的分析内容";
+
+interface CatalogCacheEntry {
+  catalog: ModelCatalog;
+  cachedAt: number;
+}
 
 interface SharedToolBudget {
   used: number;
@@ -70,18 +83,45 @@ interface SharedToolBudget {
 }
 
 function createSharedToolBudget(maxToolCalls: number): SharedToolBudget {
-  const limit = SHARED_TOOL_BUDGET_LIMIT;
-  const effectiveToolLimit = Math.min(limit, Math.max(0, maxToolCalls));
+  const limit = Math.min(SHARED_TOOL_BUDGET_LIMIT, Math.max(0, maxToolCalls));
   return {
     used: 0,
     limit,
-    softLimit: Math.max(0, effectiveToolLimit - EVIDENCE_READ_RESERVE),
+    softLimit: Math.max(0, limit - EVIDENCE_READ_RESERVE),
   };
+}
+
+function resolveMcpToolCallLimit(effectiveLimit: number): number {
+  return Math.max(effectiveLimit, META_TOOL_CIRCUIT_BREAKER_LIMIT);
+}
+
+function extractSalvagedDraft(streamedText: string): string | undefined {
+  let body = streamedText.trim();
+  if (body.length === 0) return undefined;
+
+  const finalStartIdx = body.lastIndexOf(FINAL_START);
+  if (finalStartIdx >= 0) {
+    body = body.slice(finalStartIdx + FINAL_START.length);
+  }
+  const finalEndIdx = body.indexOf(FINAL_END);
+  if (finalEndIdx >= 0) {
+    body = body.slice(0, finalEndIdx);
+  }
+  const overviewStartIdx = body.indexOf("<anchor-overview>");
+  if (overviewStartIdx >= 0) {
+    body = body.slice(0, overviewStartIdx);
+  }
+  body = body.trim();
+  if (body.length < MIN_SALVAGE_DRAFT_CHARS) {
+    return undefined;
+  }
+  return `${SALVAGE_DRAFT_BANNER}\n\n${body}`;
 }
 
 export interface AcpSessionRunnerLike {
   run(prompt: string): Promise<AcpRunResult>;
   terminate(): Promise<void>;
+  probe?: () => Promise<ModelCatalog>;
 }
 
 export interface RunManagerOptions {
@@ -96,7 +136,9 @@ export interface RunManagerOptions {
   specialistMaxConcurrency?: number;
   specialistTimeoutMs?: number;
   specialistMaxToolCalls?: number;
+  catalogCacheTtlMs?: number;
   shutdownGraceMs?: number;
+  deltaBatchFlushMs?: number;
   stdioShimCommand?: string;
   stdioShimArgs?: readonly string[];
   onEvent?: (event: WorkbenchEvent) => void;
@@ -180,13 +222,22 @@ interface ActiveSpecialist {
   agent: SpecialistRole;
   label: string;
   briefPreview: string;
+  sharedBudget: SharedToolBudget;
   runner: AcpSessionRunnerLike;
   timer: ReturnType<typeof setTimeout>;
   abortMessage?: string;
 }
 
+interface PendingDeltaBatch {
+  stream: "message" | "thought";
+  text: string;
+  bytes: number;
+  timer: ReturnType<typeof setTimeout> | undefined;
+}
+
 interface ActiveRun {
   sessionId: string;
+  sessionTitle: string;
   runId: string;
   turnId: string;
   generation: number;
@@ -200,6 +251,8 @@ interface ActiveRun {
   runnerOptions: AcpSessionRunnerOptions;
   maxToolCalls: number;
   sharedBudget: SharedToolBudget;
+  streamedBuffer: { message: string };
+  pendingDelta: PendingDeltaBatch | undefined;
   runTimeoutMs: number;
   startedAtMs: number;
   extraEnv?: Record<string, string>;
@@ -479,7 +532,9 @@ export class RunManager {
   private readonly specialistMaxConcurrency: number;
   private readonly specialistTimeoutMs: number;
   private readonly specialistMaxToolCalls: number;
+  private readonly catalogCacheTtlMs: number;
   private readonly shutdownGraceMs: number;
+  private readonly deltaBatchFlushMs: number;
   private readonly now: () => string;
 
   private readonly activeRuns = new Map<string, ActiveRun>();
@@ -501,12 +556,69 @@ export class RunManager {
     this.specialistTimeoutMs = options.specialistTimeoutMs ?? DEFAULT_SPECIALIST_TIMEOUT_MS;
     this.specialistMaxToolCalls =
       options.specialistMaxToolCalls ?? DEFAULT_SPECIALIST_MAX_TOOL_CALLS;
+    this.catalogCacheTtlMs = options.catalogCacheTtlMs ?? DEFAULT_CATALOG_CACHE_TTL_MS;
     this.shutdownGraceMs = options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
+    this.deltaBatchFlushMs = Math.max(0, options.deltaBatchFlushMs ?? DELTA_BATCH_FLUSH_MS);
     this.now = options.now ?? (() => new Date().toISOString());
   }
 
-  private readonly catalogRunners = new Map<string, AcpSessionRunner>();
+  private readonly catalogCache = new Map<string, CatalogCacheEntry>();
+  private readonly catalogRunners = new Map<string, AcpSessionRunnerLike>();
   private readonly catalogProbes = new Map<string, Promise<ModelCatalog>>();
+
+  private currentTimeMs(): number {
+    const parsed = Date.parse(this.now());
+    return Number.isFinite(parsed) ? parsed : Date.now();
+  }
+
+  private readCatalogCache(cacheKey: string, nowMs: number): ModelCatalog | undefined {
+    const memoryEntry = this.catalogCache.get(cacheKey);
+    if (memoryEntry !== undefined) {
+      if (nowMs - memoryEntry.cachedAt < this.catalogCacheTtlMs) {
+        return memoryEntry.catalog;
+      }
+      this.catalogCache.delete(cacheKey);
+    }
+
+    const row = this.repository.db
+      .prepare("SELECT value FROM product_settings WHERE key = ?")
+      .get(cacheKey) as { value: string } | undefined;
+    if (row === undefined) {
+      return undefined;
+    }
+
+    try {
+      const parsed = JSON.parse(row.value) as { catalog?: unknown; cachedAt?: unknown };
+      if (
+        typeof parsed.cachedAt !== "number" ||
+        !Number.isFinite(parsed.cachedAt) ||
+        nowMs - parsed.cachedAt >= this.catalogCacheTtlMs
+      ) {
+        return undefined;
+      }
+      const validated = catalogSchema.safeParse(parsed.catalog);
+      if (!validated.success) {
+        return undefined;
+      }
+      this.catalogCache.set(cacheKey, {
+        catalog: validated.data,
+        cachedAt: parsed.cachedAt,
+      });
+      return validated.data;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private writeCatalogCache(cacheKey: string, catalog: ModelCatalog, nowMs: number): void {
+    const entry: CatalogCacheEntry = { catalog, cachedAt: nowMs };
+    this.catalogCache.set(cacheKey, entry);
+    this.repository.db
+      .prepare(
+        "INSERT INTO product_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      )
+      .run(cacheKey, JSON.stringify(entry));
+  }
 
   assertEngineEnabled(agentId: string): void {
     if (!this.repository.isEngineEnabled(agentId)) throw new Error(`ENGINE_DISABLED: ${agentId}`);
@@ -525,17 +637,41 @@ export class RunManager {
     modelId?: string,
     effortId?: string,
     agentId: "codex" | "agy" = "codex",
+    forceRefresh = false,
   ): Promise<ModelCatalog> {
     this.assertEngineEnabled(agentId);
-    const probeKey = `${agentId}:${modelId ?? ""}:${effortId ?? ""}`;
-    const existingProbe = this.catalogProbes.get(probeKey);
-    if (existingProbe) return existingProbe;
-    if (this.catalogRunners.has(agentId)) {
+    const cacheKey = `catalog_cache:${agentId}:${modelId ?? ""}`;
+    const probeKey = `${agentId}:${modelId ?? ""}`;
+
+    while (true) {
+      if (!forceRefresh) {
+        const cached = this.readCatalogCache(cacheKey, this.currentTimeMs());
+        if (cached !== undefined) {
+          return cached;
+        }
+        const existingProbe = this.catalogProbes.get(probeKey);
+        if (existingProbe) {
+          return existingProbe;
+        }
+      } else {
+        const existingProbe = this.catalogProbes.get(probeKey);
+        if (existingProbe) {
+          await existingProbe.catch(() => {});
+          continue;
+        }
+      }
+
       const anyActive = [...this.catalogProbes.entries()].find(([k]) =>
         k.startsWith(`${agentId}:`),
       )?.[1];
-      if (anyActive) await anyActive.catch(() => {});
+      if (anyActive) {
+        await anyActive.catch(() => {});
+        continue;
+      }
+      break;
     }
+
+    this.assertEngineEnabled(agentId);
     const profile = this.resolveProfiles().find((p) => p.id === agentId);
     if (!profile) throw new Error(`${agentId} profile unavailable`);
     const isCodexAcp = profile.command === "codex-acp";
@@ -548,9 +684,12 @@ export class RunManager {
       maxToolCalls: 0,
       catalogOnly: true,
     });
-    const probePromise = (async () => {
+    let runner: AcpSessionRunnerLike | undefined;
+    let probePromise: Promise<ModelCatalog> | undefined;
+    let settled = false;
+    probePromise = (async () => {
       try {
-        const runner = new AcpSessionRunner({
+        const runnerOptions: AcpSessionRunnerOptions = {
           command,
           args: profile.args,
           mcpTransport: profile.mcpTransport,
@@ -559,20 +698,35 @@ export class RunManager {
           hasListedMcpTools: () => this.mcpServer.hasListedTools(runId),
           selection: { modelId, effortId },
           ...(executable ? { extraEnv: { CODEX_PATH: executable } } : {}),
-        });
+        };
+        runner = this.options.createRunner
+          ? this.options.createRunner(runnerOptions)
+          : new AcpSessionRunner(runnerOptions);
         this.catalogRunners.set(agentId, runner);
-        return await runner.probe();
+        if (typeof runner.probe !== "function") {
+          throw new Error(`${profile.name ?? agentId} runner does not support catalog probe`);
+        }
+        const catalog = await runner.probe();
+        this.writeCatalogCache(cacheKey, catalog, this.currentTimeMs());
+        return catalog;
       } catch {
         throw new Error(
           `${profile.name ?? agentId} catalog unavailable or requested model not supported`,
         );
       } finally {
-        this.catalogRunners.delete(agentId);
-        this.catalogProbes.delete(probeKey);
+        settled = true;
+        if (runner !== undefined && this.catalogRunners.get(agentId) === runner) {
+          this.catalogRunners.delete(agentId);
+        }
+        if (probePromise !== undefined && this.catalogProbes.get(probeKey) === probePromise) {
+          this.catalogProbes.delete(probeKey);
+        }
         this.mcpServer.unregisterRun(runId);
       }
     })();
-    this.catalogProbes.set(probeKey, probePromise);
+    if (!settled) {
+      this.catalogProbes.set(probeKey, probePromise);
+    }
     return probePromise;
   }
 
@@ -625,6 +779,21 @@ export class RunManager {
       ...(event.evidenceId !== undefined ? { evidenceId: event.evidenceId } : {}),
       ...(event.errorCode !== undefined ? { errorCode: event.errorCode } : {}),
     });
+
+    if (
+      active !== undefined &&
+      event.status === "started" &&
+      READ_ONLY_META_TOOLS.has(event.toolName)
+    ) {
+      if (active.runId === event.runId) {
+        active.sharedBudget.used = Math.max(0, active.sharedBudget.used - 1);
+      } else {
+        const child = active.activeSpecialists.get(event.runId);
+        if (child !== undefined) {
+          child.sharedBudget.used = Math.max(0, child.sharedBudget.used - 1);
+        }
+      }
+    }
 
     if (
       active !== undefined &&
@@ -824,16 +993,17 @@ export class RunManager {
     const specialist = getSpecialist(request.agent);
     const briefPreview = truncateSpecialistBrief(request.brief, MAX_SPECIALIST_BRIEF_CHARS);
 
+    const specialistBudget = createSharedToolBudget(this.specialistMaxToolCalls);
     const subRunId = this.mcpServer.registerRun(parent.sessionId, {
       allowDelegation: false,
-      maxToolCalls: this.specialistMaxToolCalls,
-      sharedBudget: createSharedToolBudget(this.specialistMaxToolCalls),
+      maxToolCalls: resolveMcpToolCallLimit(this.specialistMaxToolCalls),
+      sharedBudget: specialistBudget,
       specialistRole: request.agent,
       turnId: parent.turnId,
       generation: parent.generation,
     });
 
-    // Acquire concurrency slot (default max 2 per parent run).
+    // Acquire concurrency slot (default max 4 per parent run).
     let slotAcquired = false;
     if (parent.runningSpecialists >= parent.specialistMaxConcurrency) {
       this.emitEvent({
@@ -1008,6 +1178,7 @@ export class RunManager {
         agent: specialist.name,
         label: specialist.label,
         briefPreview,
+        sharedBudget: specialistBudget,
         runner: currentRunner,
         timer: specialistTimer,
       };
@@ -1169,6 +1340,7 @@ export class RunManager {
     }
 
     clearTimeout(active.timer);
+    this.flushPendingDelta(active);
     this.mcpServer.cancelRun(active.runId);
     await Promise.allSettled([
       this.terminateAllSpecialists(active, active.abortReason.message, "RUN_CANCELLED"),
@@ -1195,9 +1367,64 @@ export class RunManager {
   }
 
   private emitEvent(input: AppendEventInput): WorkbenchEvent {
+    if (input.type !== "agent.delta") {
+      const active = this.activeRuns.get(input.sessionId);
+      if (active !== undefined) {
+        this.flushPendingDelta(active);
+      }
+    }
     const persisted = this.repository.appendEvent(input);
     this.options.onEvent?.(persisted);
     return persisted;
+  }
+
+  private enqueueAgentDelta(
+    active: ActiveRun,
+    delta: { stream: "message" | "thought"; text: string },
+  ): void {
+    if (delta.text.length === 0) {
+      return;
+    }
+    if (active.pendingDelta !== undefined && active.pendingDelta.stream !== delta.stream) {
+      this.flushPendingDelta(active);
+    }
+    const chunkBytes = Buffer.byteLength(delta.text, "utf8");
+    if (active.pendingDelta === undefined) {
+      active.pendingDelta = {
+        stream: delta.stream,
+        text: delta.text,
+        bytes: chunkBytes,
+        timer: undefined,
+      };
+    } else {
+      active.pendingDelta.text += delta.text;
+      active.pendingDelta.bytes += chunkBytes;
+    }
+    if (this.deltaBatchFlushMs === 0 || active.pendingDelta.bytes >= DELTA_BATCH_MAX_BYTES) {
+      this.flushPendingDelta(active);
+    } else if (active.pendingDelta.timer === undefined) {
+      active.pendingDelta.timer = setTimeout(() => {
+        this.flushPendingDelta(active);
+      }, this.deltaBatchFlushMs);
+    }
+  }
+
+  private flushPendingDelta(active: ActiveRun): void {
+    const pending = active.pendingDelta;
+    if (pending === undefined) {
+      return;
+    }
+    if (pending.timer !== undefined) {
+      clearTimeout(pending.timer);
+    }
+    active.pendingDelta = undefined;
+    this.emitEvent({
+      type: "agent.delta",
+      sessionId: active.sessionId,
+      turnId: active.turnId,
+      stream: pending.stream,
+      text: pending.text,
+    });
   }
 
   private async terminateAllSpecialists(
@@ -1256,6 +1483,7 @@ export class RunManager {
     }
     active.abortReason = reason;
     clearTimeout(active.timer);
+    this.flushPendingDelta(active);
     const lifecycle = reason.kind === "cancelled" ? "RUN_CANCELLED" : "RUN_EXPIRED";
     if (lifecycle === "RUN_CANCELLED") this.mcpServer.cancelRun(active.runId);
     else this.mcpServer.unregisterRun(active.runId);
@@ -1281,6 +1509,7 @@ export class RunManager {
       return;
     }
 
+    this.flushPendingDelta(active);
     active.resolveTerminalRecoveryStarted();
     active.terminalRecovery = (async () => {
       const oldRunId = active.runId;
@@ -1294,8 +1523,7 @@ export class RunManager {
       const generation = active.generation;
       const terminalRunId = this.mcpServer.registerRun(active.sessionId, {
         terminalReadOnly: true,
-        terminalNoTools: true,
-        maxToolCalls: active.maxToolCalls,
+        maxToolCalls: resolveMcpToolCallLimit(active.maxToolCalls),
         sharedBudget: active.sharedBudget,
         allowDelegation: false,
         turnId: active.turnId,
@@ -1317,6 +1545,8 @@ export class RunManager {
       const terminalRunner = this.options.createRunner
         ? this.options.createRunner(terminalOptions)
         : new AcpSessionRunner(terminalOptions);
+      this.flushPendingDelta(active);
+      active.streamedBuffer.message = "";
       active.runner = terminalRunner;
       active.runnerOptions = terminalOptions;
       active.runnerTermination = undefined;
@@ -1483,13 +1713,14 @@ export class RunManager {
     const sharedBudget = createSharedToolBudget(params.maxToolCalls);
     const generation = ++this.nextRunGeneration;
     const runId = this.mcpServer.registerRun(params.sessionId, {
-      maxToolCalls: params.maxToolCalls,
+      maxToolCalls: resolveMcpToolCallLimit(params.maxToolCalls),
       sharedBudget,
       allowDelegation: params.mode !== "plan",
       turnId: turn.id,
       generation,
     });
     const mcpUrl = this.mcpServer.getEndpointUrl(runId);
+    const streamedBuffer = { message: "" };
 
     const runnerOptions: AcpSessionRunnerOptions = {
       selection,
@@ -1529,13 +1760,13 @@ export class RunManager {
         : {}),
       callbacks: {
         onAgentDelta: (delta) => {
-          this.emitEvent({
-            type: "agent.delta",
-            sessionId: params.sessionId,
-            turnId: turn.id,
-            stream: delta.stream,
-            text: delta.text,
-          });
+          if (delta.stream === "message") {
+            streamedBuffer.message += delta.text;
+          }
+          const active = this.activeRuns.get(params.sessionId);
+          if (active !== undefined && active.generation === generation) {
+            this.enqueueAgentDelta(active, delta);
+          }
         },
         onToolDenied: (denied) => {
           this.emitEvent({
@@ -1569,8 +1800,11 @@ export class RunManager {
       agentId: params.agentId,
     });
 
+    const resolvedSessionTitle =
+      turn.turnIndex > 1 ? `研究续问 ${turn.turnIndex - 1}` : params.sessionTitle;
     const active: ActiveRun = {
       sessionId: params.sessionId,
+      sessionTitle: resolvedSessionTitle,
       runId,
       turnId: turn.id,
       generation,
@@ -1584,6 +1818,8 @@ export class RunManager {
       runnerOptions,
       maxToolCalls: params.maxToolCalls,
       sharedBudget,
+      streamedBuffer,
+      pendingDelta: undefined,
       runTimeoutMs: params.runTimeoutMs,
       startedAtMs: Date.now(),
       runnerTermination: undefined,
@@ -1609,12 +1845,7 @@ export class RunManager {
     this.activeRuns.set(params.sessionId, active);
     this.activeRunsByRunId.set(runId, active);
 
-    const done = this.executeRun(
-      active,
-      renderedPrompt,
-      turn.turnIndex > 1 ? `研究续问 ${turn.turnIndex - 1}` : params.sessionTitle,
-      profiles,
-    );
+    const done = this.executeRun(active, renderedPrompt, resolvedSessionTitle, profiles);
 
     return {
       sessionId: params.sessionId,
@@ -1653,6 +1884,7 @@ export class RunManager {
       if (winner.kind === "primary" && active.terminalRecovery !== undefined) {
         result = (await terminalResult).result;
       }
+      this.flushPendingDelta(active);
 
       if (active.abortReason !== undefined) {
         return this.finalizeAbortedRun(active, active.abortReason);
@@ -1767,6 +1999,7 @@ export class RunManager {
         active.terminalState = "finished";
         clearTimeout(active.timer);
         clearTimeout(active.terminalTimer);
+        this.flushPendingDelta(active);
         await this.terminateAllSpecialists(
           active,
           active.abortReason?.message ?? "主研究任务已结束，子专家任务已终止",
@@ -1792,6 +2025,7 @@ export class RunManager {
   }
 
   private finalizeAbortedRun(active: ActiveRun, reason: AbortReason): RunResult {
+    this.flushPendingDelta(active);
     if (reason.kind === "cancelled") {
       this.repository.updateTurnStatus(active.turnId, "INTERRUPTED", {
         completedAt: this.now(),
@@ -1818,7 +2052,30 @@ export class RunManager {
 
     const errorCode: NormalizedErrorCode = "LOCAL_RUNTIME_ERROR";
     const copy = userFacingFailureCopy(errorCode, reason);
+    const salvagedMarkdown = extractSalvagedDraft(active.streamedBuffer.message);
+    let salvagedSnapshot: { id: string; bundle: ReportBundle } | undefined;
+    if (salvagedMarkdown !== undefined) {
+      const frozenEvidence = this.repository.listEvidence(active.sessionId);
+      const auditResult = citationsOf(salvagedMarkdown, frozenEvidence);
+      const bundle: ReportBundle = {
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        sessionId: active.sessionId,
+        title: active.sessionTitle,
+        markdown: salvagedMarkdown,
+        frozenEvidence,
+        audit: {
+          validCitations: auditResult.validCitations,
+          missingCitations: auditResult.missingCitations,
+          unusedEvidenceIds: auditResult.unusedEvidenceIds,
+        },
+        generatedAt: this.now(),
+      };
+      const snapshot = this.repository.saveReportSnapshot(active.sessionId, bundle);
+      salvagedSnapshot = { id: snapshot.id, bundle: snapshot.bundle };
+    }
+
     this.repository.updateTurnStatus(active.turnId, "FAILED", {
+      ...(salvagedSnapshot !== undefined ? { reportSnapshotId: salvagedSnapshot.id } : {}),
       completedAt: this.now(),
     });
     this.repository.updateSessionStatus(active.sessionId, "FAILED");
@@ -1846,6 +2103,9 @@ export class RunManager {
       mode: active.mode,
       agentId: active.agentId,
       status: "FAILED",
+      ...(salvagedSnapshot !== undefined
+        ? { reportId: salvagedSnapshot.id, bundle: salvagedSnapshot.bundle }
+        : {}),
       errorCode,
       errorMessage: copy.message,
     };

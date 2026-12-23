@@ -2,6 +2,10 @@
 import AnalystsOverview from "@/components/AnalystsOverview.vue";
 import BullBearDebate from "@/components/BullBearDebate.vue";
 import ExecutiveVerdictCard from "@/components/ExecutiveVerdictCard.vue";
+import ReportReferences, {
+  localizeEvidenceTitle,
+  localizeSourceName,
+} from "@/components/ReportReferences.vue";
 import ResearchMarkdown from "@/components/ResearchMarkdown.vue";
 import RiskExecutionPanel from "@/components/RiskExecutionPanel.vue";
 import TickerHeader from "@/components/TickerHeader.vue";
@@ -88,23 +92,6 @@ const unusedRecords = computed<EvidenceRecord[]>(() =>
     .filter((item): item is EvidenceRecord => item !== undefined),
 );
 
-const sourceGroups = computed(() =>
-  (
-    [
-      ["data", "原始数据"],
-      ["compute", "量化计算"],
-      ["agent_report", "专家报告"],
-      ["data_gap", "数据缺口"],
-    ] as const
-  )
-    .map(([kind, label]) => ({
-      kind,
-      label,
-      sources: audit.value.sources.filter((source) => source.kind === kind),
-    }))
-    .filter((group) => group.sources.length > 0),
-);
-
 const safeReportTitle = computed(() => {
   const raw = props.bundle.title ?? "Anchor 金融研究报告";
   return sanitizeDisplayText(raw) || "Anchor 金融研究报告";
@@ -128,6 +115,9 @@ const view = computed(() =>
 );
 const reportOpen = ref(!view.value.structured);
 const reportToggle = ref<HTMLButtonElement | null>(null);
+const sourcesOpen = ref(false);
+const sourcesSectionRef = ref<HTMLElement | null>(null);
+
 watch(
   () => view.value.structured,
   (structured) => {
@@ -139,6 +129,11 @@ async function openReport() {
   await nextTick();
   reportToggle.value?.focus();
   reportToggle.value?.scrollIntoView?.({ block: "start" });
+}
+async function jumpToSources() {
+  sourcesOpen.value = true;
+  await nextTick();
+  sourcesSectionRef.value?.scrollIntoView?.({ behavior: "smooth", block: "start" });
 }
 
 const safeTicker = computed(() => (props.ticker ? sanitizeDisplayText(props.ticker) : ""));
@@ -198,9 +193,20 @@ async function exportPdf(): Promise<void> {
 }
 
 function safeItemTitle(
-  item: Pick<CitationSource | EvidenceRecord, "title" | "evidenceId">,
+  item: Pick<CitationSource | EvidenceRecord, "title" | "evidenceId" | "source">,
 ): string {
-  return sanitizeDisplayText(item.title) || item.evidenceId;
+  return localizeEvidenceTitle(item.title, item.source) || item.evidenceId;
+}
+
+function humanSourceLabel(source: string): string {
+  return localizeSourceName(source);
+}
+
+function humanAgentName(agentId: string): string {
+  const clean = sanitizeDisplayText(agentId);
+  if (clean === "agy") return "Antigravity";
+  if (clean === "codex") return "Codex";
+  return clean;
 }
 </script>
 
@@ -316,18 +322,24 @@ function safeItemTitle(
     </div>
 
     <div :class="view.structured ? 'space-y-5 py-5' : 'space-y-6 py-5'">
-      <header class="space-y-1.5 pb-1">
-        <div class="flex flex-wrap items-center gap-2">
-          <h1 data-testid="report-title" class="research-heading text-xl font-semibold tracking-tight sm:text-2xl">
-            {{ safeReportTitle }}
-          </h1>
-        </div>
-        <p class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-          <span v-if="safeGeneratedAt">生成时间：{{ safeGeneratedAt }}</span>
-          <span v-if="agentId">分析引擎：{{ sanitizeDisplayText(agentId) }}</span>
-          <span>已引用 {{ audit.sources.length }} 条证据</span>
-          <span v-if="processEvidenceCount !== null">本轮新增 {{ processEvidenceCount }} 条 · 冻结账本 {{ bundle.frozenEvidence.length }} 条</span>
-          <span v-if="unusedRecords.length > 0">已收集未引用 {{ unusedRecords.length }} 条</span>
+      <header class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1.5 border-b border-border/50 pb-3.5">
+        <h1 data-testid="report-title" class="research-heading text-xl font-semibold tracking-tight text-foreground sm:text-2xl">
+          {{ safeReportTitle }}
+        </h1>
+        <p class="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-muted-foreground tabular-nums">
+          <span v-if="safeGeneratedAt">{{ safeGeneratedAt }}</span>
+          <span v-if="agentId">· {{ humanAgentName(agentId) }}</span>
+          <button
+            v-if="audit.sources.length > 0"
+            type="button"
+            data-testid="header-sources-link"
+            class="inline-flex items-center gap-0.5 font-medium text-primary/90 transition-colors hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            @click="jumpToSources"
+          >
+            · {{ audit.sources.length }} 条已核验来源 ↗
+          </button>
+          <span v-else>· 0 条来源</span>
+          <span v-if="processEvidenceCount !== null" class="sr-only">本轮新增 {{ processEvidenceCount }} 条 · 冻结账本 {{ bundle.frozenEvidence.length }} 条</span>
         </p>
       </header>
 
@@ -356,42 +368,11 @@ function safeItemTitle(
         </template>
       </Alert>
 
-      <div
-        v-if="audit.sources.length > 0"
-        data-testid="top-sources-strip"
-        class="space-y-1.5"
-      >
-        <div class="flex items-center justify-between text-xs text-muted-foreground">
-          <span class="font-medium">参考来源（点击核验原始数据）</span>
-          <a href="#section-sources" class="text-primary hover:underline">查看全部 {{ audit.sources.length }} 条</a>
-        </div>
-        <div class="flex gap-2 overflow-x-auto pb-1">
-          <button
-            v-for="src in audit.sources.slice(0, 8)"
-            :key="src.evidenceId"
-            type="button"
-            :data-testid="'top-source-card-' + src.n"
-            class="flex w-52 shrink-0 flex-col justify-between gap-1 rounded-lg border bg-card p-2.5 text-left text-xs transition-colors hover:border-primary/40 hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            @click="handleSourceClick(src)"
-          >
-            <div class="flex items-center gap-1.5">
-              <span class="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-md border border-border/80 bg-muted/70 px-1 font-mono text-[10px] font-semibold text-foreground/80">
-                {{ src.n }}
-              </span>
-              <span class="truncate font-medium text-foreground">{{ safeItemTitle(src) }}</span>
-            </div>
-            <p class="truncate text-[11px] text-muted-foreground">
-              {{ sanitizeDisplayText(src.source) }} · {{ formatDateTime(src.asOf, "MM-DD HH:mm") }}
-            </p>
-          </button>
-        </div>
-      </div>
-
       <section
         v-if="quickSummary"
         id="section-summary"
         data-testid="quick-summary-card"
-        class="rounded-xl border border-primary/20 bg-primary/5 p-4 shadow-sm"
+        class="rounded-xl border border-primary/15 bg-primary/[0.03] px-5 py-4"
       >
         <div class="flex items-center gap-1.5 text-xs font-semibold text-primary">
           <Sparkles class="h-3.5 w-3.5" />
@@ -427,45 +408,16 @@ function safeItemTitle(
       </div>
       <section
         id="section-sources"
+        ref="sourcesSectionRef"
         data-testid="cited-sources-section"
-        class="space-y-3 border-t pt-6"
+        class="space-y-3 border-t border-border/60 pt-5"
       >
-        <h3 class="flex items-center gap-1.5 text-sm font-semibold">
-          <FileText class="h-4 w-4 text-primary" />
-          <span>来源 · {{ audit.sources.length }} 条引用</span>
-        </h3>
-
-        <p v-if="audit.sources.length === 0" class="text-xs text-muted-foreground">
-          报告正文中暂无可点击引用来源。
-        </p>
-
-        <div v-for="group in sourceGroups" :key="group.kind" :data-testid="'source-group-' + group.kind" class="space-y-1.5">
-          <h4 class="text-xs font-medium text-muted-foreground">{{ group.label }} · {{ group.sources.length }}</h4>
-          <ol class="flex flex-wrap gap-2">
-            <li
-              v-for="src in group.sources"
-              :key="src.evidenceId"
-              :data-testid="`cited-source-item-${src.n}`"
-              class="min-w-0 max-w-full"
-            >
-              <button
-                type="button"
-                class="flex max-w-full items-start gap-2.5 rounded-lg border border-border/70 bg-card px-3 py-2 text-left text-xs transition-colors hover:border-primary/40 hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                @click="handleSourceClick(src)"
-              >
-                <span class="mt-0.5 inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-md border border-border/80 bg-muted/70 px-1.5 font-mono text-[11px] font-semibold text-foreground/80">
-                  [{{ src.n }}]
-                </span>
-                <div class="min-w-0 space-y-0.5 [overflow-wrap:anywhere]">
-                  <p class="font-medium text-foreground">{{ safeItemTitle(src) }}</p>
-                  <p class="text-[11px] text-muted-foreground">
-                    {{ sanitizeDisplayText(src.source) }} · {{ formatDateTime(src.asOf, "YYYY-MM-DD HH:mm") }}
-                  </p>
-                </div>
-              </button>
-            </li>
-          </ol>
-        </div>
+        <ReportReferences
+          v-model:open="sourcesOpen"
+          grouped
+          :sources="audit.sources"
+          @select="handleSourceClick"
+        />
       </section>
 
       <section
@@ -494,8 +446,8 @@ function safeItemTitle(
             >
               <div class="min-w-0 space-y-0.5">
                 <p class="truncate font-medium text-foreground">{{ safeItemTitle(item) }}</p>
-                <p class="truncate font-mono text-[11px] text-muted-foreground">
-                  {{ sanitizeDisplayText(item.source) }}
+                <p class="truncate text-[11px] text-muted-foreground">
+                  {{ humanSourceLabel(item.source) }}
                 </p>
               </div>
               <Badge variant="secondary" class="shrink-0 text-[10px]">已收集未引用</Badge>
