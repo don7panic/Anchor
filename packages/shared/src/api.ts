@@ -167,6 +167,35 @@ export const importLongportRequestSchema = z.object({
 });
 export type ImportLongportRequest = z.infer<typeof importLongportRequestSchema>;
 
+export const portfolioPositionSchema = z.object({
+  symbol: z.string().min(1),
+  name: z.string().optional(),
+  market: z.string().optional(),
+  quantity: z.number(),
+  costPrice: z.number().nullable().optional(),
+  lastPrice: z.number().nullable().optional(),
+  marketValue: z.number().nullable().optional(),
+  pnl: z.number().nullable().optional(),
+  pnlPct: z.number().nullable().optional(),
+  weightPct: z.number().nullable().optional(),
+  currency: z.string().default("USD"),
+});
+export type PortfolioPosition = z.infer<typeof portfolioPositionSchema>;
+
+export const portfolioSnapshotSchema = z.object({
+  connectorId: z.string().min(1),
+  connectorName: z.string().min(1),
+  connected: z.boolean(),
+  portfolioSupported: z.boolean(),
+  syncedAt: z.string().nullable().optional(),
+  totalMarketValue: z.number().nullable().optional(),
+  cashBalance: z.number().nullable().optional(),
+  currency: z.string().nullable().optional(),
+  positions: z.array(portfolioPositionSchema),
+  note: z.string().nullable().optional(),
+});
+export type PortfolioSnapshot = z.infer<typeof portfolioSnapshotSchema>;
+
 export const researchSessionSchema = z.object({
   id: z.string().min(1),
   title: z.string().min(1),

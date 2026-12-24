@@ -2,6 +2,7 @@
 import Badge from "@/components/ui/Badge.vue";
 import Button from "@/components/ui/Button.vue";
 import type { SpecialistActivityState } from "@/composables/useBridgeClient";
+import { sanitizeDisplayText } from "@/utils/export-report";
 import { formatDuration } from "@/utils/format";
 import type { SpecialistRole, SpecialistStatus } from "@anchor/shared";
 import {
@@ -75,6 +76,42 @@ const statusVariant = computed(() => {
   }
 });
 
+const MAX_ERROR_LENGTH = 160;
+const FALLBACK_ERROR = "专家任务未完成，详情见 Trace。";
+
+function scrubProtocolJargon(text: string): string {
+  return text
+    .replace(/\bACP\s*Agent\b/gi, "AI 引擎")
+    .replace(/\bMCP\s*Server\b/gi, "数据源服务")
+    .replace(/\bACP\b/gi, "AI 引擎")
+    .replace(/\bMCP\b/gi, "数据源")
+    .replace(/\b(?:JSON-RPC|Streamable\s+HTTP|stdio)\b/gi, "本地通道")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+const formattedError = computed<string>(() => {
+  const raw = props.specialist.error;
+  if (!raw) {
+    return FALLBACK_ERROR;
+  }
+  const cleaned = scrubProtocolJargon(sanitizeDisplayText(raw));
+  if (!cleaned) {
+    return FALLBACK_ERROR;
+  }
+  if (/Trace/i.test(cleaned)) {
+    return cleaned.length > MAX_ERROR_LENGTH
+      ? `${cleaned.slice(0, MAX_ERROR_LENGTH - 1)}…`
+      : cleaned;
+  }
+  const suffix = cleaned.endsWith("。") ? "详情见 Trace。" : "，详情见 Trace。";
+  const maxBodyLength = MAX_ERROR_LENGTH - suffix.length;
+  if (cleaned.length <= maxBodyLength) {
+    return `${cleaned}${suffix}`;
+  }
+  return `${cleaned.slice(0, maxBodyLength - 1)}…${suffix}`;
+});
+
 const formattedDuration = computed<string | null>(() => {
   const ms = props.specialist.durationMs;
   if (ms === undefined) {
@@ -129,7 +166,7 @@ const formattedDuration = computed<string | null>(() => {
         data-testid="specialist-error"
         class="rounded-md bg-destructive/10 px-2 py-1 text-[11px] text-destructive"
       >
-        专家任务未完成，详情见 Trace。
+        {{ formattedError }}
       </p>
     </div>
 

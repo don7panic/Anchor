@@ -22,8 +22,16 @@ import {
   type WorkbenchEvent,
   citationsOf,
 } from "@anchor/shared";
-import { AlertTriangle, ListChecks, Play, Sparkles, Terminal, Zap } from "lucide-vue-next";
-import { computed } from "vue";
+import {
+  AlertTriangle,
+  ChevronDown,
+  ListChecks,
+  Play,
+  Sparkles,
+  Terminal,
+  Zap,
+} from "lucide-vue-next";
+import { computed, ref } from "vue";
 
 interface Props {
   turn: SessionTurn;
@@ -61,6 +69,14 @@ const turnEvidenceCount = computed(() => progress.value.newEvidence.length);
 
 const safePrompt = computed(() => sanitizeDisplayText(props.turn.prompt));
 
+const isCollapsedFailedHistory = computed(
+  () =>
+    !props.isLatestTurn &&
+    !props.turn.report &&
+    (props.turn.status === "FAILED" || props.turn.status === "INTERRUPTED"),
+);
+const failedHistoryExpanded = ref(false);
+
 const showExecutePlanBar = computed(
   () => props.turn.mode === "plan" && props.turn.status === "COMPLETED" && props.isLatestTurn,
 );
@@ -77,14 +93,29 @@ const showLiveStream = computed(
     !props.turn.report && props.turn.status === "RUNNING" && liveStreamingMarkdown.value.length > 0,
 );
 
-const showPartialStream = computed(
-  () =>
-    !props.turn.report &&
-    (props.turn.status === "FAILED" ||
-      props.turn.status === "INTERRUPTED" ||
-      props.turn.status === "PAUSED_QUOTA") &&
-    liveStreamingMarkdown.value.length > 0,
-);
+const showPartialStream = computed(() => {
+  if (props.turn.report) return false;
+  if (
+    props.turn.status !== "FAILED" &&
+    props.turn.status !== "INTERRUPTED" &&
+    props.turn.status !== "PAUSED_QUOTA"
+  ) {
+    return false;
+  }
+  const text = liveStreamingMarkdown.value.trim();
+  if (text.length < 40) return false;
+  if (/^(?:DimAgent|Error|HTTP\s+\d|请求参数无效)/i.test(text) && !text.includes("\n")) {
+    return false;
+  }
+  // Suppress intermediate agent tool-use narration (no Markdown headings, ends with "现在输出完整报告" etc.)
+  if (
+    !/^#{1,3}\s/m.test(text) &&
+    /(?:我先查找|工具已就绪|现在拉取|现在输出完整报告|所有行情数据均已获取)/.test(text)
+  ) {
+    return false;
+  }
+  return true;
+});
 
 const liveCitationAudit = computed(() => {
   if (!showLiveStream.value && !showPartialStream.value) {
@@ -121,42 +152,73 @@ function handleSpecialistViewEvidence(
     class="space-y-4"
   >
     <div
+      v-if="isCollapsedFailedHistory && !failedHistoryExpanded"
       :data-testid="`turn-user-bubble-${turn.turnIndex}`"
-      class="space-y-2 border-b border-border/60 pb-4"
+      class="flex items-center justify-between gap-3 rounded-xl border border-border/60 bg-muted/20 px-3.5 py-2 text-xs text-muted-foreground"
     >
-      <p class="research-heading whitespace-pre-wrap text-xl font-semibold leading-snug tracking-tight text-foreground sm:text-[22px]">
+      <button
+        type="button"
+        class="flex min-w-0 flex-1 items-center gap-2 text-left transition-colors hover:text-foreground"
+        @click="failedHistoryExpanded = true"
+      >
+        <AlertTriangle class="h-3.5 w-3.5 shrink-0 text-amber-600/80" />
+        <span class="shrink-0 font-medium">第 {{ turn.turnIndex }} 轮未完成</span>
+        <span class="truncate text-muted-foreground/80">{{ safePrompt }}</span>
+        <ChevronDown class="h-3.5 w-3.5 shrink-0" />
+      </button>
+      <Button
+        variant="ghost"
+        size="sm"
+        data-testid="turn-trace-btn"
+        :aria-label="'查看第 ' + turn.turnIndex + ' 轮 Trace'"
+        class="h-6 shrink-0 gap-1 px-2 text-[11px] text-muted-foreground"
+        @click="emit('openProcess', turn.id)"
+      >
+        <Terminal class="h-3 w-3" /> Trace
+      </Button>
+    </div>
+
+    <template v-else>
+    <div
+      :data-testid="`turn-user-bubble-${turn.turnIndex}`"
+      class="space-y-1.5 pb-1"
+    >
+      <p
+        :class="
+          turn.turnIndex === 1
+            ? 'editorial-heading text-xl font-medium leading-snug tracking-tight text-foreground sm:text-2xl'
+            : 'text-sm font-medium leading-snug text-foreground/90'
+        "
+      >
         {{ safePrompt }}
       </p>
 
-      <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-        <Badge
-          variant="outline"
+      <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground/80">
+        <span
           data-testid="turn-mode-badge"
-          class="gap-1 rounded-full border-border/70 px-2 py-0 text-[10px] font-medium"
+          class="inline-flex items-center gap-1"
         >
-          <ListChecks v-if="turn.mode === 'plan'" class="h-2.5 w-2.5 text-amber-600" />
-          <Zap v-else class="h-2.5 w-2.5 text-primary" />
+          <ListChecks v-if="turn.mode === 'plan'" class="h-3 w-3 text-amber-600" />
+          <Zap v-else class="h-3 w-3 text-primary/70" />
           <span>{{ turn.mode === "plan" ? "计划模式" : "自动分析" }}</span>
-        </Badge>
+        </span>
 
-        <Badge
+        <span
           v-if="turn.skillId"
-          variant="secondary"
           data-testid="turn-skill-chip"
-          class="gap-1 rounded-full px-2 py-0 font-mono text-[10px]"
+          class="inline-flex items-center gap-0.5 font-mono text-[11px] text-muted-foreground"
         >
-          <Sparkles class="h-2.5 w-2.5 text-primary" />
+          <span>·</span>
           <span>/{{ sanitizeDisplayText(turn.skillId) }}</span>
-        </Badge>
+        </span>
 
-        <Badge
+        <span
           v-if="turn.agentId === 'codex'"
-          variant="outline"
           data-testid="turn-actual-config"
-          class="rounded-full border-border/60 bg-muted/30 px-2 py-0 text-[10px] font-normal text-muted-foreground"
+          class="hidden text-[11px] text-muted-foreground/70 sm:inline"
         >
-          {{ modelConfigLabel(catalog, turn.actualConfig?.modelId, turn.actualConfig?.effortId) }}
-        </Badge>
+          · {{ modelConfigLabel(catalog, turn.actualConfig?.modelId, turn.actualConfig?.effortId) }}
+        </span>
       </div>
     </div>
 
@@ -173,6 +235,7 @@ function handleSpecialistViewEvidence(
         <Terminal class="h-3.5 w-3.5" /> Trace
       </Button>
     </div>
+    </template>
 
     <div
       v-if="turn.report"
@@ -181,6 +244,7 @@ function handleSpecialistViewEvidence(
     >
       <ReportReader
         :bundle="turn.report"
+        :prompt="turn.prompt"
         :plan="turn.mode === 'plan'"
         :ticker="ticker"
         :portfolio="turn.skillId === 'portfolio-review'"
@@ -224,7 +288,7 @@ function handleSpecialistViewEvidence(
     </div>
 
     <div
-      v-else-if="showPartialStream"
+      v-else-if="showPartialStream && !(isCollapsedFailedHistory && !failedHistoryExpanded)"
       data-testid="turn-partial-stream"
       class="space-y-3 rounded-2xl border border-amber-500/35 bg-card/70 px-5 py-4"
     >

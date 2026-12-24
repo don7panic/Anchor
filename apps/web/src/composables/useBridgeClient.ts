@@ -12,6 +12,7 @@ import {
   type ModelCatalog,
   type ModelSelection,
   type NormalizedErrorCode,
+  type PortfolioSnapshot,
   type PreflightResponse,
   type ReportBundle,
   type ResearchPreference,
@@ -40,6 +41,7 @@ import {
   marketQuoteResponseSchema,
   marketSearchResponseSchema,
   mcpDiscoveryResponseSchema,
+  portfolioSnapshotSchema,
   preflightResponseSchema,
   researchPreferenceSchema,
   resumeSessionResponseSchema,
@@ -187,6 +189,7 @@ export interface BridgeClient {
   runError: Ref<RunErrorState | null>;
   datasources: Ref<DatasourceConfig | null>;
   mcpDiscovery: Ref<McpDiscoveryResponse | null>;
+  portfolio: Ref<PortfolioSnapshot | null>;
   wsStatus: Ref<WsConnectionStatus>;
   isLoading: Ref<boolean>;
   apiError: Ref<string | null>;
@@ -220,6 +223,8 @@ export interface BridgeClient {
   startLongbridgeOAuth(): Promise<string>;
   discoverMcpServers(): Promise<McpDiscoveryResponse>;
   importLongportFromDiscovery(candidateId: string): Promise<DatasourceConfig>;
+  getPortfolio(): Promise<PortfolioSnapshot>;
+  syncPortfolio(): Promise<PortfolioSnapshot>;
 
   connect(sessionId: string): Promise<void>;
   disconnect(): void;
@@ -561,6 +566,7 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
   const runError = ref<RunErrorState | null>(null);
   const datasources = ref<DatasourceConfig | null>(null);
   const mcpDiscovery = ref<McpDiscoveryResponse | null>(null);
+  const portfolio = ref<PortfolioSnapshot | null>(null);
   const wsStatus = ref<WsConnectionStatus>("disconnected");
   const isLoading = ref(false);
   const apiError = ref<string | null>(null);
@@ -1583,6 +1589,22 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     return data;
   }
 
+  async function getPortfolio(): Promise<PortfolioSnapshot> {
+    const data = await requestJson("/api/portfolio", { method: "GET" }, portfolioSnapshotSchema);
+    portfolio.value = data;
+    return data;
+  }
+
+  async function syncPortfolio(): Promise<PortfolioSnapshot> {
+    const data = await requestJson(
+      "/api/portfolio/sync",
+      { method: "POST" },
+      portfolioSnapshotSchema,
+    );
+    portfolio.value = data;
+    return data;
+  }
+
   function clearReconnectTimer(): void {
     if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer);
@@ -1786,6 +1808,7 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     runError,
     datasources,
     mcpDiscovery,
+    portfolio,
     wsStatus,
     isLoading,
     apiError,
@@ -1814,6 +1837,8 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     startLongbridgeOAuth,
     discoverMcpServers,
     importLongportFromDiscovery,
+    getPortfolio,
+    syncPortfolio,
     connect,
     disconnect,
     sendPing,

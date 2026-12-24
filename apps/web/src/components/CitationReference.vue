@@ -188,7 +188,7 @@ const formattedDate = computed(
           :data-citation-n="source.n"
           :data-evidence-id="source.evidenceId"
           :aria-label="'查看证据 ' + source.n + ' ' + localizedTitle"
-          class="mx-0.5 inline-flex -translate-y-0.5 items-center rounded-full border border-primary/25 bg-primary/[0.07] px-1.5 py-0 text-[10px] font-semibold leading-[1.35] text-primary tabular-nums transition-colors hover:border-primary/45 hover:bg-primary/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          class="ml-0.5 mr-px inline-flex -translate-y-0.5 items-center rounded border border-primary/20 bg-primary/[0.06] px-1 py-0 text-[10px] font-medium leading-[1.3] text-primary tabular-nums transition-colors hover:border-primary/45 hover:bg-primary/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           @click="emit('select', source)"
         >[{{ source.n }}]</button>
       </TooltipTrigger>

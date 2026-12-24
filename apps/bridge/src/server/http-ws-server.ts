@@ -28,6 +28,7 @@ import {
   marketSearchQuerySchema,
   marketSymbolSchema,
   mcpDiscoveryResponseSchema,
+  portfolioSnapshotSchema,
   preflightResponseSchema,
   researchPreferenceSchema,
   resumeSessionRequestSchema,
@@ -51,6 +52,7 @@ import {
 } from "../config/mcp-discovery.js";
 import type { AnchorRepository } from "../db/repository.js";
 import type { LongportLifecycle } from "../mcp/longport-lifecycle.js";
+import { syncLongbridgePortfolio } from "../mcp/portfolio-sync.js";
 import type { LongbridgeOAuth } from "../mcp/longbridge-oauth.js";
 import type { AnchorMcpHttpServer } from "../mcp/server.js";
 import type { RunManager } from "../orchestrator/run-manager.js";
@@ -803,6 +805,22 @@ export class AnchorHttpWsServer {
         ),
       );
       sendJson(res, 200, discovered);
+      return;
+    }
+
+    // GET /api/portfolio | POST /api/portfolio/sync
+    if (pathname === "/api/portfolio" || pathname === "/api/portfolio/sync") {
+      if (
+        (pathname === "/api/portfolio" && method !== "GET") ||
+        (pathname === "/api/portfolio/sync" && method !== "POST")
+      ) {
+        sendJson(res, 405, { error: "Method Not Allowed" });
+        return;
+      }
+      const snapshot = portfolioSnapshotSchema.parse(
+        await syncLongbridgePortfolio(this.options.longport),
+      );
+      sendJson(res, 200, snapshot);
       return;
     }
 

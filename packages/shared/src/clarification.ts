@@ -17,6 +17,12 @@ export const clarificationQuestionSchema = z
   })
   .strict();
 
+export const askUserRequestSchema = z
+  .object({
+    questions: z.array(clarificationQuestionSchema).min(1).max(3),
+  })
+  .strict();
+
 export const clarificationSetSchema = z
   .object({
     turnId: z.string().min(1),

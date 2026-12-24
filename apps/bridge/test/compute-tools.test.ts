@@ -744,3 +744,294 @@ describe("quant_* security hardening & invalid input rejection", () => {
     }
   });
 });
+
+describe("P6-T1.2: quant_* smart evidenceId/shorthand autofill & AGENTS §1.7 guards", () => {
+  const dates = makeDates(80);
+  const aaplCloses = makeOscillatingCloses(80, 180, 0.4, 0);
+  const spyCloses = makeOscillatingCloses(80, 500, 0.2, 0.5);
+  const msftCloses = makeOscillatingCloses(80, 400, 0.25, 1.2);
+
+  const mockSource = createMockSource({
+    ev_11111111: {
+      ticker: "AAPL",
+      dates,
+      closes: aaplCloses,
+      highs: aaplCloses.map((c) => c + 2),
+      lows: aaplCloses.map((c) => c - 2),
+      perYear: 252,
+    },
+    ev_22222222: {
+      ticker: "MSFT",
+      dates,
+      closes: msftCloses,
+      perYear: 252,
+    },
+    ev_33333333: {
+      ticker: "SPY",
+      dates,
+      closes: spyCloses,
+      perYear: 252,
+    },
+  });
+
+  function makeYahooHistoryPayload(
+    ticker: string,
+    closes: number[],
+    opts: {
+      marketSymbolKnown?: boolean;
+      marketTimeKnown?: boolean;
+      exchangeTimezone?: string | null;
+      nullIndex?: number;
+    } = {},
+  ) {
+    const adjustedCloses: (number | null)[] = closes.map((c, i) =>
+      opts.nullIndex === i ? null : Number((c * 0.95).toFixed(4)),
+    );
+    return {
+      ticker,
+      marketSymbolKnown: opts.marketSymbolKnown ?? true,
+      marketTimeKnown: opts.marketTimeKnown ?? true,
+      range: "1y",
+      interval: "1d",
+      currency: "USD",
+      dates,
+      closes,
+      opens: closes,
+      highs: closes.map((c) => c + 2),
+      lows: closes.map((c) => c - 2),
+      volumes: closes.map(() => 1_000_000),
+      perYear: 252,
+      priceBasis: "provider_close",
+      exchangeTimezone:
+        opts.exchangeTimezone === undefined ? "America/New_York" : opts.exchangeTimezone,
+      marketDate: dates.at(-1),
+      instrumentType: "EQUITY",
+      status: dates.map(() => "final"),
+      adjusted: {
+        ticker,
+        currency: "USD",
+        interval: "1d",
+        perYear: 252,
+        priceBasis: "split_dividend_adjusted",
+        exchangeTimezone:
+          opts.exchangeTimezone === undefined ? "America/New_York" : opts.exchangeTimezone,
+        marketDate: dates.at(-1),
+        instrumentType: "EQUITY",
+        dates,
+        closes: adjustedCloses,
+        opens: adjustedCloses,
+        highs: adjustedCloses.map((c) => (c == null ? null : c + 2)),
+        lows: adjustedCloses.map((c) => (c == null ? null : c - 2)),
+        status: dates.map(() => "final"),
+        coverage: {
+          complete: null,
+          missingAdjustedDates: [],
+          excludedDates: [],
+          missingObservationDates: [],
+          possibleGapDates: [],
+        },
+      },
+    };
+  }
+
+  const yahooSource: ReferenceSource = {
+    payload(id: string) {
+      const records: Record<string, unknown> = {
+        ev_aa000001: makeYahooHistoryPayload("AAPL", aaplCloses),
+        ev_bb000002: makeYahooHistoryPayload("SPY", spyCloses),
+        ev_cc000003: makeYahooHistoryPayload("BADTZ", aaplCloses, { exchangeTimezone: null }),
+        ev_dd000004: makeYahooHistoryPayload("BADSYM", aaplCloses, { marketSymbolKnown: false }),
+        ev_ee000005: makeYahooHistoryPayload("GAP", aaplCloses, { nullIndex: 10 }),
+      };
+      if (Object.hasOwn(records, id)) {
+        return { kind: "data", source: "yahoo:price_history", payload: records[id] };
+      }
+      return undefined;
+    },
+  };
+
+  it("documents evidenceId and benchmarkEvidenceId in quant_risk and quant_indicators tool schemas", () => {
+    const riskDef = QUANT_TOOL_DEFINITIONS.find((def) => def.name === "quant_risk");
+    const indicatorsDef = QUANT_TOOL_DEFINITIONS.find((def) => def.name === "quant_indicators");
+
+    expect(riskDef?.description).toContain("evidenceId");
+    expect(riskDef?.description).toContain("benchmarkEvidenceId");
+    expect(riskDef?.inputSchema.properties).toHaveProperty("evidenceId");
+    expect(riskDef?.inputSchema.properties).toHaveProperty("priceHistoryEvidenceId");
+    expect(riskDef?.inputSchema.properties).toHaveProperty("benchmarkEvidenceId");
+
+    expect(indicatorsDef?.description).toContain("evidenceId");
+    expect(indicatorsDef?.inputSchema.properties).toHaveProperty("evidenceId");
+    expect(indicatorsDef?.inputSchema.properties).toHaveProperty("priceHistoryEvidenceId");
+  });
+
+  it("executes quant_risk with top-level evidenceId, priceHistoryEvidenceId, benchmarkEvidenceId, and prices ref/string shorthands", async () => {
+    const single = await executeQuantTool("quant_risk", { evidenceId: "ev_11111111" }, mockSource);
+    expect(single.ok).toBe(true);
+    if (!single.ok) return;
+    expect(single.source).toBe("quant:risk");
+    expect(single.inputEvidenceIds).toEqual(["ev_11111111"]);
+    expect(single.riskPriceHistoryEvidenceId).toBe("ev_11111111");
+    expect(single.computed.returns).toBe(79);
+
+    const aliasSingle = await executeQuantTool(
+      "quant_risk",
+      { priceHistoryEvidenceId: "ev_11111111", label: "Apple" },
+      mockSource,
+    );
+    expect(aliasSingle.ok).toBe(true);
+    if (!aliasSingle.ok) return;
+    expect(aliasSingle.title).toBe("Risk Metrics (Apple)");
+    expect(aliasSingle.inputEvidenceIds).toEqual(["ev_11111111"]);
+
+    const pricesRef = await executeQuantTool(
+      "quant_risk",
+      { prices: { ref: "ev_11111111" } },
+      mockSource,
+    );
+    expect(pricesRef.ok).toBe(true);
+    if (!pricesRef.ok) return;
+    expect(pricesRef.inputEvidenceIds).toEqual(["ev_11111111"]);
+    expect(pricesRef.riskPriceHistoryEvidenceId).toBe("ev_11111111");
+
+    const pricesString = await executeQuantTool(
+      "quant_risk",
+      { prices: "ev_11111111" },
+      mockSource,
+    );
+    expect(pricesString.ok).toBe(true);
+    if (!pricesString.ok) return;
+    expect(pricesString.inputEvidenceIds).toEqual(["ev_11111111"]);
+
+    const relativeById = await executeQuantTool(
+      "quant_risk",
+      { evidenceId: "ev_11111111", benchmarkEvidenceId: "ev_33333333", riskFreePct: 2 },
+      mockSource,
+    );
+    expect(relativeById.ok).toBe(true);
+    if (!relativeById.ok) return;
+    expect(relativeById.source).toBe("quant:relative");
+    expect(relativeById.inputEvidenceIds).toEqual(["ev_11111111", "ev_33333333"]);
+    expect(typeof relativeById.computed.beta).toBe("number");
+
+    const relativeByMixed = await executeQuantTool(
+      "quant_risk",
+      { prices: { ref: "ev_11111111" }, benchmark: "ev_33333333" },
+      mockSource,
+    );
+    expect(relativeByMixed.ok).toBe(true);
+    if (!relativeByMixed.ok) return;
+    expect(relativeByMixed.source).toBe("quant:relative");
+    expect(relativeByMixed.inputEvidenceIds).toHaveLength(2);
+    expect(relativeByMixed.inputEvidenceIds).toEqual(
+      expect.arrayContaining(["ev_11111111", "ev_33333333"]),
+    );
+  });
+
+  it("executes quant_indicators and quant_series with evidenceId and shorthand refs", async () => {
+    const indById = await executeQuantTool(
+      "quant_indicators",
+      {
+        evidenceId: "ev_11111111",
+        indicators: [
+          { name: "sma", periods: [10] },
+          { name: "rsi", periods: [14] },
+          { name: "atr", periods: [14] },
+        ],
+      },
+      mockSource,
+    );
+    expect(indById.ok).toBe(true);
+    if (!indById.ok) return;
+    expect(indById.source).toBe("quant:indicators");
+    expect(indById.inputEvidenceIds).toEqual(["ev_11111111"]);
+    expect(indById.computed.ticker).toBe("AAPL");
+    expect(indById.computed.bars).toBe(80);
+
+    const indByClosesRef = await executeQuantTool(
+      "quant_indicators",
+      {
+        closes: { ref: "ev_11111111" },
+        indicators: [{ name: "ema", periods: [12] }],
+      },
+      mockSource,
+    );
+    expect(indByClosesRef.ok).toBe(true);
+    if (!indByClosesRef.ok) return;
+    expect(indByClosesRef.inputEvidenceIds).toEqual(["ev_11111111"]);
+
+    const seriesReturns = await executeQuantTool(
+      "quant_series",
+      { evidenceId: "ev_11111111" },
+      mockSource,
+    );
+    expect(seriesReturns.ok).toBe(true);
+    if (!seriesReturns.ok) return;
+    expect(seriesReturns.inputEvidenceIds).toEqual(["ev_11111111"]);
+    expect(seriesReturns.computed.count).toBe(79);
+
+    const seriesAlign = await executeQuantTool(
+      "quant_series",
+      { operation: "both", series: ["ev_11111111", "ev_22222222"] },
+      mockSource,
+    );
+    expect(seriesAlign.ok).toBe(true);
+    if (!seriesAlign.ok) return;
+    expect(seriesAlign.inputEvidenceIds).toEqual(["ev_11111111", "ev_22222222"]);
+    expect(seriesAlign.computed.labels).toEqual(["AAPL", "MSFT"]);
+  });
+
+  it("extracts adjusted series from yahoo:price_history while preserving AGENTS §1.7 guards", async () => {
+    const yahooRisk = await executeQuantTool(
+      "quant_risk",
+      { evidenceId: "ev_aa000001" },
+      yahooSource,
+    );
+    expect(yahooRisk.ok).toBe(true);
+    if (!yahooRisk.ok) return;
+    expect(yahooRisk.inputEvidenceIds).toEqual(["ev_aa000001"]);
+    expect(yahooRisk.riskPriceHistoryEvidenceId).toBe("ev_aa000001");
+    expect(yahooRisk.computed.priceInputs).toMatchObject([
+      { evidenceId: "ev_aa000001", priceBasis: "split_dividend_adjusted", currency: "USD" },
+    ]);
+
+    const yahooRel = await executeQuantTool(
+      "quant_risk",
+      { prices: { ref: "ev_aa000001" }, benchmarkEvidenceId: "ev_bb000002" },
+      yahooSource,
+    );
+    expect(yahooRel.ok).toBe(true);
+    if (!yahooRel.ok) return;
+    expect(yahooRel.inputEvidenceIds).toEqual(["ev_aa000001", "ev_bb000002"]);
+
+    const yahooInd = await executeQuantTool(
+      "quant_indicators",
+      {
+        evidenceId: "ev_aa000001",
+        indicators: [{ name: "rsi", periods: [14] }],
+      },
+      yahooSource,
+    );
+    expect(yahooInd.ok).toBe(true);
+    if (!yahooInd.ok) return;
+    expect(yahooInd.inputEvidenceIds).toEqual(["ev_aa000001"]);
+    expect(yahooInd.computed.priceInputs).toMatchObject([
+      { evidenceId: "ev_aa000001", priceBasis: "split_dividend_adjusted" },
+    ]);
+
+    // AGENTS §1.7 guards must NOT be bypassed for missing timezone, unconfirmed symbol, or adjusted nulls
+    for (const badId of ["ev_cc000003", "ev_dd000004", "ev_ee000005"]) {
+      const blockedRisk = await executeQuantTool("quant_risk", { evidenceId: badId }, yahooSource);
+      expect(blockedRisk.ok).toBe(false);
+      if (!blockedRisk.ok) expect(blockedRisk.code).toBe("INVALID_ARGUMENTS");
+
+      const blockedInd = await executeQuantTool(
+        "quant_indicators",
+        { evidenceId: badId, indicators: [{ name: "rsi", periods: [14] }] },
+        yahooSource,
+      );
+      expect(blockedInd.ok).toBe(false);
+      if (!blockedInd.ok) expect(blockedInd.code).toBe("INVALID_ARGUMENTS");
+    }
+  });
+});

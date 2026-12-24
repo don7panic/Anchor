@@ -4,28 +4,20 @@ import Alert from "@/components/ui/Alert.vue";
 import Badge from "@/components/ui/Badge.vue";
 import Button from "@/components/ui/Button.vue";
 import { Input } from "@/components/ui/input";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { matchSymbolAliases } from "@/utils/symbol-aliases";
 import type { ResearchMode, SkillSummary } from "@anchor/shared";
 import {
   ArrowUp,
-  Cpu,
+  ChevronDown,
   Hash,
   ListChecks,
   Slash,
-  SlidersHorizontal,
   Sparkles,
   Square,
   X,
   Zap,
 } from "lucide-vue-next";
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 export interface EngineOption {
   id: string;
@@ -145,6 +137,65 @@ interface SlashPopoverExposed {
 
 const textareaRef = ref<HTMLTextAreaElement | null>(null);
 const popoverRef = ref<SlashPopoverExposed | null>(null);
+const settingsContainerRef = ref<HTMLElement | null>(null);
+const settingsOpen = ref(false);
+const MAX_TEXTAREA_HEIGHT_PX = 180;
+
+function handleOutsidePointerDown(event: PointerEvent): void {
+  if (!settingsOpen.value) return;
+  const target = event.target as Node | null;
+  if (settingsContainerRef.value && target && !settingsContainerRef.value.contains(target)) {
+    settingsOpen.value = false;
+  }
+}
+
+function handleWindowKeydown(event: KeyboardEvent): void {
+  if (event.key === "Escape" && settingsOpen.value) {
+    settingsOpen.value = false;
+  }
+}
+
+function syncTextareaHeight(): void {
+  const el = textareaRef.value;
+  if (!el) {
+    return;
+  }
+  el.style.height = "auto";
+  if (!el.value) {
+    el.style.height = "";
+    el.style.overflowY = "hidden";
+    return;
+  }
+  const scrollHeight = el.scrollHeight;
+  if (scrollHeight <= 0) {
+    el.style.height = "";
+    el.style.overflowY = "hidden";
+    return;
+  }
+  const minHeight = props.compact ? 40 : 88;
+  const nextHeight = Math.min(Math.max(scrollHeight, minHeight), MAX_TEXTAREA_HEIGHT_PX);
+  el.style.height = `${nextHeight}px`;
+  el.style.overflowY = scrollHeight > MAX_TEXTAREA_HEIGHT_PX ? "auto" : "hidden";
+}
+
+onMounted(() => {
+  syncTextareaHeight();
+  document.addEventListener("pointerdown", handleOutsidePointerDown);
+  window.addEventListener("keydown", handleWindowKeydown);
+});
+
+onBeforeUnmount(() => {
+  document.removeEventListener("pointerdown", handleOutsidePointerDown);
+  window.removeEventListener("keydown", handleWindowKeydown);
+});
+
+watch(
+  [() => props.modelValue, () => props.compact],
+  () => {
+    syncTextareaHeight();
+  },
+  { flush: "post" },
+);
 
 const slashOpen = ref(false);
 const slashQuery = ref("");
@@ -210,16 +261,31 @@ const displayConfigSummary = computed(() => {
   const label = props.configLabel ?? props.agentId;
   return label;
 });
+const toolbarWrapClass = computed(() => {
+  if (props.showTickerInput) {
+    return "flex-wrap lg:flex-nowrap";
+  }
+  if (props.isRunning) {
+    return "flex-wrap min-[520px]:flex-nowrap md:flex-wrap lg:flex-nowrap";
+  }
+  return "flex-wrap min-[440px]:flex-nowrap";
+});
 
-function formatEngineLabel(opt: EngineOption): string {
+function formatEngineShortName(opt: EngineOption): string {
   const lower = opt.label.toLowerCase();
-  const baseName =
-    opt.id === "agy" && lower === "agy"
-      ? "Antigravity"
-      : opt.id === "codex" && lower === "codex"
-        ? "Codex"
-        : opt.label;
-  return `${baseName}${opt.available ? "" : " (未就绪)"}`;
+  return opt.id === "agy" && lower === "agy"
+    ? "Antigravity"
+    : opt.id === "codex" && lower === "codex"
+      ? "Codex"
+      : opt.label;
+}
+
+const activeEngineOption = computed(
+  () => props.agentOptions.find((opt) => opt.id === props.agentId) ?? props.agentOptions[0] ?? null,
+);
+
+function selectEngine(id: string): void {
+  emit("update:agentId", id);
 }
 
 function detectSlashToken(text: string, cursorPos: number): void {
@@ -245,6 +311,7 @@ function handleTextareaInput(event: Event): void {
   const nextValue = el.value;
   localError.value = null;
   emit("update:modelValue", nextValue);
+  syncTextareaHeight();
   const cursor = typeof el.selectionStart === "number" ? el.selectionStart : nextValue.length;
   detectSlashToken(nextValue, cursor);
 }
@@ -374,7 +441,7 @@ defineExpose({
 
     <form
       data-testid="new-research-form"
-      class="rounded-2xl border border-border/80 bg-card shadow-[0_2px_16px_-6px_rgba(0,0,0,0.08)] transition-all focus-within:border-primary/50 focus-within:shadow-[0_4px_20px_-6px_rgba(17,116,109,0.16)] focus-within:ring-2 focus-within:ring-primary/15"
+      class="rounded-2xl border border-border/75 bg-card shadow-[0_4px_24px_-8px_rgba(15,23,42,0.08),0_1px_3px_rgba(15,23,42,0.03)] transition-all focus-within:border-primary/45 focus-within:shadow-[0_8px_30px_-8px_rgba(17,116,109,0.16),0_1px_3px_rgba(15,23,42,0.04)] focus-within:ring-2 focus-within:ring-primary/10"
       @submit.prevent="handleSubmit"
     >
       <Alert
@@ -419,8 +486,8 @@ defineExpose({
         :rows="compact ? 1 : popoverPlacement === 'top' ? 2 : 3"
         :disabled="disabled"
         :placeholder="placeholder"
-        class="w-full resize-none rounded-t-2xl border-0 bg-transparent px-4 pt-3.5 text-[15px] leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none disabled:opacity-60"
-        :class="compact ? 'min-h-11 pb-1.5 sm:min-h-12' : 'min-h-[88px] pb-2'"
+        class="max-h-[180px] w-full resize-none overflow-y-auto rounded-t-2xl border-0 bg-transparent px-4 text-[15px] leading-relaxed text-foreground placeholder:text-muted-foreground/65 focus:outline-none disabled:opacity-60"
+        :class="compact ? 'min-h-[42px] pb-1.5 pt-3' : 'min-h-[88px] pb-2 pt-3.5'"
         @input="handleTextareaInput"
         @keydown="handleKeydown"
       />
@@ -440,43 +507,47 @@ defineExpose({
       </select>
 
       <div
-        class="flex flex-wrap items-center justify-between gap-2 px-3 pb-2.5 pt-1"
+        class="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1"
+        :class="toolbarWrapClass"
       >
-        <div class="flex flex-wrap items-center gap-1.5">
+        <div
+          class="flex min-w-0 items-center gap-1.5"
+          :class="toolbarWrapClass"
+        >
           <div
             data-testid="mode-toggle-group"
             role="group"
             aria-label="研究执行模式"
-            class="inline-flex h-8 items-center rounded-full border border-border/70 bg-muted/60 p-0.5"
+            class="inline-flex h-7 shrink-0 items-center rounded-lg border border-border/55 bg-muted/55 p-0.5"
           >
             <button
               type="button"
               data-testid="mode-toggle-auto"
               :aria-pressed="mode === 'auto'"
-              class="inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-xs font-medium transition-all"
+              class="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 text-[11px] font-medium transition-all"
               :class="
                 mode === 'auto'
-                  ? 'bg-card text-foreground shadow-sm'
+                  ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.05)]'
                   : 'text-muted-foreground hover:text-foreground'
               "
               @click="emit('update:mode', 'auto')"
             >
-              <Zap class="h-3 w-3" :class="mode === 'auto' ? 'text-primary' : ''" />
+              <Zap class="h-3 w-3 shrink-0" :class="mode === 'auto' ? 'text-primary' : 'opacity-70'" />
               <span>自动分析</span>
             </button>
             <button
               type="button"
               data-testid="mode-toggle-plan"
               :aria-pressed="mode === 'plan'"
-              class="inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-xs font-medium transition-all"
+              class="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 text-[11px] font-medium transition-all"
               :class="
                 mode === 'plan'
-                  ? 'bg-card text-foreground shadow-sm'
+                  ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.05)]'
                   : 'text-muted-foreground hover:text-foreground'
               "
               @click="emit('update:mode', 'plan')"
             >
-              <ListChecks class="h-3 w-3" :class="mode === 'plan' ? 'text-primary' : ''" />
+              <ListChecks class="h-3 w-3 shrink-0" :class="mode === 'plan' ? 'text-primary' : 'opacity-70'" />
               <span>先出计划</span>
             </button>
           </div>
@@ -486,23 +557,23 @@ defineExpose({
             size="sm"
             variant="ghost"
             data-testid="skill-slash-trigger"
-            class="h-8 gap-1 rounded-full px-2.5 text-xs text-muted-foreground hover:bg-muted/80 hover:text-foreground"
+            class="h-7 shrink-0 gap-1 whitespace-nowrap rounded-lg px-2 text-[11px] font-medium text-muted-foreground hover:bg-muted/70 hover:text-foreground"
             @click="toggleSlashTrigger"
           >
-            <Slash class="h-3 w-3" />
+            <Slash class="h-3 w-3 shrink-0 opacity-75" />
             <span>模板</span>
           </Button>
 
-          <div v-if="showTickerInput" class="relative">
-            <div class="flex h-8 items-center rounded-full border border-border/70 bg-muted/40 px-2.5 transition-colors focus-within:border-primary/50 focus-within:bg-background focus-within:ring-2 focus-within:ring-primary/15">
-              <Hash class="mr-1 h-3 w-3 shrink-0 text-muted-foreground" />
+          <div v-if="showTickerInput" class="relative shrink-0">
+            <div class="flex h-7 items-center rounded-lg border border-border/60 bg-muted/35 px-2 transition-colors focus-within:border-primary/45 focus-within:bg-background focus-within:ring-2 focus-within:ring-primary/10">
+              <Hash class="mr-1 h-3 w-3 shrink-0 text-muted-foreground/75" />
               <Input
                 :model-value="ticker"
                 data-testid="research-ticker-input"
                 aria-label="标的代号（可选）"
                 type="text"
                 placeholder="标的 / 中文名"
-                class="h-6 w-24 border-0 bg-transparent p-0 text-xs shadow-none placeholder:text-muted-foreground focus-visible:ring-0 sm:w-28"
+                class="h-5 w-24 border-0 bg-transparent p-0 text-[11px] shadow-none placeholder:text-muted-foreground/70 focus-visible:ring-0 sm:w-28"
                 @focus="tickerFocused = true"
                 @blur="tickerFocused = false"
                 @update:model-value="emit('update:ticker', String($event))"
@@ -532,42 +603,95 @@ defineExpose({
               </button>
             </div>
           </div>
-
-          <details class="relative" data-testid="advanced-research-settings">
-            <summary
-              class="inline-flex h-8 cursor-pointer list-none items-center gap-1.5 rounded-full px-2.5 text-xs text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground [&::-webkit-details-marker]:hidden"
-              :title="'当前配置：' + displayConfigSummary"
-            >
-              <SlidersHorizontal class="h-3.5 w-3.5 shrink-0" />
-              <span class="max-w-[168px] truncate">{{ displayConfigSummary }}</span>
-            </summary>
-            <div
-              class="absolute right-0 z-40 w-[min(340px,calc(100vw-2rem))] space-y-3 rounded-xl border border-border/80 bg-popover p-3.5 text-popover-foreground shadow-xl"
-              :class="popoverPlacement === 'bottom' ? 'top-full mt-2' : 'bottom-full mb-2'"
-            >
-              <div class="flex items-center justify-between border-b border-border/60 pb-2">
-                <span class="text-xs font-semibold text-foreground">分析模型配置</span>
-                <span class="text-[10px] text-muted-foreground">自动保存</span>
-              </div>
-              <div class="space-y-2.5">
-                <div class="space-y-1">
-                  <span class="block text-[11px] font-medium text-muted-foreground">AI 引擎</span>
-                  <div class="flex items-center gap-1.5 rounded-lg border border-input bg-background px-2">
-                    <Cpu class="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                    <Select :model-value="agentId" @update:model-value="emit('update:agentId', String($event))">
-                      <SelectTrigger data-testid="research-agent-select" aria-label="AI 引擎" class="h-8 w-full border-0 bg-transparent px-1 text-xs shadow-none focus:ring-0"><SelectValue placeholder="选择引擎" /></SelectTrigger>
-                      <SelectContent><SelectItem v-for="opt in agentOptions" :key="opt.id" :value="opt.id">{{ formatEngineLabel(opt) }}</SelectItem></SelectContent>
-                    </Select>
-                  </div>
-                </div>
-
-                <slot name="engine-config" />
-              </div>
-            </div>
-          </details>
         </div>
 
-        <div class="ml-auto flex items-center gap-1.5">
+        <div class="ml-auto flex min-w-0 shrink-0 items-center gap-1.5">
+          <div
+            ref="settingsContainerRef"
+            class="relative min-w-0"
+            data-testid="advanced-research-settings"
+          >
+            <button
+              type="button"
+              class="flex h-7 max-w-full items-center gap-1.5 rounded-lg border px-2 text-[11px] font-medium transition-colors"
+              :class="
+                settingsOpen
+                  ? 'border-border/80 bg-muted/80 text-foreground'
+                  : 'border-transparent text-muted-foreground hover:border-border/55 hover:bg-muted/60 hover:text-foreground'
+              "
+              :title="'当前配置：' + displayConfigSummary"
+              :aria-expanded="settingsOpen"
+              @click="settingsOpen = !settingsOpen"
+            >
+              <span
+                class="h-1.5 w-1.5 shrink-0 rounded-full"
+                :class="
+                  enginePreparing
+                    ? 'animate-pulse bg-primary'
+                    : activeEngineOption?.available === false
+                      ? 'bg-amber-500'
+                      : 'bg-emerald-500'
+                "
+              />
+              <span class="min-w-0 max-w-[120px] truncate sm:max-w-[175px]">{{ displayConfigSummary }}</span>
+              <ChevronDown
+                class="h-3 w-3 shrink-0 opacity-60 transition-transform"
+                :class="settingsOpen ? 'rotate-180' : ''"
+              />
+            </button>
+
+            <div
+              v-show="settingsOpen"
+              class="absolute right-0 z-50 w-[min(332px,calc(100vw-2rem))] space-y-3 rounded-2xl border border-border bg-popover p-3.5 text-popover-foreground shadow-[0_16px_48px_-12px_rgba(15,23,42,0.22),0_2px_6px_rgba(15,23,42,0.06)]"
+              :class="popoverPlacement === 'bottom' ? 'top-full mt-2' : 'bottom-full mb-2'"
+            >
+              <div class="space-y-1.5">
+                <div class="flex items-center justify-between">
+                  <span class="text-[11px] font-medium text-muted-foreground">AI 引擎</span>
+                  <span
+                    data-testid="research-agent-select"
+                    aria-label="AI 引擎"
+                    tabindex="0"
+                    class="text-[10px] font-medium text-muted-foreground/80 outline-none"
+                    @keydown.arrow-down.prevent="settingsOpen = true"
+                  >
+                    {{ activeEngineOption ? formatEngineShortName(activeEngineOption) : agentId }}
+                  </span>
+                </div>
+                <div
+                  role="listbox"
+                  aria-label="选择 AI 引擎"
+                  class="grid gap-1 rounded-xl border border-border/60 bg-muted/35 p-0.5"
+                  :style="{ gridTemplateColumns: `repeat(${Math.max(agentOptions.length, 1)}, minmax(0, 1fr))` }"
+                >
+                  <button
+                    v-for="opt in agentOptions"
+                    :key="opt.id"
+                    type="button"
+                    role="option"
+                    :aria-selected="opt.id === agentId"
+                    class="flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs transition-all"
+                    :class="
+                      opt.id === agentId
+                        ? 'bg-card font-medium text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.05)] ring-1 ring-border/70'
+                        : 'text-muted-foreground hover:text-foreground'
+                    "
+                    @click="selectEngine(opt.id)"
+                    @keydown.enter.prevent="selectEngine(opt.id)"
+                  >
+                    <span
+                      class="h-1.5 w-1.5 shrink-0 rounded-full"
+                      :class="opt.available ? 'bg-emerald-500' : 'bg-amber-500'"
+                    />
+                    <span class="truncate">{{ formatEngineShortName(opt) }}</span>
+                  </button>
+                </div>
+              </div>
+
+              <slot name="engine-config" />
+            </div>
+          </div>
+
           <Button
             v-if="isRunning"
             type="button"
@@ -575,23 +699,29 @@ defineExpose({
             variant="destructive"
             data-testid="cancel-session-btn"
             :disabled="cancelling"
-            class="h-8 gap-1.5 rounded-full px-3 text-xs"
+            class="h-8 shrink-0 gap-1.5 whitespace-nowrap rounded-xl px-3 text-xs"
             @click="emit('cancel')"
           >
-            <Square class="h-3 w-3" />
-            <span>{{ cancelling ? "正在停止..." : "停止分析" }}</span>
+            <Square class="h-3 w-3 shrink-0" />
+            <span>{{ cancelling ? "正在停止..." : "停止" }}</span>
           </Button>
 
-          <Button
+          <button
             type="submit"
-            size="sm"
             data-testid="start-research-btn"
+            :aria-label="submitting ? '正在启动' : submitLabel"
             :disabled="isRunning || submitting || disabled || submitDisabled || !canSubmit"
-            class="h-8 gap-1.5 rounded-full px-3.5 text-xs font-medium shadow-sm"
+            class="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl text-xs font-medium transition-all"
+            :class="[
+              compact ? 'w-8 px-0' : 'px-3.5',
+              canSubmit
+                ? 'bg-primary text-primary-foreground shadow-sm hover:bg-primary/90 active:scale-[0.98]'
+                : 'cursor-not-allowed bg-muted text-muted-foreground/50',
+            ]"
           >
-            <span>{{ submitting ? "正在启动..." : submitLabel }}</span>
-            <ArrowUp class="h-3.5 w-3.5" />
-          </Button>
+            <span v-if="!compact">{{ submitting ? "正在启动..." : submitLabel }}</span>
+            <ArrowUp class="h-4 w-4 shrink-0" />
+          </button>
         </div>
       </div>
     </form>

@@ -41,7 +41,6 @@ import {
 import { turnProgress } from "@/utils/adapters/research-progress";
 import { researchReportView } from "@/utils/adapters/research-report";
 import { sanitizeDisplayText } from "@/utils/export-report";
-import { formatDateTime } from "@/utils/format";
 import { modelConfigLabel } from "@/utils/model-label";
 import { buildSuggestedFollowups, extractMarkdownHeadings } from "@/utils/report-helpers";
 import {
@@ -667,6 +666,74 @@ const suggestedFollowups = computed<string[]>(() => {
   });
 });
 
+const activeReportView = computed(() => {
+  const turn = latestCompletedTurn.value;
+  if (!turn?.report) return null;
+  return researchReportView(turn.report, {
+    plan: turn.mode === "plan",
+    ticker: bridge.activeSession.value?.ticker ?? null,
+    portfolio: turn.skillId === "portfolio-review",
+  });
+});
+
+const HOME_PULSE_DEFAULTS = [
+  { symbol: "NVDA", name: "英伟达" },
+  { symbol: "AAPL", name: "苹果" },
+  { symbol: "TSLA", name: "特斯拉" },
+  { symbol: "0700.HK", name: "腾讯控股" },
+  { symbol: "SPY", name: "标普500" },
+] as const;
+
+const activePositionHighlight = computed(() => {
+  const ticker = activeTicker.value;
+  const positions = bridge.portfolio.value?.positions;
+  if (!ticker || !positions?.length) return null;
+  const normalized = normalizeSymbol(ticker);
+  const match = positions.find((p) => normalizeSymbol(p.symbol) === normalized);
+  if (!match) return null;
+  return {
+    symbol: match.symbol,
+    quantity: match.quantity,
+    costPrice: match.costPrice ?? null,
+    marketValue: match.marketValue ?? null,
+    currency: match.currency,
+    pnlPct: match.pnlPct ?? null,
+    weightPct: match.weightPct ?? null,
+  };
+});
+
+const homePulseItems = computed(() => {
+  const heldPositions = bridge.portfolio.value?.positions ?? [];
+  if (heldPositions.length > 0) {
+    return heldPositions.slice(0, 6).map((p) => ({
+      symbol: p.symbol,
+      name: p.name ?? p.symbol,
+      price: p.lastPrice ?? p.costPrice ?? null,
+      changePercent: p.pnlPct ?? null,
+      currency: p.currency,
+      isHeld: true,
+    }));
+  }
+  if (watchlist.items.value.length > 0) {
+    return watchlist.items.value.slice(0, 6).map((w) => ({
+      symbol: w.symbol,
+      name: w.quote?.name ?? w.symbol,
+      price: w.quote?.price ?? null,
+      changePercent: w.quote?.changePercent ?? null,
+      currency: w.quote?.currency ?? null,
+      isHeld: false,
+    }));
+  }
+  return HOME_PULSE_DEFAULTS.map((d) => ({
+    symbol: d.symbol,
+    name: d.name,
+    price: null as number | null,
+    changePercent: null as number | null,
+    currency: null as string | null,
+    isHeld: false,
+  }));
+});
+
 const reportToc = computed<TocItem[]>(() => {
   const turn = latestCompletedTurn.value;
   if (!turn?.report) return [];
@@ -727,18 +794,61 @@ const reportToc = computed<TocItem[]>(() => {
   return items;
 });
 
-function jumpToTocItem(item: TocItem): void {
-  const container = conversationScrollRef.value;
-  if (!container) return;
+const activeTocId = ref<string | null>(null);
+let tocScrollRaf = 0;
+
+function resolveTocElement(container: HTMLElement, item: TocItem): HTMLElement | null {
   if (item.selector) {
-    const el = container.querySelector<HTMLElement>(item.selector);
-    el?.scrollIntoView({ behavior: "smooth", block: "start" });
-    return;
+    return container.querySelector<HTMLElement>(item.selector);
   }
   const headings = Array.from(
     container.querySelectorAll<HTMLElement>("article h1, article h2, article h3"),
   );
-  const target = headings.find((el) => (el.textContent ?? "").includes(item.label.slice(0, 8)));
+  const needle = item.label.slice(0, 10).trim();
+  return headings.find((el) => (el.textContent ?? "").includes(needle)) ?? null;
+}
+
+function updateActiveTocFromScroll(): void {
+  const container = conversationScrollRef.value;
+  const items = reportToc.value;
+  if (!container || items.length === 0) {
+    activeTocId.value = null;
+    return;
+  }
+  const threshold = container.getBoundingClientRect().top + 140;
+  let current: string | null = items[0]?.id ?? null;
+  for (const item of items) {
+    const el = resolveTocElement(container, item);
+    if (!el) continue;
+    if (el.getBoundingClientRect().top <= threshold) {
+      current = item.id;
+    }
+  }
+  activeTocId.value = current;
+}
+
+function handleConversationScroll(): void {
+  if (tocScrollRaf) return;
+  tocScrollRaf = window.requestAnimationFrame(() => {
+    tocScrollRaf = 0;
+    updateActiveTocFromScroll();
+  });
+}
+
+watch(
+  reportToc,
+  (items) => {
+    activeTocId.value = items[0]?.id ?? null;
+    void nextTick(() => updateActiveTocFromScroll());
+  },
+  { immediate: true },
+);
+
+function jumpToTocItem(item: TocItem): void {
+  activeTocId.value = item.id;
+  const container = conversationScrollRef.value;
+  if (!container) return;
+  const target = resolveTocElement(container, item);
   target?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
@@ -1314,6 +1424,28 @@ async function handleDeleteSession(id: string): Promise<void> {
 
 const discoveringMcp = ref(false);
 const importingLongport = ref(false);
+const syncingPortfolio = ref(false);
+
+async function handleSyncPortfolio(): Promise<void> {
+  syncingPortfolio.value = true;
+  try {
+    const snap = await bridge.syncPortfolio();
+    if (snap.positions.length > 0) {
+      toast.success(`已同步 ${snap.positions.length} 只持仓`);
+    } else if (snap.note) {
+      toast.info(snap.note);
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "持仓同步失败";
+    toast.error(
+      /404|not found|json|unexpected token/i.test(msg)
+        ? "请先重启本地 Bridge 服务（pnpm dev）以启用持仓同步接口"
+        : msg,
+    );
+  } finally {
+    syncingPortfolio.value = false;
+  }
+}
 
 async function handleDiscoverMcp(): Promise<void> {
   discoveringMcp.value = true;
@@ -1477,6 +1609,7 @@ watch(
 onMounted(() => {
   window.addEventListener("keydown", commandShortcut);
   void initializeWorkbench();
+  void bridge.getPortfolio().catch(() => null);
   bgPollTimer = setInterval(() => {
     if (
       !document.hidden &&
@@ -1509,6 +1642,8 @@ onUnmounted(() => {
     :mcp-discovery="bridge.mcpDiscovery.value"
     :discovering-mcp="discoveringMcp"
     :importing-longport="importingLongport"
+    :portfolio="bridge.portfolio.value"
+    :syncing-portfolio="syncingPortfolio"
     @back="closeSettingsPage"
     @update:active-tab="openSettingsTab"
     @refresh-preflight="retryConnection"
@@ -1519,6 +1654,7 @@ onUnmounted(() => {
     @select-agent="selectedAgentId = $event"
     @save-datasources="handleSaveDatasources"
     @start-longbridge-o-auth="handleStartLongbridgeOAuth"
+    @sync-portfolio="handleSyncPortfolio"
     @select-model="handleSelectAgentModel"
     @select-effort="handleSelectAgentEffort"
     @refresh-catalog="(id) => refreshCatalogFor(id, true)"
@@ -1530,7 +1666,7 @@ onUnmounted(() => {
   >
     <header
       data-testid="mobile-header"
-      class="flex items-center justify-between border-b bg-background px-4 py-2.5 md:hidden print:hidden"
+      class="flex h-14 shrink-0 items-center justify-between border-b border-border/60 bg-background px-4 md:hidden print:hidden"
     >
       <div class="flex items-center gap-2">
         <Button
@@ -1650,14 +1786,56 @@ onUnmounted(() => {
         class="flex-1 overflow-y-auto px-4 py-5 sm:px-8 lg:px-10"
       >
         <div class="mx-auto flex min-h-full max-w-3xl flex-col justify-center space-y-5 py-2">
-          <div class="space-y-2 text-center sm:text-left">
-            <p class="text-[11px] font-semibold uppercase tracking-[0.16em] text-primary">ANCHOR · FINANCE RESEARCH</p>
-            <h1 class="research-heading text-2xl font-semibold tracking-tight text-foreground sm:text-3xl lg:text-[36px] lg:leading-[1.15]">
+          <div class="space-y-2.5 text-center sm:text-left">
+            <p class="text-[11px] font-semibold uppercase tracking-[0.18em] text-primary">ANCHOR · FINANCE RESEARCH</p>
+            <h1 class="editorial-heading text-3xl font-medium tracking-tight text-foreground sm:text-4xl lg:text-[42px] lg:leading-[1.12]">
               深度投研，有据可查
             </h1>
             <p class="max-w-2xl text-sm leading-relaxed text-muted-foreground">
               输入美港股公司名或市场主题，自动采集行情与财报、测算估值与风险，每条结论皆可溯源。
             </p>
+          </div>
+
+          <!-- Market Pulse / Portfolio Strip -->
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between text-[11px] text-muted-foreground">
+              <span class="font-medium">
+                {{ bridge.portfolio.value?.positions.length ? "我的持仓" : watchlist.items.value.length ? "自选脉搏" : "热门标的" }}
+              </span>
+              <button
+                type="button"
+                class="text-primary/90 transition-colors hover:text-primary hover:underline"
+                @click="openSettingsTab('mcp')"
+              >
+                {{ bridge.portfolio.value?.connected ? "管理连接器 →" : "连接 Longbridge 同步个人持仓 →" }}
+              </button>
+            </div>
+            <div
+              data-testid="home-market-pulse"
+              class="flex items-center gap-2 overflow-x-auto pb-0.5"
+            >
+              <button
+                v-for="item in homePulseItems"
+                :key="item.symbol"
+                type="button"
+                class="flex shrink-0 items-center gap-2 rounded-lg border border-border/70 bg-card/90 px-3 py-1.5 text-xs transition-colors hover:border-primary/40 hover:bg-card"
+                @click="openOrResearchSymbol(item.symbol)"
+              >
+                <span v-if="item.isHeld" class="h-1.5 w-1.5 rounded-full bg-primary" />
+                <span class="font-mono font-semibold text-foreground">{{ item.symbol }}</span>
+                <span v-if="item.price === null" class="text-[11px] text-muted-foreground">{{ item.name }}</span>
+                <template v-else>
+                  <span class="font-mono text-[11px] text-foreground/85 tabular-nums">{{ item.price.toFixed(2) }}</span>
+                  <span
+                    v-if="item.changePercent !== null"
+                    class="font-mono text-[11px] font-semibold tabular-nums"
+                    :class="item.changePercent > 0 ? 'text-bull' : item.changePercent < 0 ? 'text-bear' : 'text-muted-foreground'"
+                  >
+                    {{ item.changePercent > 0 ? "+" : "" }}{{ item.changePercent.toFixed(2) }}%
+                  </span>
+                </template>
+              </button>
+            </div>
           </div>
 
           <Alert
@@ -1783,14 +1961,14 @@ onUnmounted(() => {
             </template>
           </ChatComposer>
 
-          <div class="flex items-center justify-between border-b border-border/60 pb-1.5"><h2 class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">常用研究</h2><span class="text-[11px] text-muted-foreground">点击模板快速填充</span></div>
+          <div class="flex items-center justify-between border-b border-border/60 pb-1.5"><h2 class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">常用研究模板</h2><span class="text-[11px] text-muted-foreground">点击快速开始</span></div>
           <div data-testid="quick-examples" class="grid gap-2.5 sm:grid-cols-2">
             <button
               v-for="(example, idx) in QUICK_EXAMPLES"
               :key="example.title"
               type="button"
               :data-testid="`quick-example-${idx}`"
-              class="group flex flex-col items-start gap-1 rounded-xl border border-border/70 bg-card px-3.5 py-3 text-left shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition-all hover:border-primary/40 hover:bg-muted/20"
+              class="group flex flex-col items-start gap-1 rounded-xl border border-border/70 bg-card px-4 py-3.5 text-left shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition-all hover:border-primary/40 hover:bg-muted/20"
               @click="applyQuickExample(example)"
             >
               <div class="flex w-full items-center justify-between gap-1.5">
@@ -1816,22 +1994,6 @@ onUnmounted(() => {
               </p>
             </button>
           </div>
-          <section v-if="bridge.sessions.value.length" class="space-y-1">
-            <h2 class="border-b border-border/60 pb-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">最近研究</h2>
-            <button
-              v-for="item in bridge.sessions.value.slice(0, 3)"
-              :key="item.id"
-              type="button"
-              class="flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left text-sm transition-colors hover:bg-muted/70"
-              @click="selectSession(item.id)"
-            >
-              <div class="flex min-w-0 items-center gap-2">
-                <span v-if="item.ticker" class="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-primary">{{ sanitizeDisplayText(item.ticker) }}</span>
-                <span class="truncate font-medium text-foreground/90">{{ sanitizeDisplayText(item.title) }}</span>
-              </div>
-              <span class="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">{{ formatDateTime(item.updatedAt, "MM/DD HH:mm") }}</span>
-            </button>
-          </section>
         </div>
       </div>
 
@@ -1842,7 +2004,7 @@ onUnmounted(() => {
       >
         <header
           data-testid="conversation-header"
-          class="flex h-13 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background/95 px-4 backdrop-blur sm:gap-3 sm:px-6 print:hidden"
+          class="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background/95 px-4 backdrop-blur sm:gap-3 sm:px-6 print:hidden"
         >
           <div class="flex min-w-0 flex-1 items-center gap-2">
             <Badge v-if="bridge.activeSession.value.ticker" variant="secondary" class="shrink-0 rounded-md font-mono text-xs font-semibold">
@@ -1918,9 +2080,10 @@ onUnmounted(() => {
         <div
           ref="conversationScrollRef"
           data-testid="conversation-stream"
-          class="min-w-0 flex-1 overflow-y-auto px-3 py-5 sm:px-6"
+          class="min-w-0 flex-1 overflow-y-auto px-4 pb-10 pt-5 sm:px-8"
+          @scroll.passive="handleConversationScroll"
         >
-          <div class="mx-auto max-w-4xl space-y-8">
+          <div class="mx-auto max-w-4xl space-y-6">
             <Alert
               v-if="bridge.connectionError.value"
               variant="destructive"
@@ -2006,24 +2169,24 @@ onUnmounted(() => {
 
         <div
           data-testid="followup-composer-dock"
-          class="shrink-0 border-t border-border/60 bg-background/95 px-3 py-2 backdrop-blur sm:px-6 print:hidden"
+          class="relative z-20 shrink-0 bg-background px-4 pb-3 pt-2.5 shadow-[0_-12px_24px_-8px_hsl(var(--background))] sm:px-8 print:hidden"
         >
           <div class="mx-auto max-w-4xl">
             <div
               v-if="suggestedFollowups.length || canReevaluate"
-              class="mb-1.5 flex items-center justify-between gap-2"
+              class="mb-2 flex items-center justify-between gap-2"
             >
               <div
                 v-if="suggestedFollowups.length"
                 data-testid="suggested-followups"
-                class="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto"
+                class="no-scrollbar flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto"
               >
                 <button
                   v-for="(chip, idx) in suggestedFollowups.slice(0, 2)"
                   :key="idx"
                   type="button"
                   :data-testid="'suggested-followup-' + idx"
-                  class="max-w-[260px] shrink-0 truncate rounded-full border border-border/70 bg-muted/35 px-2.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:border-primary/40 hover:bg-primary/10 hover:text-primary"
+                  class="max-w-[280px] shrink-0 truncate rounded-full border border-border/55 bg-card/85 px-3 py-1 text-[11px] text-muted-foreground shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition-all hover:border-primary/35 hover:bg-card hover:text-foreground"
                   @click="applySuggestedFollowup(chip)"
                 >
                   {{ chip }}
@@ -2061,7 +2224,17 @@ onUnmounted(() => {
         </div>
       </div>
     </main>
-    <ResearchContext :toc="reportToc" @jump="jumpToTocItem" />
+    <ResearchContext
+      :toc="reportToc"
+      :active-toc-id="activeTocId"
+      :markets="activeReportView?.markets"
+      :single-symbol="activeReportView?.singleSymbol"
+      :requested-ticker="activeReportView?.requestedTicker"
+      :sources="activeReportView?.sources"
+      :position="activePositionHighlight"
+      @jump="jumpToTocItem"
+      @select-citation="openCitationFromSource({ source: $event, evidence: null })"
+    />
     <ReportCompareDialog
       v-model:open="compareOpen"
       :symbol="compareSymbol"
@@ -2102,5 +2275,5 @@ onUnmounted(() => {
     />
   </div>
 
-  <Toaster :theme="theme" position="bottom-right" />
+  <Toaster :theme="theme" position="top-right" />
 </template>

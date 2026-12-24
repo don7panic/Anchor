@@ -5,6 +5,7 @@ import Badge from "@/components/ui/Badge.vue";
 import type {
   DeniedToolAlert,
   RunErrorState,
+  SpecialistActivityState,
   ToolCallProgressItem,
 } from "@/composables/useBridgeClient";
 import { researchProgress } from "@/utils/adapters/research-progress";
@@ -31,8 +32,10 @@ interface Props {
   runError?: RunErrorState | null;
   newEvidenceCount?: number | undefined;
   trace?: boolean;
+  embedded?: boolean;
   hasLiveStream?: boolean;
   finalizingOverview?: boolean;
+  specialists?: readonly SpecialistActivityState[] | undefined;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -61,6 +64,7 @@ const TOOL_DISPLAY_LABELS: Record<string, string> = {
   quant_portfolio_risk: "评估组合整体风险与回撤",
   quant_optimize_portfolio: "测算组合优化权重",
   run_agent: "调度专项研究分析",
+  run_agents: "批量并行调度专项研究",
   get_evidence: "读取已落库证据切片",
   list_evidence: "盘点研究证据账本",
 };
@@ -158,43 +162,53 @@ const groupedEvidenceChips = computed<GroupedSourceChip[]>(() => {
   return [...groups.values()];
 });
 
+const activeSpecialists = computed(() =>
+  props.specialists?.length ? props.specialists : progress.value.specialists,
+);
+
 const researchPhases = computed(() => {
   const tools = toolCallItems.value;
-  const hasQuant = tools.some((t) => t.toolName.startsWith("quant_"));
+  const specialists = activeSpecialists.value;
   const done = props.sessionStatus === "COMPLETED";
   const running = props.sessionStatus === "RUNNING";
   const streaming = props.hasLiveStream === true;
+
+  const isDataTool = (name: string) =>
+    name.startsWith("yahoo_") || name.startsWith("longport_") || name.startsWith("sec_");
+  const isAnalysisTool = (name: string) =>
+    name.startsWith("quant_") || name === "run_agent" || name === "run_agents";
+
+  const hasDataTool = tools.some((t) => isDataTool(t.toolName));
+  const hasActiveData =
+    running && tools.some((t) => isDataTool(t.toolName) && t.status === "started");
+
+  const hasAnalysisTool = tools.some((t) => isAnalysisTool(t.toolName)) || specialists.length > 0;
+  const hasActiveAnalysis =
+    running &&
+    (tools.some((t) => isAnalysisTool(t.toolName) && t.status === "started") ||
+      specialists.some((s) => s.status === "running" || s.status === "queued"));
+
+  const isWriting = running && streaming && !hasActiveData && !hasActiveAnalysis;
+
+  const dataState = hasActiveData
+    ? "active"
+    : hasDataTool || done
+      ? "done"
+      : running && !hasActiveAnalysis && !streaming
+        ? "active"
+        : "pending";
+
+  const analysisState = hasActiveAnalysis ? "active" : hasAnalysisTool ? "done" : "pending";
+
   const thirdLabel =
-    running && streaming && props.finalizingOverview ? "整理核心结论与核验" : "撰写研报正文";
+    running && streaming && props.finalizingOverview ? "整理核心结论与核验" : "撰写与核验研报";
 
-  if (done) {
-    return [
-      { label: "采集行情与财报", state: "done" },
-      { label: "量化与多维分析", state: "done" },
-      { label: "撰写研报正文", state: "done" },
-    ] as const;
-  }
-
-  if (streaming) {
-    return [
-      { label: "采集行情与财报", state: "done" },
-      { label: "量化与多维分析", state: "done" },
-      { label: thirdLabel, state: running ? "active" : "pending" },
-    ] as const;
-  }
-
-  if (hasQuant) {
-    return [
-      { label: "采集行情与财报", state: "done" },
-      { label: "量化与多维分析", state: running ? "active" : "pending" },
-      { label: "撰写研报正文", state: "pending" },
-    ] as const;
-  }
+  const writingState = done ? "done" : isWriting ? "active" : "pending";
 
   return [
-    { label: "采集行情与财报", state: running ? "active" : "pending" },
-    { label: "量化与多维分析", state: "pending" },
-    { label: "撰写研报正文", state: "pending" },
+    { label: "采集行情与财报", state: dataState },
+    { label: "量化与多维分析", state: analysisState },
+    { label: thirdLabel, state: writingState },
   ] as const;
 });
 
@@ -264,12 +278,20 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
 <template>
   <section
     data-testid="stage-timeline"
-    class="overflow-hidden rounded-2xl border border-border/70 bg-card/80 shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
+    :class="
+      embedded
+        ? 'overflow-hidden border-t border-border/50 pt-1'
+        : 'overflow-hidden rounded-2xl border border-border/70 bg-card/80 shadow-[0_1px_2px_rgba(0,0,0,0.03)]'
+    "
   >
-    <!-- Header bar -->
+    <!-- Header bar (hidden visually when embedded inside DeepResearchProgress to avoid double cards/headers) -->
     <div
       data-testid="timeline-status-banner"
-      class="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-muted/20 px-4 py-2.5"
+      :class="
+        embedded
+          ? 'sr-only'
+          : 'flex flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-muted/20 px-4 py-2.5'
+      "
     >
       <div class="flex items-center gap-2 text-xs font-semibold text-foreground">
         <Activity
@@ -342,14 +364,14 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
     <!-- Alerts -->
     <div
       v-if="
-        sessionStatus === 'PAUSED_QUOTA' ||
-        ((sessionStatus === 'FAILED' || (trace && sessionStatus === 'INTERRUPTED')) && runError) ||
+        (!embedded && sessionStatus === 'PAUSED_QUOTA') ||
+        (!embedded && (sessionStatus === 'FAILED' || (trace && sessionStatus === 'INTERRUPTED')) && runError) ||
         deniedAlerts.length > 0
       "
       class="space-y-2 border-b border-border/50 px-4 py-3"
     >
       <Alert
-        v-if="sessionStatus === 'PAUSED_QUOTA'"
+        v-if="!embedded && sessionStatus === 'PAUSED_QUOTA'"
         data-testid="timeline-quota-alert"
         title="AI 引擎配额或鉴权受限，已暂停"
         :description="
@@ -364,17 +386,26 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
         </template>
       </Alert>
 
-      <Alert
-        v-else-if="(sessionStatus === 'FAILED' || (trace && sessionStatus === 'INTERRUPTED')) && runError"
-        variant="destructive"
+      <div
+        v-else-if="!embedded && (sessionStatus === 'FAILED' || (trace && sessionStatus === 'INTERRUPTED')) && runError"
         data-testid="timeline-error-alert"
-        :title="trace ? runError.errorCode : '研究未完成'"
-        :description="
-          trace
-            ? [runError.message, runError.guidance].filter(Boolean).join(' · ')
-            : runError.guidance || '请稍后重试，或切换其他 AI 引擎继续研究。'
-        "
-      />
+        role="alert"
+        class="flex items-start gap-2 border-l-2 border-destructive/60 bg-destructive/[0.04] px-3.5 py-2 text-xs"
+      >
+        <XCircle class="mt-0.5 h-3.5 w-3.5 shrink-0 text-destructive/80" />
+        <div class="min-w-0 space-y-0.5">
+          <p class="font-medium text-foreground">
+            {{ trace ? runError.errorCode : "研究未完成" }}
+          </p>
+          <p class="text-[11px] leading-relaxed text-muted-foreground">
+            {{
+              trace
+                ? [runError.message, runError.guidance].filter(Boolean).join(" · ")
+                : runError.guidance || "请稍后重试，或切换其他 AI 引擎继续研究。"
+            }}
+          </p>
+        </div>
+      </div>
 
       <div
         v-if="deniedAlerts.length > 0"
@@ -467,7 +498,7 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
       </div>
 
       <div
-        v-if="visibleToolItems.length === 0"
+        v-if="visibleToolItems.length === 0 && sessionStatus !== 'FAILED'"
         data-testid="timeline-empty-tools"
         class="rounded-xl border border-dashed border-border/70 bg-muted/10 px-4 py-5 text-center text-xs text-muted-foreground"
       >
@@ -478,7 +509,7 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
         }}
       </div>
 
-      <template v-else>
+      <template v-else-if="visibleToolItems.length > 0">
         <button
           v-if="hiddenStepCount > 0"
           type="button"

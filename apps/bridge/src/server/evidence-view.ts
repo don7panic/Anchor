@@ -779,7 +779,54 @@ function publicUrl(url: string | null | undefined): string | null {
   return null;
 }
 
+const MAX_AGENT_REPORT_BYTES = 64 * 1024;
+const MAX_AGENT_BRIEF_BYTES = 4 * 1024;
+const VALID_SPECIALIST_AGENTS = new Set(["equity", "macro", "quant", "risk"]);
+
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  let bytes = 0;
+  let endIndex = 0;
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (bytes + chBytes > maxBytes) break;
+    bytes += chBytes;
+    endIndex += ch.length;
+  }
+  return text.slice(0, endIndex);
+}
+
+function agentReportView(rawPayload: unknown): Record<string, unknown> | null {
+  if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) return null;
+  const raw = rawPayload as Record<string, unknown>;
+  const rawReport =
+    typeof raw.report === "string"
+      ? raw.report
+      : typeof raw.markdown === "string"
+        ? raw.markdown
+        : null;
+  if (rawReport === null || rawReport.trim().length === 0) return null;
+
+  const result: Record<string, unknown> = {
+    report: truncateUtf8Bytes(rawReport, MAX_AGENT_REPORT_BYTES),
+  };
+  if (typeof raw.agent === "string" && VALID_SPECIALIST_AGENTS.has(raw.agent)) {
+    result.agent = raw.agent;
+  }
+  if (typeof raw.brief === "string" && raw.brief.trim().length > 0) {
+    result.brief = truncateUtf8Bytes(raw.brief, MAX_AGENT_BRIEF_BYTES);
+  }
+  return result;
+}
+
 export function evidenceView(record: EvidenceRecord): EvidenceRecord {
+  if (record.kind === "agent_report") {
+    return {
+      ...record,
+      url: publicUrl(record.url),
+      rawPayload: agentReportView(record.rawPayload),
+    };
+  }
   if (record.kind === "data" && record.source === "yahoo:comps") {
     const payload = projectYahooComps(record.rawPayload, record.title, record.url, record.asOf);
     return { ...record, url: payload?.sourceUrl ?? null, rawPayload: payload };

@@ -9,13 +9,14 @@ import { AUTO_OVERVIEW_REQUIREMENT } from "../src/acp/final-report.js";
 import type { AcpRunResult, AcpSessionRunnerOptions } from "../src/acp/session-runner.js";
 import { CredentialsStore } from "../src/config/credentials.js";
 import { AnchorRepository } from "../src/db/repository.js";
-import { AnchorMcpHttpServer } from "../src/mcp/server.js";
+import { AnchorMcpHttpServer, MAX_MCP_PREVIEW_BYTES } from "../src/mcp/server.js";
 import {
   type AcpSessionRunnerLike,
   DEFAULT_MAX_TOOL_CALLS,
   DEFAULT_RUN_TIMEOUT_MS,
   DEFAULT_SPECIALIST_MAX_CONCURRENCY,
   DEFAULT_SPECIALIST_MAX_TOOL_CALLS,
+  DEFAULT_SPECIALIST_TIMEOUT_MS,
   DELTA_BATCH_FLUSH_MS,
   DELTA_BATCH_MAX_BYTES,
   MAX_PRIOR_EVIDENCE_MANIFEST_BYTES,
@@ -24,8 +25,10 @@ import {
   RunManager,
   buildPriorEvidenceManifest,
   buildPriorTurnsContext,
+  sanitizeSpecialistReport,
   truncateSpecialistBrief,
 } from "../src/orchestrator/run-manager.js";
+import { evidenceView } from "../src/server/evidence-view.js";
 import { AnchorHttpWsServer } from "../src/server/http-ws-server.js";
 import type { MockAcpCapture } from "./mock-acp-agent.js";
 
@@ -3190,6 +3193,687 @@ describe("RunManager & AcpSessionRunner integration", () => {
         await immediateManager.shutdown();
       }
     } finally {
+      await manager.shutdown();
+    }
+  });
+
+  it("P5-T1.1: hands off smoothly to terminalRunner when oldRunner.terminate() rejects primaryResult and terminates lingering specialists", async () => {
+    const session = repository.createSession({
+      title: "Terminal Recovery Reject Handoff",
+      ticker: "TSLA",
+      preferredAgent: "agy",
+    });
+    const seed = repository.recordEvidence({
+      sessionId: session.id,
+      kind: "data",
+      source: "yahoo:quote",
+      title: "TSLA quote",
+      asOf: "2026-12-23T12:00:00.000Z",
+      summary: "TSLA $420.00",
+      rawPayload: { price: 420 },
+    });
+
+    let runnerCount = 0;
+    let specialistTerminated = false;
+    let specialistTerminatedBeforeTerminalStart = false;
+    let rejectPrimaryRun!: (error: Error) => void;
+    let rejectSpecialistRun!: (error: Error) => void;
+    let specialistStarted!: () => void;
+    const specialistStartedPromise = new Promise<void>((resolve) => {
+      specialistStarted = resolve;
+    });
+
+    const manager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      onEvent: (event) => events.push(event),
+      createRunner: (options) => {
+        const isSpecialist = Boolean(options.extraEnv?.ANCHOR_SPECIALIST_ROLE);
+        if (isSpecialist) {
+          return {
+            run: async () => {
+              specialistStarted();
+              return await new Promise<AcpRunResult>((_resolve, reject) => {
+                rejectSpecialistRun = reject;
+              });
+            },
+            terminate: async () => {
+              specialistTerminated = true;
+              rejectSpecialistRun?.(new Error("Specialist killed by SIGTERM"));
+            },
+          };
+        }
+
+        runnerCount += 1;
+        if (runnerCount === 1) {
+          return {
+            run: async () => {
+              void callMcpJsonRpc(options.mcpUrl, {
+                jsonrpc: "2.0",
+                id: 10,
+                method: "tools/call",
+                params: {
+                  name: "run_agent",
+                  arguments: { agent: "equity", brief: "Slow specialist task" },
+                },
+              });
+              await specialistStartedPromise;
+              return await new Promise<AcpRunResult>((_resolve, reject) => {
+                rejectPrimaryRun = reject;
+              });
+            },
+            terminate: async () => {
+              rejectPrimaryRun(new Error("ACP process exited unexpectedly (signal SIGTERM)"));
+            },
+          };
+        }
+
+        return {
+          run: async () => {
+            specialistTerminatedBeforeTerminalStart = specialistTerminated;
+            return {
+              acpSessionId: "terminal-handoff-ok",
+              stopReason: "end_turn",
+              finalMessage: `# TSLA 终稿报告\n\n基于实时报价 [${seed.evidenceId}] 完成最终分析。`,
+              stderr: "",
+              initializeResponse: { protocolVersion: 1 },
+              newSessionResponse: { sessionId: "terminal-handoff-ok" },
+            };
+          },
+          terminate: async () => {},
+        };
+      },
+    });
+    mcpServer.setOnRunAgent((req) => manager.runSpecialist(req));
+
+    try {
+      const handle = manager.startRun(session.id, {
+        prompt: "Analyze TSLA",
+        mode: "auto",
+        runTimeoutMs: 400,
+      });
+      const result = await handle.done;
+      expect(result.status).toBe("COMPLETED");
+      expect(result.errorCode).toBeUndefined();
+      expect(result.reportId).toBeTruthy();
+      expect(result.bundle?.markdown).toContain(seed.evidenceId);
+      expect(runnerCount).toBe(2);
+      expect(specialistTerminated).toBe(true);
+      expect(specialistTerminatedBeforeTerminalStart).toBe(true);
+      expect(events.some((event) => event.type === "run.failed")).toBe(false);
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  it("P5-T1.1: run_agents executes specialists in parallel, tolerates partial failure, and is hidden/rejected when allowDelegation is false", async () => {
+    const session = repository.createSession({
+      title: "Batch Parallel Specialists",
+      ticker: "NVDA",
+      preferredAgent: "agy",
+    });
+    const seed = repository.recordEvidence({
+      sessionId: session.id,
+      kind: "data",
+      source: "yahoo:quote",
+      title: "NVDA quote",
+      asOf: "2026-12-23T12:00:00.000Z",
+      summary: "NVDA $140.00",
+      rawPayload: { price: 140 },
+    });
+
+    const disabledRunId = mcpServer.registerRun(session.id, { allowDelegation: false });
+    const disabledUrl = mcpServer.getEndpointUrl(disabledRunId);
+    const disabledList = await callMcpJsonRpc(disabledUrl, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/list",
+      params: {},
+    });
+    const disabledTools = (
+      (disabledList.result as { tools?: Array<{ name: string }> })?.tools ?? []
+    ).map((t) => t.name);
+    expect(disabledTools).not.toContain("run_agents");
+    expect(disabledTools).not.toContain("run_agent");
+
+    const disabledCall = await callMcpJsonRpc(disabledUrl, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "run_agents",
+        arguments: { tasks: [{ agent: "equity", brief: "Should be blocked" }] },
+      },
+    });
+    const disabledParsed = parseToolResult(disabledCall);
+    expect(disabledParsed.isError).toBe(true);
+    expect(disabledParsed.parsed.code).toBe("DELEGATION_DISABLED");
+    mcpServer.unregisterRun(disabledRunId);
+
+    let currentInFlight = 0;
+    let peakInFlight = 0;
+    const manager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      createRunner: (options) => {
+        const role = options.extraEnv?.ANCHOR_SPECIALIST_ROLE;
+        if (role) {
+          return {
+            run: async () => {
+              currentInFlight += 1;
+              peakInFlight = Math.max(peakInFlight, currentInFlight);
+              await new Promise((resolve) => setTimeout(resolve, 60));
+              currentInFlight -= 1;
+              if (role === "risk") {
+                throw new Error("Simulated risk specialist failure");
+              }
+              return {
+                acpSessionId: `sub-${role}`,
+                stopReason: "end_turn",
+                finalMessage: `# ${role.toUpperCase()} Report\n\nFinding citing [${seed.evidenceId}].`,
+                stderr: "",
+                initializeResponse: { protocolVersion: 1 },
+                newSessionResponse: { sessionId: `sub-${role}` },
+              };
+            },
+            terminate: async () => {},
+          };
+        }
+
+        return {
+          run: async () => {
+            const listed = await callMcpJsonRpc(options.mcpUrl, {
+              jsonrpc: "2.0",
+              id: 3,
+              method: "tools/list",
+              params: {},
+            });
+            const toolNames = (
+              (listed.result as { tools?: Array<{ name: string }> })?.tools ?? []
+            ).map((t) => t.name);
+            expect(toolNames).toContain("run_agents");
+            expect(toolNames).toContain("run_agent");
+
+            const batchRpc = await callMcpJsonRpc(options.mcpUrl, {
+              jsonrpc: "2.0",
+              id: 4,
+              method: "tools/call",
+              params: {
+                name: "run_agents",
+                arguments: {
+                  tasks: [
+                    {
+                      agent: "equity",
+                      brief: "Analyze NVDA fundamentals",
+                      evidence: [seed.evidenceId],
+                    },
+                    {
+                      agent: "quant",
+                      brief: "Analyze NVDA technicals",
+                      evidence: [seed.evidenceId],
+                    },
+                    {
+                      agent: "risk",
+                      brief: "Analyze NVDA tail risks",
+                      evidence: [seed.evidenceId],
+                    },
+                  ],
+                },
+              },
+            });
+            const batchParsed = parseToolResult(batchRpc);
+            expect(batchParsed.isError).toBe(false);
+            expect(batchParsed.parsed.totalCount).toBe(3);
+            expect(batchParsed.parsed.succeededCount).toBe(2);
+            expect(batchParsed.parsed.failedCount).toBe(1);
+
+            const items = batchParsed.parsed.results as Array<{
+              agent: string;
+              status: string;
+              evidenceId?: string;
+              report?: string;
+              error?: string;
+            }>;
+            expect(items).toHaveLength(3);
+            expect(items[0]?.agent).toBe("equity");
+            expect(items[0]?.status).toBe("succeeded");
+            expect(items[0]?.evidenceId).toMatch(/^ev_[0-9a-f]{8}$/);
+            expect(items[1]?.agent).toBe("quant");
+            expect(items[1]?.status).toBe("succeeded");
+            expect(items[1]?.evidenceId).toMatch(/^ev_[0-9a-f]{8}$/);
+            expect(items[2]?.agent).toBe("risk");
+            expect(items[2]?.status).toBe("failed");
+            expect(items[2]?.error).toContain("Simulated risk specialist failure");
+
+            return {
+              acpSessionId: "main-batch-ok",
+              stopReason: "end_turn",
+              finalMessage: `# NVDA Batch Report\n\nQuote [${seed.evidenceId}], Equity [${items[0]?.evidenceId}], Quant [${items[1]?.evidenceId}].`,
+              stderr: "",
+              initializeResponse: { protocolVersion: 1 },
+              newSessionResponse: { sessionId: "main-batch-ok" },
+            };
+          },
+          terminate: async () => {},
+        };
+      },
+    });
+    mcpServer.setOnRunAgent((req) => manager.runSpecialist(req));
+
+    try {
+      const handle = manager.startRun(session.id, {
+        prompt: "Full analysis of NVDA",
+        mode: "auto",
+      });
+      const result = await handle.done;
+      expect(result.status).toBe("COMPLETED");
+      expect(peakInFlight).toBeGreaterThanOrEqual(2);
+    } finally {
+      await manager.shutdown();
+    }
+  });
+
+  it("P5-T1.1: evidenceView safely projects agent_report markdown as rawPayload.report (capped at 64 KB) and strips private fields", () => {
+    const markdown = "# TSLA 权益基本面专项报告\n\n## 一、核心结论\n\n营收增长稳健 [ev_11223344]。";
+    const record: EvidenceRecord = {
+      evidenceId: "ev_aabbccdd",
+      sessionId: "sess-view",
+      kind: "agent_report",
+      source: "specialist:equity",
+      title: "权益基本面研究 专项报告",
+      asOf: "2026-12-23T12:00:00.000Z",
+      summary: "# TSLA 权益基本面专项报告...",
+      rawPayload: {
+        agent: "equity",
+        label: "权益基本面研究",
+        brief: "Analyze TSLA fundamentals",
+        markdown,
+        inputEvidenceIds: ["ev_11223344"],
+        durationMs: 12345,
+        privateField: "must-not-leak",
+      },
+    };
+
+    const projected = evidenceView(record);
+    expect(projected.rawPayload).toEqual({
+      report: markdown,
+      agent: "equity",
+      brief: "Analyze TSLA fundamentals",
+    });
+
+    const hugeReport = "A".repeat(70 * 1024);
+    const hugeProjected = evidenceView({
+      ...record,
+      rawPayload: { report: hugeReport, agent: "quant", brief: "Huge report" },
+    });
+    const projectedReport = (hugeProjected.rawPayload as { report: string }).report;
+    expect(Buffer.byteLength(projectedReport, "utf8")).toBe(64 * 1024);
+
+    expect(evidenceView({ ...record, rawPayload: null }).rawPayload).toBeNull();
+    expect(evidenceView({ ...record, rawPayload: { agent: "equity" } }).rawPayload).toBeNull();
+  });
+
+  it("P5-T1.1 R1: run_agents validates arguments, returns isError when all tasks fail, and bounds oversized reports to <= MAX_MCP_PREVIEW_BYTES", async () => {
+    const session = repository.createSession({
+      title: "run_agents edge branches",
+      ticker: "MSFT",
+      preferredAgent: "agy",
+    });
+
+    const runId = mcpServer.registerRun(session.id, { allowDelegation: true });
+    const url = mcpServer.getEndpointUrl(runId);
+
+    try {
+      // 1. Validation failures: empty tasks, >4 tasks, invalid agent, empty brief, invalid evidenceId
+      const validationCases: Array<{
+        args: Record<string, unknown>;
+        expectedCode: string;
+      }> = [
+        { args: { tasks: [] }, expectedCode: "INVALID_ARGUMENTS" },
+        {
+          args: {
+            tasks: [
+              { agent: "equity", brief: "1" },
+              { agent: "macro", brief: "2" },
+              { agent: "quant", brief: "3" },
+              { agent: "risk", brief: "4" },
+              { agent: "equity", brief: "5" },
+            ],
+          },
+          expectedCode: "INVALID_ARGUMENTS",
+        },
+        {
+          args: { tasks: [{ agent: "invalid_role", brief: "bad role" }] },
+          expectedCode: "INVALID_ARGUMENTS",
+        },
+        {
+          args: { tasks: [{ agent: "equity", brief: "   " }] },
+          expectedCode: "INVALID_ARGUMENTS",
+        },
+        {
+          args: {
+            tasks: [{ agent: "equity", brief: "valid brief", evidence: ["not_an_ev_id"] }],
+          },
+          expectedCode: "INVALID_EVIDENCE_ID",
+        },
+      ];
+
+      for (const [i, testCase] of validationCases.entries()) {
+        const rpc = await callMcpJsonRpc(url, {
+          jsonrpc: "2.0",
+          id: 100 + i,
+          method: "tools/call",
+          params: { name: "run_agents", arguments: testCase.args },
+        });
+        const parsed = parseToolResult(rpc);
+        expect(parsed.isError).toBe(true);
+        expect(parsed.parsed.code).toBe(testCase.expectedCode);
+      }
+
+      // 2. All tasks failing -> isError: true and failedCount === totalCount
+      mcpServer.setOnRunAgent(async (req) => {
+        throw new Error(`Specialist ${req.agent} crashed`);
+      });
+      const allFailRpc = await callMcpJsonRpc(url, {
+        jsonrpc: "2.0",
+        id: 200,
+        method: "tools/call",
+        params: {
+          name: "run_agents",
+          arguments: {
+            tasks: [
+              { agent: "equity", brief: "Task 1" },
+              { agent: "quant", brief: "Task 2" },
+            ],
+          },
+        },
+      });
+      const allFail = parseToolResult(allFailRpc);
+      expect(allFail.isError).toBe(true);
+      expect(allFail.parsed.totalCount).toBe(2);
+      expect(allFail.parsed.succeededCount).toBe(0);
+      expect(allFail.parsed.failedCount).toBe(2);
+
+      // 3. Oversized reports (> 12 KB) -> bounded <= MAX_MCP_PREVIEW_BYTES, truncated: true, hint present, all evidenceIds intact
+      mcpServer.setOnRunAgent(async (req) => ({
+        evidenceId: req.agent === "equity" ? "ev_11111111" : "ev_22222222",
+        agent: req.agent,
+        label: req.agent,
+        report: `# ${req.agent}\n${"详".repeat(4000)}`,
+        summary: `${req.agent} summary`,
+      }));
+      const bigRpc = await callMcpJsonRpc(url, {
+        jsonrpc: "2.0",
+        id: 201,
+        method: "tools/call",
+        params: {
+          name: "run_agents",
+          arguments: {
+            tasks: [
+              { agent: "equity", brief: "Large equity report" },
+              { agent: "quant", brief: "Large quant report" },
+            ],
+          },
+        },
+      });
+      const rawText =
+        (bigRpc.result as { content?: Array<{ text?: string }> })?.content?.[0]?.text ?? "";
+      expect(Buffer.byteLength(rawText, "utf8")).toBeLessThanOrEqual(MAX_MCP_PREVIEW_BYTES);
+      const bigParsed = parseToolResult(bigRpc);
+      expect(bigParsed.isError).toBe(false);
+      expect(bigParsed.parsed.truncated).toBe(true);
+      expect(typeof bigParsed.parsed.hint).toBe("string");
+      expect((bigParsed.parsed.hint as string).length).toBeGreaterThan(0);
+      const bigItems = bigParsed.parsed.results as Array<{
+        agent: string;
+        status: string;
+        evidenceId?: string;
+      }>;
+      expect(bigItems.map((item) => item.evidenceId)).toEqual(["ev_11111111", "ev_22222222"]);
+    } finally {
+      mcpServer.unregisterRun(runId);
+    }
+  });
+
+  it("P6-T1.1: sanitizeSpecialistReport filters unverified IDs when valid citations exist and rejects empty or zero-citation reports", () => {
+    expect(DEFAULT_SPECIALIST_TIMEOUT_MS).toBe(4 * 60 * 1000);
+    const validRecord = makeEvidenceRecord(1, "NVDA Q4 revenue $39.3B");
+    const validId = validRecord.evidenceId;
+
+    expect(() => sanitizeSpecialistReport("   ", [validRecord])).toThrow("报告未完成");
+    expect(() =>
+      sanitizeSpecialistReport("No valid citations here [ev_deadbeef].", [validRecord]),
+    ).toThrow("证据不足");
+
+    const clean = sanitizeSpecialistReport(`Revenue grew strongly [${validId}].`, [validRecord]);
+    expect(clean).toBe(`Revenue grew strongly [${validId}].`);
+
+    const filtered = sanitizeSpecialistReport(
+      `Revenue grew strongly [${validId}, ev_deadbeef]. Margin expanded [ev_deadbeef].`,
+      [validRecord],
+    );
+    expect(filtered).toContain(`[${validId}]`);
+    expect(filtered).not.toContain("ev_deadbeef");
+    expect(filtered).toContain("Margin expanded.");
+    expect(filtered).toContain("> 注：已自动过滤未核验引用标记。");
+  });
+
+  it("P6-T1.1: runSpecialist tolerates typo citation IDs, rejects 0-citation reports, and salvages >=200-char timeout drafts while failing empty/uncited timeouts", async () => {
+    const session = repository.createSession({
+      title: "P6-T1.1 Specialist Reliability",
+      ticker: "NVDA",
+      preferredAgent: "agy",
+    });
+    const seeded = repository.recordEvidence({
+      sessionId: session.id,
+      kind: "data",
+      source: "yahoo_quote",
+      title: "NVDA Quote",
+      asOf: "2026-12-23T12:00:00.000Z",
+      summary: "NVDA $140.00",
+      rawPayload: { ticker: "NVDA", price: 140 },
+    });
+
+    let finishMain!: (res: AcpRunResult) => void;
+    type SpecialistMode =
+      | "typo_citation"
+      | "zero_citation"
+      | "non_end_turn"
+      | "timeout_salvage"
+      | "timeout_uncited"
+      | "timeout_empty";
+    let mode: SpecialistMode = "typo_citation";
+    const localEvents: WorkbenchEvent[] = [];
+
+    const manager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      specialistTimeoutMs: 80,
+      shutdownGraceMs: 100,
+      onEvent: (event) => {
+        localEvents.push(event);
+      },
+      createRunner: (opts: AcpSessionRunnerOptions): AcpSessionRunnerLike => {
+        if (opts.extraEnv?.ANCHOR_SPECIALIST_ROLE === undefined) {
+          return {
+            run: async () =>
+              new Promise<AcpRunResult>((resolve) => {
+                finishMain = resolve;
+              }),
+            terminate: async () => {},
+          };
+        }
+
+        let rejectRun: ((error: Error) => void) | undefined;
+        return {
+          run: async () => {
+            if (mode === "typo_citation") {
+              return {
+                acpSessionId: "sp-typo",
+                stopReason: "end_turn",
+                finalMessage: `# 权益要点\n\n- 现价 $140 [${seeded.evidenceId}, ev_deadbeef]\n- 补充结论 [ev_deadbeef]`,
+                stderr: "",
+                initializeResponse: { protocolVersion: 1 },
+                newSessionResponse: { sessionId: "sp-typo" },
+              };
+            }
+            if (mode === "zero_citation") {
+              return {
+                acpSessionId: "sp-zero",
+                stopReason: "end_turn",
+                finalMessage: "# 无有效引用报告\n\n仅有拼错引用 [ev_deadbeef]。",
+                stderr: "",
+                initializeResponse: { protocolVersion: 1 },
+                newSessionResponse: { sessionId: "sp-zero" },
+              };
+            }
+            if (mode === "non_end_turn") {
+              return {
+                acpSessionId: "sp-non-end",
+                stopReason: "max_tokens",
+                finalMessage: `# 未正常结束 [${seeded.evidenceId}]`,
+                stderr: "",
+                initializeResponse: { protocolVersion: 1 },
+                newSessionResponse: { sessionId: "sp-non-end" },
+              };
+            }
+            if (mode === "timeout_salvage") {
+              opts.callbacks?.onAgentDelta?.({
+                stream: "thought",
+                text: "thinking only should not be included",
+              });
+              opts.callbacks?.onAgentDelta?.({
+                stream: "message",
+                text: `<anchor-final># 阶段性权益要点\n\n- 核心报价与估值 [${seeded.evidenceId}, ev_deadbeef]：${"分析内容覆盖营收增速、利润率、现金流与估值敏感性。".repeat(12)}`,
+              });
+            } else if (mode === "timeout_uncited") {
+              opts.callbacks?.onAgentDelta?.({
+                stream: "message",
+                text: `无引用长草稿：${"分析内容覆盖营收增速、利润率、现金流与估值敏感性。".repeat(14)}`,
+              });
+            }
+            return new Promise<AcpRunResult>((_resolve, reject) => {
+              rejectRun = reject;
+            });
+          },
+          terminate: async () => {
+            rejectRun?.(new Error("terminated on timeout"));
+          },
+        };
+      },
+    });
+
+    const main = manager.startRun(session.id, { prompt: "Analyze NVDA", mode: "auto" });
+
+    try {
+      // 1. Valid citation + 1 typo ev_deadbeef -> filtered and persisted as agent_report
+      mode = "typo_citation";
+      const typoResult = await manager.runSpecialist({
+        runId: main.runId,
+        sessionId: session.id,
+        agent: "equity",
+        brief: "Check NVDA fundamentals",
+        task: "Check NVDA fundamentals",
+        evidenceIds: [seeded.evidenceId],
+      });
+      expect(typoResult.report).toContain(`[${seeded.evidenceId}]`);
+      expect(typoResult.report).not.toContain("ev_deadbeef");
+      expect(typoResult.report).toContain("> 注：已自动过滤未核验引用标记。");
+      const savedTypo = repository.getEvidence(session.id, typoResult.evidenceId);
+      expect(savedTypo?.kind).toBe("agent_report");
+
+      // 2. Zero valid citations -> rejected
+      mode = "zero_citation";
+      await expect(
+        manager.runSpecialist({
+          runId: main.runId,
+          sessionId: session.id,
+          agent: "macro",
+          brief: "Check macro",
+          task: "Check macro",
+          evidenceIds: [],
+        }),
+      ).rejects.toThrow("证据不足");
+
+      // 3. Non-end_turn stopReason -> rejected
+      mode = "non_end_turn";
+      await expect(
+        manager.runSpecialist({
+          runId: main.runId,
+          sessionId: session.id,
+          agent: "quant",
+          brief: "Check quant",
+          task: "Check quant",
+          evidenceIds: [],
+        }),
+      ).rejects.toThrow("报告未完成");
+
+      // 4. Timeout with >=200-char streamed draft + valid citation -> salvaged and completed
+      mode = "timeout_salvage";
+      const salvagedResult = await manager.runSpecialist({
+        runId: main.runId,
+        sessionId: session.id,
+        agent: "risk",
+        brief: "Check NVDA risk",
+        task: "Check NVDA risk",
+        evidenceIds: [seeded.evidenceId],
+      });
+      expect(salvagedResult.report).toContain(
+        "> ⚠️ 子专家达到运行时间上限，以下为已完成的阶段性分析要点。",
+      );
+      expect(salvagedResult.report).toContain(`[${seeded.evidenceId}]`);
+      expect(salvagedResult.report).not.toContain("ev_deadbeef");
+      expect(salvagedResult.report).not.toContain("thinking only");
+      const savedSalvaged = repository.getEvidence(session.id, salvagedResult.evidenceId);
+      expect(savedSalvaged?.kind).toBe("agent_report");
+      expect(
+        localEvents.some(
+          (e) =>
+            e.type === "specialist.status" &&
+            e.agent === "risk" &&
+            e.status === "completed" &&
+            e.evidenceId === salvagedResult.evidenceId,
+        ),
+      ).toBe(true);
+
+      // 5. Timeout with >=200-char streamed draft but 0 valid citations -> failed
+      mode = "timeout_uncited";
+      await expect(
+        manager.runSpecialist({
+          runId: main.runId,
+          sessionId: session.id,
+          agent: "equity",
+          brief: "Uncited timeout",
+          task: "Uncited timeout",
+          evidenceIds: [],
+        }),
+      ).rejects.toThrow("超时");
+
+      // 6. Timeout with empty output -> failed
+      mode = "timeout_empty";
+      await expect(
+        manager.runSpecialist({
+          runId: main.runId,
+          sessionId: session.id,
+          agent: "macro",
+          brief: "Empty timeout",
+          task: "Empty timeout",
+          evidenceIds: [],
+        }),
+      ).rejects.toThrow("超时");
+    } finally {
+      finishMain({
+        acpSessionId: "main-p6",
+        stopReason: "end_turn",
+        finalMessage: `# NVDA Summary [${seeded.evidenceId}]`,
+        stderr: "",
+        initializeResponse: { protocolVersion: 1 },
+        newSessionResponse: { sessionId: "main-p6" },
+      });
+      await main.done;
       await manager.shutdown();
     }
   });

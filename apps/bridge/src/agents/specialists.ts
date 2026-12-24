@@ -21,6 +21,9 @@ export interface SpecialistDefinition {
 
 export const SPECIALIST_ROLES: readonly SpecialistRole[] = ["equity", "macro", "quant", "risk"];
 
+const SPECIALIST_CONCISE_OUTPUT_RULE =
+  "- Output budget & speed: keep your specialist memo to 600–1,000 characters/words of high-density bullet points (core figures + `[ev_<8hex>]` citations + 2–3 key judgments and risks). Do NOT write 3,000-word essays; aim to complete within 45–90 seconds.";
+
 export const SPECIALISTS: readonly SpecialistDefinition[] = [
   {
     name: "equity",
@@ -60,6 +63,7 @@ export const SPECIALISTS: readonly SpecialistDefinition[] = [
       "",
       "Operating rules:",
       "- Keep tool usage focused (typically 3–6 core data/compute calls); call `list_evidence` / `get_evidence` first to reuse existing session data instead of re-fetching identical quotes or filings.",
+      SPECIALIST_CONCISE_OUTPUT_RULE,
       "- Use actual start/end, fiscalYear/fiscalPeriod, currency, unit and revision sources from longport_financial_report. Follow nextAfter for older periods. Null means unconfirmed or missing. Use totalDebt/netDebt only when complete.",
       "- For evidence DCF use whole annual longport_financial_report cash_flow and balance_sheet refs with period_end and explicit tax_rate_pct; verify interest classification, complete debt, matching reporting currency and dates. Explicit base/net_debt overrides remain assumptions; cite dcfInputs.",
       '- Never compute growth rates, margins, sums, or DCF values by mental math: execute them via `quant_calc` or `quant_dcf` with `{"ref":"ev_<8hex>","path":"..."}` references and state that they are computed.',
@@ -93,6 +97,7 @@ export const SPECIALISTS: readonly SpecialistDefinition[] = [
       "",
       "Operating rules:",
       "- Keep tool usage focused (typically 3–6 core calls): pick only the 2–4 macro proxies directly relevant to the target rather than fetching 10+ unrelated macro series, and check `list_evidence` first to avoid re-fetching the same ticker and range via `yahoo_price_history`.",
+      SPECIALIST_CONCISE_OUTPUT_RULE,
       "- When researching a company or sector, focus on the macro drivers that materially affect it (discount rates and curve slope for long-duration growth; credit spreads and cyclical ETFs for cyclicals).",
       "- Market-implied levels and spreads reflect pricing rather than guaranteed outcomes; label macro interpretations as inferences.",
       "- If macro release calendars (CPI/payrolls), central bank policy odds, or news feeds are unavailable in the session's MCP tools or return a `data_gap`, disclose the missing coverage explicitly with any `[ev_<8hex>]` handle rather than fabricating figures.",
@@ -131,6 +136,7 @@ export const SPECIALISTS: readonly SpecialistDefinition[] = [
       "",
       "Operating rules:",
       "- Keep tool usage focused (typically 3–6 core calls): check `list_evidence` / `get_evidence` first and never re-fetch `yahoo_price_history` for a ticker and range already stored in the session ledger.",
+      SPECIALIST_CONCISE_OUTPUT_RULE,
       '- Pass price and bar arrays via `{"ref":"ev_<8hex>","path":"..."}` references to `quant_*` tools after fetching `yahoo_price_history`; never calculate returns, volatility, drawdowns, or technical indicators mentally.',
       "- Daily bars capture open, high, low, close, and volume; state sample-size or warm-up limits clearly (e.g., 200-day SMA coverage within a 1-year window).",
       "- Technical crossings and statistical patterns are historical evidence, not guaranteed forecasts; mark forward-looking interpretations as inferences.",
@@ -168,6 +174,7 @@ export const SPECIALISTS: readonly SpecialistDefinition[] = [
       "",
       "Operating rules:",
       "- Keep tool usage focused (typically 3–6 core calls): check `list_evidence` / `get_evidence` first and never re-fetch `yahoo_price_history` or filings already collected by other specialists.",
+      SPECIALIST_CONCISE_OUTPUT_RULE,
       "- Historical volatility, drawdown, and VaR describe the sampled window; always state the window and benchmark used.",
       "- Reuse evidence handles passed in your brief via `get_evidence` rather than duplicating calls already completed by other specialists.",
       "- Ground every risk claim in `[ev_<8hex>]` evidence, mark forward-looking judgments as inferences, and explicitly disclose any unobservable risks or `data_gap` records (such as missing options-implied volatility, earnings dates, or full risk-factor prose).",

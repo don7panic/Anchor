@@ -9,7 +9,7 @@ import type { ResearchSession, SessionStatus } from "@anchor/shared";
 import dayjs from "dayjs";
 import {
   Anchor,
-  Database,
+  ChevronRight,
   GitCompareArrows,
   PanelLeftClose,
   Plus,
@@ -179,12 +179,13 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
 
     <div class="shrink-0 space-y-1.5 border-b border-border/60 px-3 py-2.5">
       <Button
+        variant="outline"
         size="sm"
-        class="h-9 w-full justify-start gap-2 rounded-lg text-xs font-medium shadow-sm"
+        class="h-9 w-full justify-start gap-2 rounded-lg border-border/80 bg-card text-xs font-medium text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-colors hover:border-primary/40 hover:bg-muted/40"
         :data-testid="testId('new-research-btn')"
         @click="emit('newResearch')"
       >
-        <Plus class="h-3.5 w-3.5" />
+        <Plus class="h-3.5 w-3.5 text-primary" />
         <span>新建研究</span>
       </Button>
       <Button
@@ -348,26 +349,31 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
       </div>
     </div>
 
-    <div class="shrink-0 border-t border-border/60 p-2.5">
+    <div class="shrink-0 border-t border-border/40 px-2.5 py-2">
       <div
         :data-testid="testId('env-status-pill')"
-        class="flex items-center gap-1"
+        class="flex items-center"
       >
         <button
           type="button"
           :data-testid="testId('open-onboarding-btn')"
           title="打开工作台设置"
-          class="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-foreground/90 transition-colors hover:bg-muted/80"
+          class="group flex h-8 min-w-0 flex-1 items-center gap-2 rounded-lg px-2 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground"
           @click="emit('openOnboarding')"
         >
-          <Settings class="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-          <span class="truncate">设置</span>
+          <Settings class="h-3.5 w-3.5 shrink-0 opacity-75 transition-opacity group-hover:opacity-100" />
+          <span class="truncate font-medium">工作台设置</span>
           <span
-            class="ml-auto flex shrink-0 items-center gap-1.5 text-[10px] text-muted-foreground"
+            v-if="envStatus.tone !== 'ok'"
+            class="ml-auto flex shrink-0 items-center gap-1.5 text-[10px] text-amber-600 dark:text-amber-400"
           >
             <span class="h-1.5 w-1.5 rounded-full" :class="envDotClass(envStatus.tone)" />
-            <span class="max-w-[78px] truncate">{{ envStatus.label }}</span>
+            <span class="max-w-[84px] truncate">{{ envStatus.label }}</span>
           </span>
+          <ChevronRight
+            v-else
+            class="ml-auto h-3.5 w-3.5 shrink-0 opacity-35 transition-all group-hover:translate-x-0.5 group-hover:opacity-70"
+          />
         </button>
 
         <button
@@ -375,10 +381,10 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
           :data-testid="testId('open-datasource-settings-btn')"
           aria-label="行情数据源"
           title="行情数据源"
-          class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground"
+          class="sr-only"
           @click="emit('openDatasourceSettings')"
         >
-          <Database class="h-3.5 w-3.5" />
+          行情数据源
         </button>
       </div>
     </div>

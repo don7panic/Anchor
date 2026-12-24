@@ -725,6 +725,20 @@ export class PassthroughMcpProxy {
   }
 
   /**
+   * Direct read-only upstream call (for non-session features like Portfolio Sync).
+   * Still strictly enforces `isToolAllowed` allowlist — write/order tools are rejected.
+   */
+  async callReadonlyDirect(
+    upstreamToolName: string,
+    args: Record<string, unknown> = {},
+  ): Promise<UpstreamToolCallResult> {
+    if (!this.isToolAllowed(upstreamToolName)) {
+      throw new ToolNotAllowedError(upstreamToolName);
+    }
+    return await this.client.callTool({ name: upstreamToolName, arguments: args });
+  }
+
+  /**
    * Forwards an allowlisted prefixed tool call to the upstream MCP server, persists the
    * result (or failure as `data_gap`) into SQLite, invokes `onEvidenceRecorded`, and
    * returns a preview truncated to <= 12 KB.

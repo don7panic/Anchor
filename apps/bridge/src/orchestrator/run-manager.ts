@@ -56,7 +56,7 @@ export const MAX_PRIOR_TURNS_CONTEXT_BYTES = 8192;
 export const MAX_APPROVED_PLAN_BYTES = 32 * 1024;
 export const DEFAULT_SKILL_ID = "equity-full-analysis";
 export const DEFAULT_SPECIALIST_MAX_CONCURRENCY = 4;
-export const DEFAULT_SPECIALIST_TIMEOUT_MS = 3 * 60 * 1000;
+export const DEFAULT_SPECIALIST_TIMEOUT_MS = 4 * 60 * 1000;
 export const DEFAULT_SPECIALIST_MAX_TOOL_CALLS = 25;
 export const MAX_SPECIALIST_BRIEF_CHARS = 240;
 export const DEFAULT_CATALOG_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -64,12 +64,15 @@ export const DELTA_BATCH_FLUSH_MS = 40;
 export const DELTA_BATCH_MAX_BYTES = 2048;
 
 const EVIDENCE_ID_GLOBAL_RE = /\bev_[0-9a-f]{8}\b/g;
+const CITATION_GROUP_RE = /([ \t]*)\[\s*(ev_[0-9a-f]{8}(?:\s*[,;]\s*ev_[0-9a-f]{8})*)\s*\]/g;
 const SHARED_TOOL_BUDGET_LIMIT = 45;
 const EVIDENCE_READ_RESERVE = 4;
 const META_TOOL_CIRCUIT_BREAKER_LIMIT = 100;
 const READ_ONLY_META_TOOLS = new Set(["list_evidence", "get_evidence", "use_skill"]);
 const MIN_SALVAGE_DRAFT_CHARS = 200;
 const SALVAGE_DRAFT_BANNER = "> ⚠️ 本轮研究在收尾前达到运行上限，以下为已生成的分析内容";
+const SPECIALIST_SALVAGE_BANNER = "> ⚠️ 子专家达到运行时间上限，以下为已完成的阶段性分析要点。";
+const SPECIALIST_FILTERED_CITATIONS_NOTE = "> 注：已自动过滤未核验引用标记。";
 
 interface CatalogCacheEntry {
   catalog: ModelCatalog;
@@ -95,9 +98,9 @@ function resolveMcpToolCallLimit(effectiveLimit: number): number {
   return Math.max(effectiveLimit, META_TOOL_CIRCUIT_BREAKER_LIMIT);
 }
 
-function extractSalvagedDraft(streamedText: string): string | undefined {
+function stripDraftMarkers(streamedText: string): string {
   let body = streamedText.trim();
-  if (body.length === 0) return undefined;
+  if (body.length === 0) return "";
 
   const finalStartIdx = body.lastIndexOf(FINAL_START);
   if (finalStartIdx >= 0) {
@@ -111,7 +114,11 @@ function extractSalvagedDraft(streamedText: string): string | undefined {
   if (overviewStartIdx >= 0) {
     body = body.slice(0, overviewStartIdx);
   }
-  body = body.trim();
+  return body.trim();
+}
+
+function extractSalvagedDraft(streamedText: string): string | undefined {
+  const body = stripDraftMarkers(streamedText);
   if (body.length < MIN_SALVAGE_DRAFT_CHARS) {
     return undefined;
   }
@@ -483,6 +490,55 @@ export function requireReport(
       ))
   ) {
     throw new IncompleteReportError("证据不足：报告必须引用真实数据且无缺失引用。");
+  }
+}
+
+export function sanitizeSpecialistReport(
+  markdown: string,
+  frozenEvidence: readonly EvidenceRecord[],
+): string {
+  const trimmed = markdown.trim();
+  if (trimmed.length === 0) {
+    throw new IncompleteReportError("报告未完成：缺少完整最终答复或正常结束信号。");
+  }
+  const audit = citationsOf(trimmed, frozenEvidence);
+  if (audit.sources.length === 0) {
+    throw new IncompleteReportError("证据不足：子专家报告必须引用至少一条真实证据。");
+  }
+  if (audit.missingCitations.length === 0) {
+    return trimmed;
+  }
+
+  const missingSet = new Set(audit.missingCitations);
+  const cleaned = trimmed
+    .replace(CITATION_GROUP_RE, (_whole, leadingSpace: string, group: string) => {
+      const kept = group
+        .split(/[,;]/)
+        .map((id) => id.trim())
+        .filter((id) => id.length > 0 && !missingSet.has(id));
+      if (kept.length === 0) {
+        return "";
+      }
+      return `${leadingSpace}[${kept.join(", ")}]`;
+    })
+    .trim();
+
+  return `${cleaned}\n\n${SPECIALIST_FILTERED_CITATIONS_NOTE}`;
+}
+
+function trySalvageSpecialistDraft(
+  streamedText: string,
+  frozenEvidence: readonly EvidenceRecord[],
+): string | undefined {
+  const body = stripDraftMarkers(streamedText);
+  if (body.length < MIN_SALVAGE_DRAFT_CHARS) {
+    return undefined;
+  }
+  try {
+    const sanitized = sanitizeSpecialistReport(body, frozenEvidence);
+    return `${SPECIALIST_SALVAGE_BANNER}\n\n${sanitized}`;
+  } catch {
+    return undefined;
   }
 }
 
@@ -1115,6 +1171,7 @@ export class RunManager {
         ANCHOR_SUB_RUN_ID: subRunId,
         ...(codexExecutable !== undefined ? { CODEX_PATH: codexExecutable } : {}),
       };
+      let specialistStreamedText = "";
       const runnerOptions: AcpSessionRunnerOptions = {
         selection: modelSelectionSchema.parse(
           this.repository.getTurn(parent.turnId)?.actualConfig ??
@@ -1148,6 +1205,11 @@ export class RunManager {
           : {}),
         extraEnv: childEnv,
         callbacks: {
+          onAgentDelta: (delta) => {
+            if (delta.stream === "message") {
+              specialistStreamedText += delta.text;
+            }
+          },
           onToolDenied: (denied) => {
             this.emitEvent({
               type: "tool.denied",
@@ -1184,27 +1246,51 @@ export class RunManager {
       };
       parent.activeSpecialists.set(subRunId, activeSpecialist);
 
-      const childResult = await currentRunner.run(specialistPrompt);
+      let finalReportMarkdown: string;
+      try {
+        const childResult = await currentRunner.run(specialistPrompt);
 
-      const parentLifecycleError = this.getSpecialistLifecycleError(parent, request);
-      if (parentLifecycleError !== undefined) {
-        throw parentLifecycleError;
-      }
+        const parentLifecycleError = this.getSpecialistLifecycleError(parent, request);
+        if (parentLifecycleError !== undefined) {
+          throw parentLifecycleError;
+        }
 
-      const specialistAbort = getSpecialistAbortMessage(activeSpecialist);
-      if (specialistAbort !== undefined) {
-        throw new Error(specialistAbort);
-      }
-      const parentAbortAfterRun = getAbortReason(parent);
-      if (parentAbortAfterRun !== undefined) {
-        throw new Error(parentAbortAfterRun.message);
+        const specialistAbort = getSpecialistAbortMessage(activeSpecialist);
+        if (specialistAbort !== undefined) {
+          throw new Error(specialistAbort);
+        }
+        const parentAbortAfterRun = getAbortReason(parent);
+        if (parentAbortAfterRun !== undefined) {
+          throw new Error(parentAbortAfterRun.message);
+        }
+
+        if (childResult.stopReason !== "end_turn") {
+          throw new IncompleteReportError("报告未完成：缺少完整最终答复或正常结束信号。");
+        }
+        finalReportMarkdown = sanitizeSpecialistReport(
+          childResult.finalMessage,
+          this.repository.listEvidence(parent.sessionId),
+        );
+      } catch (error) {
+        const specialistAbort = getSpecialistAbortMessage(activeSpecialist);
+        const salvaged =
+          this.getSpecialistLifecycleError(parent, request) === undefined &&
+          specialistAbort?.includes("超时")
+            ? trySalvageSpecialistDraft(
+                specialistStreamedText,
+                this.repository.listEvidence(parent.sessionId),
+              )
+            : undefined;
+        if (salvaged === undefined) {
+          throw error;
+        }
+        finalReportMarkdown = salvaged;
       }
 
       const durationMs = Math.max(0, Date.now() - startMs);
-      requireReport(childResult, this.repository.listEvidence(parent.sessionId));
-      const citedEvidenceIds = extractCitedEvidenceIds(childResult.finalMessage);
+      const citedEvidenceIds = extractCitedEvidenceIds(finalReportMarkdown);
       const summary =
-        sanitizeSingleLine(childResult.finalMessage, MAX_SPECIALIST_BRIEF_CHARS) ||
+        sanitizeSingleLine(finalReportMarkdown, MAX_SPECIALIST_BRIEF_CHARS) ||
         `${specialist.label} 专项分析报告`;
 
       const record = this.repository.recordEvidence({
@@ -1219,7 +1305,7 @@ export class RunManager {
           label: specialist.label,
           brief: request.brief,
           inputEvidenceIds: request.evidenceIds,
-          markdown: childResult.finalMessage,
+          markdown: finalReportMarkdown,
           citedEvidenceIds,
           durationMs,
         },
@@ -1245,7 +1331,7 @@ export class RunManager {
         evidenceId: record.evidenceId,
         agent: specialist.name,
         label: specialist.label,
-        report: childResult.finalMessage,
+        report: finalReportMarkdown,
         summary,
         durationMs,
       };
@@ -1510,13 +1596,19 @@ export class RunManager {
     }
 
     this.flushPendingDelta(active);
-    active.resolveTerminalRecoveryStarted();
     active.terminalRecovery = (async () => {
       const oldRunId = active.runId;
       const oldRunner = active.runner;
       this.mcpServer.setRunTerminalReadOnly(oldRunId);
       clearTimeout(active.terminalTimer);
-      void oldRunner.terminate();
+      void Promise.resolve()
+        .then(() => oldRunner.terminate())
+        .catch(() => undefined);
+      await this.terminateAllSpecialists(
+        active,
+        "主研究任务进入收尾汇总阶段，已终止未完成的子专家任务",
+        "RUN_EXPIRED",
+      );
 
       if (active.abortReason !== undefined) return;
 
@@ -1552,7 +1644,11 @@ export class RunManager {
       active.runnerTermination = undefined;
       active.runId = terminalRunId;
       this.activeRunsByRunId.set(terminalRunId, active);
+      if (this.activeRunsByRunId.get(oldRunId)?.generation === active.generation) {
+        this.activeRunsByRunId.delete(oldRunId);
+      }
     })();
+    active.resolveTerminalRecoveryStarted();
     void active.terminalRecovery.catch(() => undefined);
   }
 
@@ -1865,10 +1961,6 @@ export class RunManager {
     profiles: readonly LocalAgentProfile[],
   ): Promise<RunResult> {
     try {
-      const primaryResult = active.runner.run(renderedPrompt).then((result) => ({
-        kind: "primary" as const,
-        result,
-      }));
       const terminalResult = active.terminalRecoveryStarted.then(async () => {
         await active.terminalRecovery;
         if (active.abortReason !== undefined) {
@@ -1879,6 +1971,18 @@ export class RunManager {
           result: await active.runner.run(this.terminalPrompt(renderedPrompt, active)),
         };
       });
+      const primaryResult = active.runner
+        .run(renderedPrompt)
+        .then((result) => ({
+          kind: "primary" as const,
+          result,
+        }))
+        .catch((error: unknown) => {
+          if (active.terminalRecovery !== undefined && active.abortReason === undefined) {
+            return terminalResult;
+          }
+          throw error;
+        });
       const winner = await Promise.race([primaryResult, terminalResult]);
       let result = winner.result;
       if (winner.kind === "primary" && active.terminalRecovery !== undefined) {

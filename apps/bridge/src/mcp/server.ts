@@ -7,12 +7,13 @@ import {
 } from "node:http";
 import type { AddressInfo } from "node:net";
 import type {
+  ClarificationSet,
   EvidenceRecord,
   NormalizedErrorCode,
   SpecialistRole,
   ToolErrorCode,
 } from "@anchor/shared";
-import { marketSearchQuerySchema, marketSymbolSchema } from "@anchor/shared";
+import { askUserRequestSchema, marketSearchQuerySchema, marketSymbolSchema } from "@anchor/shared";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -92,6 +93,7 @@ export const DEFAULT_MAX_DATA_REQUESTS = 6;
 const MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_RUN_AGENT_BRIEF_CHARS = 4000;
 const MAX_RUN_AGENT_EVIDENCE_IDS = 8;
+const MAX_RUN_AGENTS_TASKS = 4;
 const TOOL_DEDUP_TTL_MS = 5 * 60 * 1000;
 const MAX_TOOL_DEDUP_ENTRIES = 1000;
 
@@ -264,7 +266,10 @@ export interface BuiltinDataProviders {
 }
 
 export interface AnchorMcpHttpServerOptions {
-  repository: Pick<AnchorRepository, "recordEvidence" | "getEvidence" | "listEvidence">;
+  repository: Pick<
+    AnchorRepository,
+    "recordEvidence" | "getEvidence" | "listEvidence" | "createClarificationSet"
+  >;
   expectedPort?: number | undefined;
   maxPreviewBytes?: number | undefined;
   maxToolCalls?: number | undefined;
@@ -278,6 +283,7 @@ export interface AnchorMcpHttpServerOptions {
   onEvidenceRecorded?: ((record: EvidenceRecord) => void) | undefined;
   onToolCalled?: ((event: McpToolCalledEvent) => void) | undefined;
   onDataSourceError?: ((event: McpDataSourceErrorEvent) => void) | undefined;
+  onClarificationAsked?: ((set: ClarificationSet) => void | Promise<void>) | undefined;
   onRunAgent?: RunAgentHandler | undefined;
   now?: (() => string) | undefined;
 }
@@ -309,6 +315,7 @@ interface RunContext {
   specialistRole?: SpecialistRole | undefined;
   specialistToolAllowlist?: ReadonlySet<string> | undefined;
   toolsListed: boolean;
+  clarificationAsked: boolean;
   toolCallCount: number;
   maxToolCalls: number;
   sharedBudget?: { used: number; limit: number; softLimit?: number | undefined } | undefined;
@@ -652,6 +659,47 @@ const BUILTIN_TOOLS: readonly McpToolDefinition[] = [
   },
 ];
 
+const ASK_USER_TOOL_DEFINITION: McpToolDefinition = {
+  name: "ask_user",
+  description: "Ask the user one to three structured clarification questions and pause research.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      questions: {
+        type: "array",
+        minItems: 1,
+        maxItems: 3,
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["id", "prompt", "options"],
+          properties: {
+            id: { type: "string" },
+            prompt: { type: "string" },
+            options: {
+              type: "array",
+              minItems: 2,
+              maxItems: 4,
+              items: {
+                type: "object",
+                additionalProperties: false,
+                required: ["id", "label"],
+                properties: {
+                  id: { type: "string" },
+                  label: { type: "string" },
+                  custom: { type: "boolean" },
+                },
+              },
+            },
+            allowCustom: { type: "boolean" },
+          },
+        },
+      },
+    },
+    required: ["questions"],
+  },
+};
+
 const RUN_AGENT_TOOL_DEFINITION: McpToolDefinition = {
   name: "run_agent",
   description:
@@ -687,9 +735,57 @@ const RUN_AGENT_TOOL_DEFINITION: McpToolDefinition = {
   },
 };
 
+const RUN_AGENTS_TOOL_DEFINITION: McpToolDefinition = {
+  name: "run_agents",
+  description:
+    "Delegate 1 to 4 independent research sub-tasks to specialist agents (equity, macro, quant, risk) in parallel in a single call. Each specialist runs concurrently in an isolated context sharing the session evidence ledger and returns its agent_report ev_<8hex> handle and report.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      tasks: {
+        type: "array",
+        minItems: 1,
+        maxItems: MAX_RUN_AGENTS_TASKS,
+        description: "1 to 4 specialist tasks to execute concurrently.",
+        items: {
+          type: "object",
+          properties: {
+            agent: {
+              type: "string",
+              enum: [...SPECIALIST_ROLES],
+              description: "Specialist role to invoke: equity, macro, quant, or risk.",
+            },
+            brief: {
+              type: "string",
+              description: "Focused research brief/task for the specialist (<= 4000 chars).",
+            },
+            task: {
+              type: "string",
+              description: "Alias for brief.",
+            },
+            evidence: {
+              type: "array",
+              items: { type: "string" },
+              description: "Optional list of up to 8 existing ev_<8hex> handles to attach.",
+            },
+            evidenceIds: {
+              type: "array",
+              items: { type: "string" },
+              description: "Alias for evidence.",
+            },
+          },
+          required: ["agent"],
+        },
+      },
+    },
+    required: ["tasks"],
+  },
+};
+
 const BUILTIN_TOOL_NAMES = new Set([
   ...BUILTIN_TOOLS.map((tool) => tool.name),
   RUN_AGENT_TOOL_DEFINITION.name,
+  RUN_AGENTS_TOOL_DEFINITION.name,
 ]);
 
 const EVIDENCE_TOOL_NAMES = ["get_evidence", "list_evidence"] as const;
@@ -699,7 +795,9 @@ function usesDataRequestSlot(toolName: string): boolean {
     toolName !== "get_evidence" &&
     toolName !== "list_evidence" &&
     toolName !== "use_skill" &&
-    toolName !== "run_agent"
+    toolName !== "run_agent" &&
+    toolName !== "run_agents" &&
+    toolName !== "ask_user"
   );
 }
 
@@ -718,7 +816,8 @@ const SPECIALIST_LONGPORT_TOOLS: Readonly<Record<SpecialistRole, readonly string
 function createSpecialistToolAllowlist(role: SpecialistRole): ReadonlySet<string> {
   return new Set([
     ...getSpecialist(role).recommendedTools.filter(
-      (toolName) => toolName !== "run_agent" && toolName !== "use_skill",
+      (toolName) =>
+        toolName !== "run_agent" && toolName !== "run_agents" && toolName !== "use_skill",
     ),
     ...SPECIALIST_LONGPORT_TOOLS[role],
     ...EVIDENCE_TOOL_NAMES,
@@ -816,6 +915,108 @@ function formatBoundedEnvelope(
     truncated: true,
     text: JSON.stringify({ ...base, preview: trimSafeSlice(rawText, lo) }),
   };
+}
+
+interface RunAgentsPreviewItem {
+  agent: SpecialistRole;
+  status: "succeeded" | "failed";
+  evidenceId?: string;
+  label?: string;
+  report?: string;
+  summary?: string;
+  durationMs?: number;
+  error?: string;
+}
+
+function formatBoundedRunAgentsPayload(
+  results: readonly RunAgentsPreviewItem[],
+  succeededCount: number,
+  failedCount: number,
+  maxPreviewBytes: number,
+): string {
+  const full = {
+    results,
+    totalCount: results.length,
+    succeededCount,
+    failedCount,
+    truncated: false,
+  };
+  const serialized = JSON.stringify(full);
+  if (Buffer.byteLength(serialized, "utf8") <= maxPreviewBytes) {
+    return serialized;
+  }
+
+  const hint = `Output truncated to <= ${maxPreviewBytes} bytes. Use get_evidence(evidenceId) to read full specialist reports.`;
+  const skeletonResults = results.map((item) =>
+    item.report !== undefined ? { ...item, report: "" } : { ...item },
+  );
+  const skeleton = {
+    results: skeletonResults,
+    totalCount: results.length,
+    succeededCount,
+    failedCount,
+    truncated: true,
+    hint,
+  };
+  const skeletonBytes = Buffer.byteLength(JSON.stringify(skeleton), "utf8");
+  if (skeletonBytes <= maxPreviewBytes) {
+    let maxReportLen = 0;
+    for (const item of results) {
+      if (item.report !== undefined && item.report.length > maxReportLen) {
+        maxReportLen = item.report.length;
+      }
+    }
+    if (maxReportLen > 0) {
+      let lo = 0;
+      let hi = maxReportLen;
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        const candidateResults = results.map((item) =>
+          item.report !== undefined ? { ...item, report: trimSafeSlice(item.report, mid) } : item,
+        );
+        const candidate = JSON.stringify({
+          results: candidateResults,
+          totalCount: results.length,
+          succeededCount,
+          failedCount,
+          truncated: true,
+          hint,
+        });
+        if (Buffer.byteLength(candidate, "utf8") <= maxPreviewBytes) {
+          lo = mid;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      const boundedResults = results.map((item) =>
+        item.report !== undefined ? { ...item, report: trimSafeSlice(item.report, lo) } : item,
+      );
+      return JSON.stringify({
+        results: boundedResults,
+        totalCount: results.length,
+        succeededCount,
+        failedCount,
+        truncated: true,
+        hint,
+      });
+    }
+    return JSON.stringify(skeleton);
+  }
+
+  const minimal = JSON.stringify({
+    results: results.map((item) => ({
+      agent: item.agent,
+      status: item.status,
+      ...(item.evidenceId !== undefined ? { evidenceId: item.evidenceId } : {}),
+      ...(item.error !== undefined ? { error: sliceUtf8ToMaxBytes(item.error, 120) } : {}),
+    })),
+    totalCount: results.length,
+    succeededCount,
+    failedCount,
+    truncated: true,
+    hint: "Use get_evidence(evidenceId) to read full specialist reports.",
+  });
+  return sliceUtf8ToMaxBytes(minimal, maxPreviewBytes);
 }
 
 function textResult(payload: unknown, isError = false): ToolCallTextResult {
@@ -965,6 +1166,7 @@ export class AnchorMcpHttpServer {
           }
         : {}),
       toolsListed: false,
+      clarificationAsked: false,
       toolCallCount: 0,
       maxToolCalls: options?.maxToolCalls ?? this.defaultMaxToolCalls,
       ...(options?.sharedBudget !== undefined ? { sharedBudget: options.sharedBudget } : {}),
@@ -1260,8 +1462,14 @@ export class AnchorMcpHttpServer {
       const tools: Array<Record<string, unknown>> = BUILTIN_TOOLS.filter((tool) =>
         isToolAllowedForRun(run, tool.name),
       ).map((tool) => ({ ...tool }));
+      if (!run.specialistRole && isToolAllowedForRun(run, ASK_USER_TOOL_DEFINITION.name)) {
+        tools.push({ ...ASK_USER_TOOL_DEFINITION });
+      }
       if (run.allowDelegation && isToolAllowedForRun(run, RUN_AGENT_TOOL_DEFINITION.name)) {
         tools.push({ ...RUN_AGENT_TOOL_DEFINITION });
+      }
+      if (run.allowDelegation && isToolAllowedForRun(run, RUN_AGENTS_TOOL_DEFINITION.name)) {
+        tools.push({ ...RUN_AGENTS_TOOL_DEFINITION });
       }
       for (const proxy of this.proxies) {
         try {
@@ -1280,8 +1488,20 @@ export class AnchorMcpHttpServer {
     });
 
     server.setRequestHandler(CallToolRequestSchema, async (request) => {
-      if (run.catalogOnly) return textResult({ error: "Catalog probe forbids tools/call" }, true);
       const toolName = request.params.name;
+      if (run.catalogOnly) {
+        if (toolName === ASK_USER_TOOL_DEFINITION.name) {
+          return textResult(
+            {
+              error: "ask_user is not available to catalog probes.",
+              code: "TOOL_NOT_ALLOWED",
+              toolName,
+            },
+            true,
+          );
+        }
+        return textResult({ error: "Catalog probe forbids tools/call" }, true);
+      }
       // Independent of the secret MCP run URL and the quota counter (including rejected attempts).
       const callId = randomUUID();
       const rawArgs = isPlainRecord(request.params.arguments) ? request.params.arguments : {};
@@ -1339,6 +1559,39 @@ export class AnchorMcpHttpServer {
           errorCode: "TOOL_NOT_ALLOWED",
         });
         return textResult({ error: message, code: "TOOL_NOT_ALLOWED", toolName }, true);
+      }
+
+      if (toolName === ASK_USER_TOOL_DEFINITION.name) {
+        const request = askUserRequestSchema.safeParse(rawArgs);
+        if (!request.success) {
+          return textResult(
+            {
+              error: "ask_user requires 1–3 questions, each with 2–4 valid options.",
+              code: "INVALID_ARGUMENTS",
+            },
+            true,
+          );
+        }
+        if (run.specialistRole || run.catalogOnly || run.terminalNoTools || run.terminalReadOnly) {
+          return textResult(
+            {
+              error: "ask_user is available only to the main research run.",
+              code: "TOOL_NOT_ALLOWED",
+              toolName,
+            },
+            true,
+          );
+        }
+        if (run.clarificationAsked) {
+          return textResult(
+            {
+              error: "ask_user may be called at most once per run.",
+              code: "CLARIFICATION_ALREADY_ASKED",
+              toolName,
+            },
+            true,
+          );
+        }
       }
 
       if (run.toolCallCount >= run.maxToolCalls) {
@@ -1646,6 +1899,10 @@ export class AnchorMcpHttpServer {
         return this.handleUseSkill(rawArgs);
       case "run_agent":
         return await this.handleRunAgent(run, rawArgs);
+      case "run_agents":
+        return await this.handleRunAgents(run, rawArgs);
+      case "ask_user":
+        return this.handleAskUser(run, rawArgs);
       case "get_evidence":
         return this.handleGetEvidence(run, rawArgs);
       case "list_evidence":
@@ -1653,6 +1910,75 @@ export class AnchorMcpHttpServer {
       default:
         return await this.handlePassthroughOrUnknown(run, toolName, rawArgs);
     }
+  }
+
+  private async handleAskUser(
+    run: RunContext,
+    rawArgs: Record<string, unknown>,
+  ): Promise<InternalToolExecution> {
+    const request = askUserRequestSchema.safeParse(rawArgs);
+    if (!request.success) {
+      return {
+        result: textResult(
+          { error: "ask_user requires 1–3 questions, each with 2–4 valid options." },
+          true,
+        ),
+        failed: true,
+        errorMessage: "Invalid ask_user request",
+      };
+    }
+    if (run.turnId === undefined) {
+      return {
+        result: textResult({ error: "ask_user requires a research turnId." }, true),
+        failed: true,
+        errorMessage: "Missing research turnId",
+      };
+    }
+    if (run.clarificationAsked) {
+      return {
+        result: textResult({ error: "ask_user may be called at most once per run." }, true),
+        failed: true,
+        errorMessage: "Clarification already requested",
+      };
+    }
+
+    const createdAt = this.now();
+    const expiresAt = new Date(this.currentTimeMs() + 30 * 60 * 1000).toISOString();
+    const set: ClarificationSet = {
+      sessionId: run.sessionId,
+      turnId: run.turnId,
+      questions: request.data.questions,
+      createdAt,
+      expiresAt,
+    };
+    run.clarificationAsked = true;
+    try {
+      this.options.repository.createClarificationSet(set);
+      await this.options.onClarificationAsked?.(set);
+    } catch (error) {
+      run.clarificationAsked = false;
+      return {
+        result: textResult(
+          {
+            error: error instanceof Error ? error.message : "Failed to create clarification request.",
+            code: "CLARIFICATION_PERSISTENCE_FAILED",
+          },
+          true,
+        ),
+        failed: true,
+        errorMessage: "Failed to create clarification request",
+        errorCode: "LOCAL_RUNTIME_ERROR",
+      };
+    }
+
+    return {
+      result: textResult({
+        status: "CLARIFICATION_REQUIRED",
+        turnId: run.turnId,
+        questionCount: set.questions.length,
+      }),
+      failed: false,
+    };
   }
 
   private recordAndFormatDataTool(
@@ -2893,6 +3219,215 @@ export class AnchorMcpHttpServer {
         ...(lifecycleCode ? { errorCode: lifecycleCode } : {}),
       };
     }
+  }
+
+  private async handleRunAgents(
+    run: RunContext,
+    rawArgs: Record<string, unknown>,
+  ): Promise<InternalToolExecution> {
+    if (!run.allowDelegation) {
+      const message =
+        "Specialist delegation (run_agents) is disabled for this run (Plan mode or specialist sub-session).";
+      return {
+        result: textResult({ error: message, code: "DELEGATION_DISABLED" }, true),
+        failed: true,
+        errorMessage: message,
+      };
+    }
+
+    const rawTasks = rawArgs.tasks;
+    if (!Array.isArray(rawTasks) || rawTasks.length < 1 || rawTasks.length > MAX_RUN_AGENTS_TASKS) {
+      const message = `run_agents requires a "tasks" array with 1 to ${MAX_RUN_AGENTS_TASKS} items.`;
+      return {
+        result: textResult({ error: message, code: "INVALID_ARGUMENTS" }, true),
+        failed: true,
+        errorMessage: message,
+      };
+    }
+
+    const validatedTasks: Array<{
+      agent: SpecialistRole;
+      brief: string;
+      evidenceIds: string[];
+    }> = [];
+
+    for (let taskIdx = 0; taskIdx < rawTasks.length; taskIdx++) {
+      const item = rawTasks[taskIdx];
+      if (!isPlainRecord(item)) {
+        const message = `run_agents "tasks[${taskIdx}]" must be an object.`;
+        return {
+          result: textResult({ error: message, code: "INVALID_ARGUMENTS" }, true),
+          failed: true,
+          errorMessage: message,
+        };
+      }
+
+      const rawAgent = typeof item.agent === "string" ? item.agent.trim() : "";
+      if (!isSpecialistRole(rawAgent)) {
+        const message = `Invalid specialist agent "${rawAgent}" at tasks[${taskIdx}]. Expected one of: ${SPECIALIST_ROLES.join(", ")}.`;
+        return {
+          result: textResult(
+            { error: message, code: "INVALID_ARGUMENTS", allowedAgents: SPECIALIST_ROLES },
+            true,
+          ),
+          failed: true,
+          errorMessage: message,
+        };
+      }
+
+      const rawBrief = item.brief ?? item.task;
+      const brief = typeof rawBrief === "string" ? rawBrief.trim() : "";
+      if (brief.length === 0) {
+        const message = `run_agents "tasks[${taskIdx}]" requires a non-empty "brief" (or "task") string.`;
+        return {
+          result: textResult({ error: message, code: "INVALID_ARGUMENTS" }, true),
+          failed: true,
+          errorMessage: message,
+        };
+      }
+      if (brief.length > MAX_RUN_AGENT_BRIEF_CHARS) {
+        const message = `run_agents "tasks[${taskIdx}].brief" exceeds maximum length of ${MAX_RUN_AGENT_BRIEF_CHARS} characters.`;
+        return {
+          result: textResult({ error: message, code: "INVALID_ARGUMENTS" }, true),
+          failed: true,
+          errorMessage: message,
+        };
+      }
+
+      const rawEvidence = item.evidence ?? item.evidenceIds;
+      const evidenceIds: string[] = [];
+      if (rawEvidence !== undefined) {
+        if (!Array.isArray(rawEvidence)) {
+          const message = `run_agents "tasks[${taskIdx}].evidence" (or "evidenceIds") must be an array of ev_<8hex> IDs.`;
+          return {
+            result: textResult({ error: message, code: "INVALID_ARGUMENTS" }, true),
+            failed: true,
+            errorMessage: message,
+          };
+        }
+        if (rawEvidence.length > MAX_RUN_AGENT_EVIDENCE_IDS) {
+          const message = `run_agents "tasks[${taskIdx}]" accepts at most ${MAX_RUN_AGENT_EVIDENCE_IDS} evidence IDs.`;
+          return {
+            result: textResult({ error: message, code: "INVALID_ARGUMENTS" }, true),
+            failed: true,
+            errorMessage: message,
+          };
+        }
+        const seen = new Set<string>();
+        for (let i = 0; i < rawEvidence.length; i++) {
+          const ev = rawEvidence[i];
+          const trimmed = typeof ev === "string" ? ev.trim() : "";
+          if (!EVIDENCE_ID_RE.test(trimmed)) {
+            const message = `Invalid evidenceId at tasks[${taskIdx}].evidence[${i}] ("${String(ev)}"); expected ev_<8hex>.`;
+            return {
+              result: textResult({ error: message, code: "INVALID_EVIDENCE_ID" }, true),
+              failed: true,
+              errorMessage: message,
+            };
+          }
+          if (!seen.has(trimmed)) {
+            seen.add(trimmed);
+            evidenceIds.push(trimmed);
+          }
+        }
+      }
+
+      validatedTasks.push({ agent: rawAgent, brief, evidenceIds });
+    }
+
+    const handler = this.onRunAgentHandler;
+    if (!handler) {
+      const message = "Specialist delegation handler (onRunAgent) is not configured.";
+      return {
+        result: textResult({ error: message, code: "DELEGATION_UNAVAILABLE" }, true),
+        failed: true,
+        errorMessage: message,
+      };
+    }
+
+    const settled = await Promise.allSettled(
+      validatedTasks.map((task) =>
+        handler({
+          runId: run.runId,
+          sessionId: run.sessionId,
+          ...(run.turnId !== undefined ? { turnId: run.turnId } : {}),
+          agent: task.agent,
+          brief: task.brief,
+          task: task.brief,
+          evidenceIds: task.evidenceIds,
+        }),
+      ),
+    );
+
+    const results: RunAgentsPreviewItem[] = [];
+    let succeededCount = 0;
+    let firstEvidenceId: string | undefined;
+    let lifecycleErrorCode: "RUN_CANCELLED" | "RUN_EXPIRED" | undefined;
+
+    for (let i = 0; i < settled.length; i++) {
+      const outcome = settled[i];
+      const task = validatedTasks[i];
+      if (!outcome || !task) continue;
+      if (outcome.status === "fulfilled") {
+        succeededCount += 1;
+        if (firstEvidenceId === undefined) {
+          firstEvidenceId = outcome.value.evidenceId;
+        }
+        results.push({
+          agent: outcome.value.agent,
+          status: "succeeded",
+          evidenceId: outcome.value.evidenceId,
+          label: outcome.value.label,
+          report: outcome.value.report,
+          ...(outcome.value.summary !== undefined ? { summary: outcome.value.summary } : {}),
+          ...(outcome.value.durationMs !== undefined
+            ? { durationMs: outcome.value.durationMs }
+            : {}),
+        });
+      } else {
+        const reason = outcome.reason;
+        const message = reason instanceof Error ? reason.message : String(reason);
+        if (reason instanceof RunAgentLifecycleError) {
+          lifecycleErrorCode = reason.errorCode;
+        } else {
+          const match = /^(RUN_CANCELLED|RUN_EXPIRED):/.exec(message)?.[1] as
+            | "RUN_CANCELLED"
+            | "RUN_EXPIRED"
+            | undefined;
+          if (match !== undefined) {
+            lifecycleErrorCode = match;
+          }
+        }
+        results.push({
+          agent: task.agent,
+          status: "failed",
+          error: message,
+        });
+      }
+    }
+
+    const failedCount = results.length - succeededCount;
+    const allFailed = succeededCount === 0;
+    const text = formatBoundedRunAgentsPayload(
+      results,
+      succeededCount,
+      failedCount,
+      this.maxPreviewBytes,
+    );
+
+    return {
+      result: textResult(text, allFailed),
+      ...(firstEvidenceId !== undefined ? { evidenceId: firstEvidenceId } : {}),
+      failed: allFailed,
+      ...(allFailed
+        ? {
+            errorMessage:
+              results.find((item) => item.error !== undefined)?.error ??
+              "All specialist tasks failed.",
+          }
+        : {}),
+      ...(allFailed && lifecycleErrorCode !== undefined ? { errorCode: lifecycleErrorCode } : {}),
+    };
   }
 
   private handleGetEvidence(

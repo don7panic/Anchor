@@ -28,7 +28,28 @@ const hasLiveStream = computed(
   () => extractLiveStreamingMarkdown(props.stream?.rawTrace).length > 0,
 );
 const finalizingOverview = computed(() => isFinalizingOverview(props.stream?.rawTrace));
-const processOpen = ref(props.turn.status !== "COMPLETED" && !hasLiveStream.value);
+const progress = computed(() => turnProgress(props.turn, props.events, props.sessionTurns));
+const specialistRuns = computed(() =>
+  progress.value.specialists.length
+    ? progress.value.specialists
+    : (props.stream?.specialistRuns ?? []),
+);
+const hasActiveSpecialist = computed(() =>
+  specialistRuns.value.some((item) => item.status === "running" || item.status === "queued"),
+);
+const hasActiveTools = computed(
+  () =>
+    progress.value.tools.some((item) => item.status === "started") ||
+    (props.stream?.toolCalls.some((item) => item.status === "started") ?? false),
+);
+const shouldAutoCollapse = computed(
+  () =>
+    props.turn.status === "RUNNING" &&
+    !hasActiveSpecialist.value &&
+    !hasActiveTools.value &&
+    hasLiveStream.value,
+);
+const processOpen = ref(props.turn.status !== "COMPLETED" && !shouldAutoCollapse.value);
 const nowTick = ref(Date.now());
 let elapsedTimer: ReturnType<typeof setInterval> | undefined;
 function syncElapsedTimer(status: SessionTurn["status"]) {
@@ -49,10 +70,10 @@ watch(
   (next, previous) => {
     syncElapsedTimer(next);
     if (next === "COMPLETED") processOpen.value = false;
-    else if (next !== previous) processOpen.value = next !== "RUNNING" || !hasLiveStream.value;
+    else if (next !== previous) processOpen.value = next !== "RUNNING" || !shouldAutoCollapse.value;
   },
 );
-watch(hasLiveStream, (next, previous) => {
+watch(shouldAutoCollapse, (next, previous) => {
   if (next && !previous && props.turn.status === "RUNNING") {
     processOpen.value = false;
   }
@@ -67,12 +88,10 @@ const elapsedLabel = computed(() => {
   const sec = Math.max(0, Math.floor((nowTick.value - started) / 1000));
   return sec >= 60 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${sec}s`;
 });
-const progress = computed(() => turnProgress(props.turn, props.events, props.sessionTurns));
-const specialistRuns = computed(() => progress.value.specialists);
 const processSummaryText = computed(() => progress.value.summary);
 const headerStatusTitle = computed(() => {
   if (props.turn.status === "RUNNING") {
-    if (hasLiveStream.value) {
+    if (hasLiveStream.value && !hasActiveSpecialist.value && !hasActiveTools.value) {
       return finalizingOverview.value ? "正在整理核心结论与核验" : "正在实时撰写研报";
     }
     return props.turn.mode === "plan" ? "计划制定中" : "研究进行中";
@@ -90,22 +109,28 @@ function handleSpecialistViewEvidence(id: string, specialist: SpecialistActivity
 <template>
   <div
     data-testid="turn-process-panel"
-    class="rounded-xl border border-border/70 bg-muted/25 px-3.5 py-2 transition-colors hover:bg-muted/40"
+    class="transition-colors"
+    :class="
+      processOpen
+        ? 'rounded-xl border border-border/70 bg-muted/20 px-3.5 py-2.5'
+        : 'py-0.5'
+    "
   >
       <Collapsible v-model:open="processOpen">
         <template #trigger="{ open: triggerOpen }">
           <div
             data-testid="turn-process-toggle"
-            class="flex w-full items-center justify-between gap-2 py-0.5 text-xs"
+            class="group inline-flex max-w-full items-center gap-2 rounded-lg py-0.5 text-xs transition-colors"
+            :class="triggerOpen ? 'flex w-full justify-between' : 'text-muted-foreground hover:text-foreground'"
           >
-            <div class="flex min-w-0 items-center gap-2">
+            <div class="flex min-w-0 items-center gap-1.5">
               <Loader2
                 v-if="turn.status === 'RUNNING'"
                 class="h-3.5 w-3.5 shrink-0 animate-spin text-primary"
               />
               <CheckCircle2
                 v-else-if="turn.status === 'COMPLETED'"
-                class="h-3.5 w-3.5 shrink-0 text-emerald-600"
+                class="h-3.5 w-3.5 shrink-0 text-emerald-600/80"
               />
               <PauseCircle
                 v-else-if="turn.status === 'PAUSED_QUOTA' || turn.status === 'INTERRUPTED'"
@@ -113,13 +138,13 @@ function handleSpecialistViewEvidence(id: string, specialist: SpecialistActivity
               />
               <XCircle v-else class="h-3.5 w-3.5 shrink-0 text-destructive" />
 
-              <span class="font-medium text-foreground">
+              <span class="font-medium" :class="triggerOpen ? 'text-foreground' : 'text-foreground/80 group-hover:text-foreground'">
                 {{ headerStatusTitle }}
               </span>
-              <span class="min-w-0 text-left text-muted-foreground">{{ processSummaryText }}</span>
+              <span class="min-w-0 truncate text-left text-muted-foreground">· {{ processSummaryText }}</span>
             </div>
 
-            <div class="flex shrink-0 items-center gap-2">
+            <div class="flex shrink-0 items-center gap-1.5">
               <span
                 v-if="elapsedLabel"
                 data-testid="turn-elapsed-timer"
@@ -127,11 +152,9 @@ function handleSpecialistViewEvidence(id: string, specialist: SpecialistActivity
               >
                 {{ elapsedLabel }}
               </span>
-              <Badge variant="outline" class="px-1.5 py-0 text-[10px] font-normal">
-                {{ sanitizeDisplayText(turn.agentId) }}
-              </Badge>
+              <span class="sr-only">{{ sanitizeDisplayText(turn.agentId) }}</span>
               <ChevronDown
-                class="h-3.5 w-3.5 text-muted-foreground transition-transform duration-200"
+                class="h-3.5 w-3.5 text-muted-foreground/70 transition-transform duration-200 group-hover:text-foreground"
                 :class="{ 'rotate-180': triggerOpen }"
               />
             </div>
@@ -162,7 +185,9 @@ function handleSpecialistViewEvidence(id: string, specialist: SpecialistActivity
           </div>
 
           <StageTimeline
+            embedded
             :events="progress.events"
+            :specialists="specialistRuns"
             :new-evidence-count="progress.newEvidence.length"
             :session-status="turn.status"
             :run-error="stream?.runError ?? null"

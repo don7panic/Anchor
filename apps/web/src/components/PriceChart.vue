@@ -26,6 +26,7 @@ const props = withDefaults(
     initialPeriod?: PricePeriod;
     period?: PricePeriod;
     compact?: boolean;
+    rail?: boolean;
   }>(),
   { initialPeriod: "3M" },
 );
@@ -115,7 +116,8 @@ function updateData() {
   series?.applyOptions({
     priceFormat: {
       type: "custom",
-      formatter: (price: number) => formatPrice(price, props.currency),
+      formatter: (price: number) =>
+        props.rail ? price.toFixed(precision > 2 ? 2 : 0) : formatPrice(price, props.currency),
       minMove: 10 ** -precision,
     },
   });
@@ -141,11 +143,15 @@ onMounted(() => {
   if (!container.value) return;
   chart = createChart(container.value, {
     autoSize: true,
-    height: props.compact ? 196 : 240,
+    height: props.rail ? 148 : props.compact ? 196 : 240,
     layout: { attributionLogo: false },
     localization: { priceFormatter: (price: number) => formatPrice(price, props.currency) },
   });
-  series = chart.addSeries(AreaSeries, { lineWidth: 2, priceLineVisible: false });
+  series = chart.addSeries(AreaSeries, {
+    lineWidth: 2,
+    priceLineVisible: false,
+    lastValueVisible: false,
+  });
   chart.subscribeCrosshairMove(onCrosshair);
   applyTheme();
   updateData();
@@ -169,22 +175,44 @@ onBeforeUnmount(() => {
 
 <template>
   <section data-testid="price-chart" class="min-w-0 bg-card" :class="compact ? '' : 'rounded-lg border p-4'">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <p class="text-xs text-muted-foreground">{{ display?.date ?? '历史收盘价' }}</p>
-        <div class="flex items-baseline gap-2">
-          <p class="font-semibold tabular-nums" :class="compact ? 'text-sm' : 'text-xl'" data-testid="price-chart-value">{{ formatPrice(display?.close, currency) }}</p>
-          <span
-            v-if="periodReturnPct !== null && !hovered"
-            data-testid="price-chart-period-return"
-            class="text-xs font-medium tabular-nums"
-            :class="periodReturnPct > 0 ? 'text-bull' : periodReturnPct < 0 ? 'text-bear' : 'text-muted-foreground'"
-          >
-            {{ selectedPeriod }} {{ formatPercent(periodReturnPct) }}
-          </span>
-        </div>
+    <div class="flex items-center justify-between gap-2" :class="rail ? 'h-7' : ''">
+      <div class="min-w-0">
+        <template v-if="rail">
+          <div class="flex items-baseline gap-1.5 whitespace-nowrap">
+            <template v-if="hovered">
+              <span class="font-mono text-[11px] text-muted-foreground tabular-nums">{{ hovered.date.slice(5) }}</span>
+              <span class="font-mono text-xs font-semibold text-foreground tabular-nums" data-testid="price-chart-value">{{ formatPrice(hovered.close, currency) }}</span>
+            </template>
+            <template v-else>
+              <span class="text-[11px] text-muted-foreground">{{ selectedPeriod }} 区间</span>
+              <span
+                v-if="periodReturnPct !== null"
+                data-testid="price-chart-period-return"
+                class="text-xs font-semibold tabular-nums"
+                :class="periodReturnPct > 0 ? 'text-bull' : periodReturnPct < 0 ? 'text-bear' : 'text-muted-foreground'"
+              >
+                {{ formatPercent(periodReturnPct) }}
+              </span>
+              <span class="sr-only" data-testid="price-chart-value">{{ formatPrice(display?.close, currency) }}</span>
+            </template>
+          </div>
+        </template>
+        <template v-else>
+          <p class="text-[11px] text-muted-foreground">{{ display?.date ?? '历史收盘价' }}</p>
+          <div class="flex items-baseline gap-2">
+            <p class="font-semibold tabular-nums" :class="compact ? 'text-sm' : 'text-xl'" data-testid="price-chart-value">{{ formatPrice(display?.close, currency) }}</p>
+            <span
+              v-if="periodReturnPct !== null && !hovered"
+              data-testid="price-chart-period-return"
+              class="text-xs font-medium tabular-nums"
+              :class="periodReturnPct > 0 ? 'text-bull' : periodReturnPct < 0 ? 'text-bear' : 'text-muted-foreground'"
+            >
+              {{ selectedPeriod }} {{ formatPercent(periodReturnPct) }}
+            </span>
+          </div>
+        </template>
       </div>
-      <div role="group" aria-label="行情周期" class="flex gap-1 rounded-md bg-muted p-1">
+      <div role="group" aria-label="行情周期" class="flex shrink-0 gap-0.5 rounded-md bg-muted p-0.5">
         <button
           v-for="item in PRICE_PERIODS"
           :key="item"
@@ -192,9 +220,9 @@ onBeforeUnmount(() => {
           :aria-pressed="selectedPeriod === item"
           :data-testid="'price-period-' + item"
           :title="item === '1Y' && !periodCoverage['1Y'] ? '当前冻结证据仅包含近 3 个月历史数据' : undefined"
-          class="rounded py-1 text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          class="rounded py-0.5 text-[11px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           :class="[
-            compact ? 'px-2' : 'px-3',
+            rail || compact ? 'px-2' : 'px-3',
             selectedPeriod === item ? 'bg-card text-primary shadow-sm' : 'text-muted-foreground',
             item === '1Y' && !periodCoverage['1Y'] ? 'opacity-50' : '',
           ]"
@@ -204,8 +232,8 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
-    <div class="relative" :class="compact ? 'mt-2' : 'mt-3'">
-      <div ref="container" class="w-full" :class="compact ? 'h-[196px]' : 'h-[240px]'" aria-label="历史收盘价走势图" />
+    <div class="relative" :class="rail ? 'mt-2' : compact ? 'mt-2' : 'mt-3'">
+      <div ref="container" class="w-full" :class="rail ? 'h-[148px]' : compact ? 'h-[196px]' : 'h-[240px]'" aria-label="历史收盘价走势图" />
       <p v-if="visible.points.length === 0" class="absolute inset-0 grid place-items-center bg-card text-sm text-muted-foreground">暂无可用行情数据</p>
     </div>
     <p v-if="visible.points.length > 0" class="mt-2 text-[11px] text-muted-foreground tabular-nums" data-testid="price-chart-coverage">{{ visible.points[0]?.date }} — {{ visible.points.at(-1)?.date }} · {{ visible.points.length }} 个观测日<span v-if="visible.partial"> · 仅展示当前区间已有数据<span class="sr-only"> {{ selectedPeriod }} 历史覆盖不确定</span></span></p>

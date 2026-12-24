@@ -41,6 +41,9 @@ export const LONGPORT_READONLY_ALLOWLIST = [
   "market_status",
   "trading_stats",
   "news_search",
+  "stock_positions",
+  "fund_positions",
+  "account_balance",
 ] as const;
 
 export type LongportReadonlyToolName = (typeof LONGPORT_READONLY_ALLOWLIST)[number];

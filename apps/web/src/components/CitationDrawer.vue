@@ -1,18 +1,22 @@
 <script setup lang="ts">
+import { localizeEvidenceTitle, localizeSourceName } from "@/components/CitationReference.vue";
+import ResearchMarkdown from "@/components/ResearchMarkdown.vue";
 import Badge from "@/components/ui/Badge.vue";
 import Sheet from "@/components/ui/Sheet.vue";
+import { useBridgeClient } from "@/composables/useBridgeClient";
 import { sanitizeDisplayText, sanitizeUrl } from "@/utils/export-report";
 import { humanizePayloadField } from "@/utils/finance-glossary";
 import { formatDateTime, formatNumber, isDateOnly, isFiniteNumber } from "@/utils/format";
-import type { CitationSource, EvidenceRecord } from "@anchor/shared";
-import { CalendarClock, Database, ExternalLink, ShieldAlert } from "lucide-vue-next";
-import { computed } from "vue";
+import { type CitationSource, type EvidenceRecord, citationsOf } from "@anchor/shared";
+import { ArrowLeft, CalendarClock, Database, ExternalLink, ShieldAlert } from "lucide-vue-next";
+import { computed, ref, watch } from "vue";
 
 export type CitationDisplayItem = CitationSource | (EvidenceRecord & { n?: number });
 
 interface Props {
   open: boolean;
   citation: CitationDisplayItem | null;
+  evidence?: readonly EvidenceRecord[] | undefined;
 }
 
 const props = defineProps<Props>();
@@ -21,51 +25,146 @@ const emit = defineEmits<{
   "update:open": [value: boolean];
 }>();
 
+const SPECIALIST_SOURCE_LABELS: Record<string, string> = {
+  "specialist:equity": "权益基本面专家",
+  "specialist:macro": "宏观策略专家",
+  "specialist:quant": "量化技术专家",
+  "specialist:risk": "风险评估专家",
+};
+
+const bridge = useBridgeClient();
+const nestedCitation = ref<CitationDisplayItem | null>(null);
+
+watch(
+  () => [props.open, props.citation] as const,
+  () => {
+    nestedCitation.value = null;
+  },
+);
+
+const activeCitation = computed(() => nestedCitation.value ?? props.citation);
+
+const availableEvidence = computed<EvidenceRecord[]>(() => {
+  const byId = new Map<string, EvidenceRecord>();
+  const sources = props.evidence
+    ? props.evidence
+    : [...bridge.evidence.value, ...(bridge.report.value?.frozenEvidence ?? [])];
+  for (const item of sources) {
+    if (!byId.has(item.evidenceId)) {
+      byId.set(item.evidenceId, item);
+    }
+  }
+  return [...byId.values()];
+});
+
 const citationNumber = computed<number | null>(() => {
-  if (!props.citation) {
+  if (!activeCitation.value) {
     return null;
   }
-  return "n" in props.citation && typeof props.citation.n === "number" ? props.citation.n : null;
+  return "n" in activeCitation.value && typeof activeCitation.value.n === "number"
+    ? activeCitation.value.n
+    : null;
 });
 
 const safeTitle = computed(() => {
-  if (!props.citation) {
+  if (!activeCitation.value) {
     return "证据详情";
   }
-  return sanitizeDisplayText(props.citation.title) || props.citation.evidenceId;
+  return (
+    localizeEvidenceTitle(activeCitation.value.title, activeCitation.value.source) ||
+    activeCitation.value.evidenceId
+  );
 });
 
-const safeSource = computed(() =>
-  props.citation ? sanitizeDisplayText(props.citation.source) : "",
-);
+const safeSource = computed(() => {
+  if (!activeCitation.value) {
+    return "";
+  }
+  const clean = sanitizeDisplayText(activeCitation.value.source).trim();
+  if (!clean) {
+    return "";
+  }
+  return SPECIALIST_SOURCE_LABELS[clean] ?? localizeSourceName(clean);
+});
 
-const safeAsOf = computed(() => (props.citation ? formatDateTime(props.citation.asOf) : ""));
+const safeAsOf = computed(() =>
+  activeCitation.value ? formatDateTime(activeCitation.value.asOf) : "",
+);
 
 const safeSummary = computed(() =>
-  props.citation ? sanitizeDisplayText(props.citation.summary) : "",
+  activeCitation.value ? sanitizeDisplayText(activeCitation.value.summary) : "",
 );
 
-const safeUrl = computed(() => (props.citation ? sanitizeUrl(props.citation.url) : null));
+const safeUrl = computed(() =>
+  activeCitation.value ? sanitizeUrl(activeCitation.value.url) : null,
+);
 
 const hasRejectedUrl = computed(() => {
-  if (!props.citation) {
+  if (!activeCitation.value) {
     return false;
   }
   return (
-    typeof props.citation.url === "string" &&
-    props.citation.url.trim().length > 0 &&
+    typeof activeCitation.value.url === "string" &&
+    activeCitation.value.url.trim().length > 0 &&
     safeUrl.value === null
   );
 });
 
+const isAgentReport = computed(() => activeCitation.value?.kind === "agent_report");
+
+const specialistReportMarkdown = computed<string | null>(() => {
+  if (!activeCitation.value || activeCitation.value.kind !== "agent_report") {
+    return null;
+  }
+  if (
+    "rawPayload" in activeCitation.value &&
+    activeCitation.value.rawPayload &&
+    typeof activeCitation.value.rawPayload === "object" &&
+    !Array.isArray(activeCitation.value.rawPayload)
+  ) {
+    const payload = activeCitation.value.rawPayload as Record<string, unknown>;
+    if (typeof payload.report === "string" && payload.report.trim().length > 0) {
+      return payload.report;
+    }
+    if (typeof payload.markdown === "string" && payload.markdown.trim().length > 0) {
+      return payload.markdown;
+    }
+  }
+  return null;
+});
+
+const renderedAgentMarkdown = computed<string | null>(() => {
+  if (!isAgentReport.value || !activeCitation.value) {
+    return null;
+  }
+  if (specialistReportMarkdown.value !== null) {
+    return specialistReportMarkdown.value;
+  }
+  return activeCitation.value.summary.trim().length > 0 ? activeCitation.value.summary : null;
+});
+
+const specialistAudit = computed(() => {
+  if (!renderedAgentMarkdown.value) {
+    return null;
+  }
+  return citationsOf(renderedAgentMarkdown.value, availableEvidence.value);
+});
+
+function handleSelectNestedCitation(source: CitationSource): void {
+  const match = availableEvidence.value.find((item) => item.evidenceId === source.evidenceId);
+  nestedCitation.value = match ? { ...match, n: source.n } : source;
+}
+
 const details = computed(() => {
   const rows: { key: string; label: string; value: string; exact?: string }[] = [];
+  if (!activeCitation.value || activeCitation.value.kind === "agent_report") {
+    return rows;
+  }
   const rawObj =
-    props.citation &&
-    "rawPayload" in props.citation &&
-    props.citation.rawPayload &&
-    typeof props.citation.rawPayload === "object"
-      ? (props.citation.rawPayload as Record<string, unknown>)
+    "rawPayload" in activeCitation.value &&
+    activeCitation.value.rawPayload &&
+    typeof activeCitation.value.rawPayload === "object"
+      ? (activeCitation.value.rawPayload as Record<string, unknown>)
       : null;
   const currency = typeof rawObj?.currency === "string" ? rawObj.currency : undefined;
   function visit(value: unknown, key: string): void {
@@ -76,17 +175,90 @@ const details = computed(() => {
         rows.push({ key, label: formatted.label, value: formatted.value });
       }
     } else if (Array.isArray(value)) {
+      // Handle structured financial indicator arrays (e.g., Longbridge financial_report indicators)
+      if (
+        value.length > 0 &&
+        value.every(
+          (item) =>
+            item &&
+            typeof item === "object" &&
+            !Array.isArray(item) &&
+            ("indicator_value" in item || "indicator_name" in item),
+        )
+      ) {
+        for (const [index, rawItem] of value.entries()) {
+          const item = rawItem as Record<string, unknown>;
+          const rawName =
+            (typeof item.indicator_name === "string" && item.indicator_name.trim()) ||
+            (typeof item.name === "string" && item.name.trim()) ||
+            (typeof item.code === "string" && item.code.trim()) ||
+            `财务指标 ${index + 1}`;
+          const rawVal = item.indicator_value ?? item.value;
+          const numVal =
+            typeof rawVal === "number"
+              ? rawVal
+              : typeof rawVal === "string" && /^-?\d+(?:\.\d+)?$/.test(rawVal.trim())
+                ? Number(rawVal.trim())
+                : null;
+          let displayVal =
+            numVal !== null
+              ? Math.abs(numVal) >= 1e8
+                ? `${(numVal / 1e8).toFixed(2)} 亿`
+                : formatNumber(numVal)
+              : typeof rawVal === "string"
+                ? rawVal.trim()
+                : "—";
+          const rawYoy = item.yoy;
+          const numYoy =
+            typeof rawYoy === "number"
+              ? rawYoy
+              : typeof rawYoy === "string" && /^-?\d+(?:\.\d+)?$/.test(rawYoy.trim())
+                ? Number(rawYoy.trim())
+                : null;
+          if (numYoy !== null && Number.isFinite(numYoy)) {
+            const pct = Math.abs(numYoy) <= 5 ? numYoy * 100 : numYoy;
+            displayVal += `（同比 ${pct > 0 ? "+" : ""}${pct.toFixed(2)}%）`;
+          }
+          rows.push({
+            key: `${key}[${index}]`,
+            label: sanitizeDisplayText(rawName),
+            value: displayVal,
+            ...(rawVal !== undefined ? { exact: String(rawVal) } : {}),
+          });
+        }
+        return;
+      }
+      if (
+        value.length > 0 &&
+        value.every((item) => typeof item === "number" && Number.isFinite(item))
+      ) {
+        const nums = value as number[];
+        const minVal = Math.min(...nums);
+        const maxVal = Math.max(...nums);
+        const formattedKey = humanizePayloadField(key || "series", "", currency);
+        if (!formattedKey.hidden) {
+          rows.push({
+            key: key || "series",
+            label:
+              formattedKey.label === "value" || !formattedKey.label
+                ? "数值序列"
+                : formattedKey.label,
+            value: `共 ${nums.length} 项（${formatNumber(minVal)} ~ ${formatNumber(maxVal)}）`,
+          });
+        }
+        return;
+      }
       for (const [index, item] of value.entries()) visit(item, `${key}[${index}]`);
     } else if (value && typeof value === "object") {
       for (const [field, item] of Object.entries(value))
         visit(item, key ? `${key}.${field}` : field);
     }
   }
-  if (props.citation && "rawPayload" in props.citation) {
-    const payload = props.citation.rawPayload;
+  if ("rawPayload" in activeCitation.value) {
+    const payload = activeCitation.value.rawPayload;
     if (
-      props.citation.kind === "compute" &&
-      props.citation.source === "quant:indicators" &&
+      activeCitation.value.kind === "compute" &&
+      activeCitation.value.source === "quant:indicators" &&
       payload &&
       typeof payload === "object" &&
       !Array.isArray(payload)
@@ -126,10 +298,10 @@ const details = computed(() => {
 });
 
 const kindLabel = computed(() => {
-  if (!props.citation) {
+  if (!activeCitation.value) {
     return "";
   }
-  switch (props.citation.kind) {
+  switch (activeCitation.value.kind) {
     case "compute":
       return "量化计算";
     case "data_gap":
@@ -147,17 +319,28 @@ const kindLabel = computed(() => {
     :open="open"
     side="right"
     :title="safeTitle"
-    description="冻结证据元数据与安全链接核验"
-    class="overflow-y-auto break-words sm:max-w-md"
+    :description="isAgentReport ? '专项研究分析报告与引用溯源' : '数据来源与原始核验'"
+    :class="isAgentReport ? 'overflow-y-auto break-words sm:max-w-xl' : 'overflow-y-auto break-words sm:max-w-md'"
     @update:open="emit('update:open', $event)"
   >
-    <div v-if="citation" data-testid="citation-drawer" class="space-y-4">
+    <div v-if="activeCitation" data-testid="citation-drawer" class="space-y-4">
+      <button
+        v-if="nestedCitation !== null"
+        type="button"
+        data-testid="citation-back-to-report"
+        class="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+        @click="nestedCitation = null"
+      >
+        <ArrowLeft class="h-3.5 w-3.5" />
+        <span>返回专项报告</span>
+      </button>
+
       <div class="flex flex-wrap items-center gap-2">
         <Badge v-if="citationNumber !== null" data-testid="citation-number-badge">
           [{{ citationNumber }}]
         </Badge>
         <Badge variant="outline" data-testid="citation-evidence-id" class="font-mono">
-          {{ citation.evidenceId }}
+          {{ activeCitation.evidenceId }}
         </Badge>
         <Badge variant="secondary" data-testid="citation-kind-badge">
           {{ kindLabel }}
@@ -182,31 +365,58 @@ const kindLabel = computed(() => {
           </dt>
           <dd data-testid="citation-as-of" class="font-mono text-xs text-foreground">
             <span>{{ safeAsOf || "未记录" }}</span>
-            <span v-if="citation.asOf && safeAsOf !== citation.asOf" class="ml-1.5 text-[10px] text-muted-foreground">({{ sanitizeDisplayText(citation.asOf) }})</span>
+            <span v-if="activeCitation.asOf && safeAsOf !== activeCitation.asOf" class="ml-1.5 text-[10px] text-muted-foreground">({{ sanitizeDisplayText(activeCitation.asOf) }})</span>
           </dd>
         </div>
       </dl>
 
-      <div class="space-y-1.5">
-        <h4 class="text-xs font-medium uppercase tracking-wide text-muted-foreground">证据摘要</h4>
+      <div v-if="isAgentReport" class="space-y-1.5">
+        <h4 class="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+          {{ specialistReportMarkdown !== null ? "专项研究正文" : "证据摘要" }}
+        </h4>
+        <div
+          v-if="renderedAgentMarkdown && specialistAudit"
+          data-testid="citation-specialist-report"
+          class="rounded-md border bg-background p-4"
+        >
+          <ResearchMarkdown
+            :content="renderedAgentMarkdown"
+            :sources="specialistAudit.sources"
+            :missing-citations="specialistAudit.missingCitations"
+            @select-citation="handleSelectNestedCitation"
+          />
+        </div>
         <p
+          v-else
           data-testid="citation-summary"
           class="rounded-md border bg-background p-3 text-sm leading-relaxed text-foreground"
         >
-          {{ safeSummary || "暂无摘要说明。" }}
+          暂无摘要说明。
         </p>
       </div>
 
-      <details class="rounded-md border p-3 text-sm" open>
-        <summary class="cursor-pointer font-medium">关键冻结数值</summary>
-        <dl v-if="details.length" data-testid="citation-values" class="mt-2 space-y-1">
-          <div v-for="row in details" :key="row.key" class="flex flex-wrap justify-between gap-2 border-b py-1 break-all">
-            <dt class="text-muted-foreground" :title="row.key">{{ row.label }}</dt><dd class="font-mono font-medium tabular-nums" :title="row.exact">{{ row.value }}</dd>
-          </div>
-        </dl>
-        <p v-else class="text-muted-foreground">此来源无可安全展示的结构化数值。</p>
-        <p class="mt-2 text-xs text-muted-foreground">仅展示允许公开的字段与有限样本，非完整原始响应。</p>
-      </details>
+      <template v-else>
+        <div v-if="safeSummary && !/^Fetched\s+\w+\s+response\s*\(\d+\s*bytes\)/i.test(safeSummary)" class="space-y-1.5">
+          <h4 class="text-xs font-medium uppercase tracking-wide text-muted-foreground">数据摘要</h4>
+          <p
+            data-testid="citation-summary"
+            class="rounded-md border bg-background p-3 text-sm leading-relaxed text-foreground"
+          >
+            {{ safeSummary }}
+          </p>
+        </div>
+
+        <details class="rounded-md border p-3 text-sm" open>
+          <summary class="cursor-pointer font-medium">关键数据指标</summary>
+          <dl v-if="details.length" data-testid="citation-values" class="mt-2 space-y-1">
+            <div v-for="row in details" :key="row.key" class="flex flex-wrap justify-between gap-2 border-b border-border/50 py-1.5 text-xs break-all last:border-b-0">
+              <dt class="text-muted-foreground" :title="row.key">{{ row.label }}</dt><dd class="font-mono font-medium tabular-nums" :title="row.exact">{{ row.value }}</dd>
+            </div>
+          </dl>
+          <p v-else class="mt-2 text-xs text-muted-foreground">此来源暂无可展示的结构化指标。</p>
+        </details>
+      </template>
+
       <div class="space-y-1.5" data-testid="citation-url-section">
         <h4 class="text-xs font-medium uppercase tracking-wide text-muted-foreground">原文链接</h4>
         <a

@@ -39,7 +39,7 @@ export const AGENT_REPORT =
 export const PLAN_MODE_GUIDANCE = [
   "## Plan Mode (Research Planning Only)",
   "The user has selected **Plan mode**: they want to review and refine the research approach before full execution begins.",
-  "- **Do NOT delegate to specialists** (`run_agent` is disabled in Plan mode) and **do NOT perform heavy data collection or run full multi-step analysis**.",
+  "- **Do NOT delegate to specialists** (`run_agents` and `run_agent` are disabled in Plan mode) and **do NOT perform heavy data collection or run full multi-step analysis**.",
   "- Output a clear, actionable, structured Markdown **Research Plan** containing:",
   "  1. **Research Scope & Target Instruments**: Tickers, benchmarks, and explicit date windows.",
   "  2. **Planned Specialist Assignments**: Which specialists (`equity`, `macro`, `quant`, `risk`) will be invoked once confirmed, and the exact question each will answer.",
@@ -92,7 +92,7 @@ function formatSpecialistDirectory(
   }
   const header =
     mode === "auto"
-      ? "## Available Specialist Agents (`run_agent`)\nDelegate focused, independent sub-tasks to specialists when breadth or deep discipline work is needed (independent briefs can run concurrently):"
+      ? "## Available Specialist Agents (`run_agents` / `run_agent`)\nDelegate focused, independent sub-tasks to specialists when breadth or deep discipline work is needed (use a single `run_agents({ tasks: [...] })` call for multi-specialist parallel delegation):"
       : "## Candidate Specialist Roles (For Planning Reference Only — Do Not Invoke in Plan Mode)";
   const lines = specialists.map(
     (s) =>
@@ -149,8 +149,8 @@ export function buildMainSystemPrompt(options: BuildMainSystemPromptOptions): st
     sections.push(
       [
         "## Auto Mode Execution & Delegation",
-        "- Match effort to the question: for routine single-stock or narrow questions, answer directly with Anchor MCP tools (`yahoo_quote`, `yahoo_price_history`, `longport_financial_report_key_metrics`, `longport_financial_report`, `longport_filings`, `longport_filing_detail`, `longport_*` when configured, `quant_*`) or delegate only the 1–2 most relevant specialists instead of spawning all 4 heavy specialists.",
-        "- Parallelize multi-specialist work: when multiple specialists are genuinely needed, emit all independent `run_agent` tool calls in the same turn so they execute concurrently — never wait serially one specialist at a time.",
+        "- Default to single-agent direct execution for routine single-stock research: unless the user explicitly invokes `/full-analysis`, asks for multi-ticker comparison / portfolio analysis, or explicitly requests multi-specialist collaboration, do **NOT** call `run_agent` or `run_agents`. Instead, call Anchor MCP data and `quant_*` tools directly (`yahoo_quote`, `yahoo_price_history`, `longport_financial_report_key_metrics`, `longport_financial_report`, `longport_filings`, `longport_filing_detail`, `longport_*` when configured, `quant_*`) and complete the final report in a single session within ~1.5–2.5 minutes.",
+        "- Reserve specialist delegation strictly for `/full-analysis`, multi-ticker / portfolio comparisons, or explicit multi-specialist requests: when 2 or more specialists are needed, you MUST use a single `run_agents({ tasks: [...] })` call to delegate 2–3 core specialists concurrently — NEVER call `run_agent` serially one specialist at a time. Reserve `run_agent` strictly for single-specialist delegation.",
         "- Never re-fetch already collected data: check `list_evidence` first and reuse existing session `ev_<8hex>` handles rather than calling `yahoo_price_history` or quote/filing tools repeatedly for the same ticker and date range.",
         "- Keep tool usage focused and disciplined: structure your analysis early, keep each specialist focused on 3–6 high-signal tool calls, and avoid fetching 10+ unrelated macro or market proxies.",
         "- Each specialist works in an isolated context with its discipline tools and shares this session's `ev_<8hex>` evidence ledger. Synthesize their `[ev_<8hex>]` reports into the final answer without re-fetching their raw inputs.",

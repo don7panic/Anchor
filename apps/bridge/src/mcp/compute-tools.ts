@@ -26,6 +26,7 @@ import {
   recordOf,
 } from "./price-inputs.js";
 import {
+  ID as EVIDENCE_ID_RE,
   type ReferenceErrorCode,
   ReferenceResolutionError,
   type ReferenceSource,
@@ -96,7 +97,8 @@ export const QUANT_TOOL_DEFINITIONS: readonly QuantToolDefinition[] = [
           description: 'Whole native annual Longbridge cash_flow evidence, {"ref":"ev_<8hex>"}.',
         },
         balance_sheet: {
-          description: 'Whole native annual Longbridge balance_sheet evidence, {"ref":"ev_<8hex>"}.',
+          description:
+            'Whole native annual Longbridge balance_sheet evidence, {"ref":"ev_<8hex>"}.',
         },
         period_end: { description: "Explicit matching fiscal year-end (YYYY-MM-DD)." },
         interest_classification: {
@@ -145,14 +147,29 @@ export const QUANT_TOOL_DEFINITIONS: readonly QuantToolDefinition[] = [
   {
     name: "quant_risk",
     description:
-      'Deterministic risk & return metrics (volatility, Sharpe, Sortino, Calmar, max drawdown, 1d VaR/ES) or benchmark-relative metrics (beta, alpha, tracking error). Supports {"ref":"ev_<8hex>","path":"..."} references. Persisted as compute evidence.',
+      'Deterministic risk & return metrics (volatility, Sharpe, Sortino, Calmar, max drawdown, 1d VaR/ES) or benchmark-relative metrics (beta, alpha, tracking error). Simplest recommended usage: pass {"evidenceId":"ev_<8hex>"} (and optional "benchmarkEvidenceId":"ev_<8hex>" for relative risk); automatically extracts adjusted price history and provenance. Also supports {"ref":"ev_<8hex>"} or {"ref":"ev_<8hex>","path":"..."} references. Persisted as compute evidence.',
     inputSchema: {
       type: "object",
       properties: {
+        evidenceId: {
+          type: "string",
+          description:
+            'Recommended simplest input: price history evidence ID "ev_<8hex>" (auto-extracts adjusted closes/dates/perYear/ticker).',
+        },
+        priceHistoryEvidenceId: {
+          type: "string",
+          description: 'Alias for evidenceId ("ev_<8hex>").',
+        },
+        benchmarkEvidenceId: {
+          type: "string",
+          description:
+            'Relative mode recommended input: benchmark price history evidence ID "ev_<8hex>".',
+        },
         label: { type: "string" },
         dates: { description: "ISO date array or evidence reference." },
         prices: {
-          description: "Close prices array or evidence reference (aliases: values, closes).",
+          description:
+            'Close prices array, whole evidence reference {"ref":"ev_<8hex>"}, or "ev_<8hex>" string (aliases: values, closes).',
         },
         values: { description: "Alias for prices." },
         closes: { description: "Alias for prices." },
@@ -163,10 +180,16 @@ export const QUANT_TOOL_DEFINITIONS: readonly QuantToolDefinition[] = [
         },
         series: {
           description:
-            "Optional PriceSeries object { label?, dates, values/closes/prices, perYear? }.",
+            'Optional PriceSeries object { label?, dates, values/closes/prices, perYear? } or whole evidence reference {"ref":"ev_<8hex>"}.',
         },
-        asset: { description: "Relative mode: asset PriceSeries object." },
-        benchmark: { description: "Relative mode: benchmark PriceSeries object." },
+        asset: {
+          description:
+            'Relative mode: asset PriceSeries object or whole evidence reference {"ref":"ev_<8hex>"}.',
+        },
+        benchmark: {
+          description:
+            'Relative mode: benchmark PriceSeries object, {"ref":"ev_<8hex>"}, or "ev_<8hex>" string.',
+        },
       },
     },
   },
@@ -228,13 +251,22 @@ export const QUANT_TOOL_DEFINITIONS: readonly QuantToolDefinition[] = [
   {
     name: "quant_indicators",
     description:
-      "Deterministic TA-Lib-aligned technical indicators (sma, ema, rsi, macd, bollinger, atr, adx, stochastic, roc) with window facts and crossings. Supports passing a yahoo_price_history evidence reference in bars. Persisted as compute evidence.",
+      'Deterministic TA-Lib-aligned technical indicators (sma, ema, rsi, macd, bollinger, atr, adx, stochastic, roc) with window facts and crossings. Simplest recommended usage: pass {"evidenceId":"ev_<8hex>","indicators":[...]}; automatically extracts adjusted OHLC/dates/ticker. Also supports bars={"ref":"ev_<8hex>"} or explicit column references. Persisted as compute evidence.',
     inputSchema: {
       type: "object",
       properties: {
+        evidenceId: {
+          type: "string",
+          description:
+            'Recommended simplest input: price history evidence ID "ev_<8hex>" (auto-extracts adjusted dates/closes/highs/lows/ticker).',
+        },
+        priceHistoryEvidenceId: {
+          type: "string",
+          description: 'Alias for evidenceId ("ev_<8hex>").',
+        },
         bars: {
           description:
-            "OHLC bar object { dates, highs?, lows?, closes } or yahoo_price_history evidence reference.",
+            'OHLC bar object { dates, highs?, lows?, closes }, yahoo_price_history reference {"ref":"ev_<8hex>"}, or "ev_<8hex>" string.',
         },
         dates: { description: "ISO date array or evidence reference (when bars is omitted)." },
         opens: { description: "Optional open prices array or evidence reference." },
@@ -663,6 +695,18 @@ function executeQuantDcf(
   };
 }
 
+function withOptionalLabel(seriesInput: unknown, label: unknown): unknown {
+  if (
+    typeof label !== "string" ||
+    label.trim().length === 0 ||
+    !isPlainRecord(seriesInput) ||
+    seriesInput.label !== undefined
+  ) {
+    return seriesInput;
+  }
+  return { ...seriesInput, label: label.trim() };
+}
+
 function executeQuantRisk(
   args: Record<string, unknown>,
   inputs: string[],
@@ -674,13 +718,16 @@ function executeQuantRisk(
   }
 
   if (args.benchmark !== undefined) {
-    const assetInput = args.asset ??
-      args.series ?? {
-        label: args.label,
-        dates: args.dates,
-        values: args.values ?? args.prices ?? args.closes,
-        perYear: args.perYear ?? args.per_year,
-      };
+    const assetInput = withOptionalLabel(
+      args.asset ??
+        args.series ?? {
+          label: args.label,
+          dates: args.dates,
+          values: args.values ?? args.prices ?? args.closes,
+          perYear: args.perYear ?? args.per_year,
+        },
+      args.label,
+    );
     const asset = parsePriceSeriesObject(assetInput, "asset", "asset");
     if ("error" in asset) return failInvalid(asset.error);
 
@@ -698,12 +745,15 @@ function executeQuantRisk(
     };
   }
 
-  const seriesInput = args.series ?? {
-    label: args.label,
-    dates: args.dates,
-    values: args.values ?? args.prices ?? args.closes,
-    perYear: args.perYear ?? args.per_year,
-  };
+  const seriesInput = withOptionalLabel(
+    args.series ?? {
+      label: args.label,
+      dates: args.dates,
+      values: args.values ?? args.prices ?? args.closes,
+      perYear: args.perYear ?? args.per_year,
+    },
+    args.label,
+  );
   const series = parsePriceSeriesObject(seriesInput, "asset", "series");
   if ("error" in series) return failInvalid(series.error);
 
@@ -1350,6 +1400,213 @@ function executeQuantScreen(
   };
 }
 
+function validEvidenceId(value: unknown): string | undefined {
+  return typeof value === "string" && EVIDENCE_ID_RE.test(value) ? value : undefined;
+}
+
+function shouldDefaultToAdjusted(id: string, source: ReferenceSource): boolean | "array" {
+  const found = source.payload(id);
+  if (Array.isArray(found?.payload)) return "array";
+  return (
+    found?.source !== "yahoo:price_history" &&
+    isPlainRecord(found?.payload) &&
+    found.payload.dates === undefined &&
+    found.payload.closes === undefined &&
+    found.payload.values === undefined &&
+    found.payload.prices === undefined &&
+    isPlainRecord(found.payload.adjusted)
+  );
+}
+
+/**
+ * Converts shorthand `"ev_<8hex>"` or whole-object `{"ref":"ev_<8hex>"}` inputs into
+ * canonical whole-evidence reference objects while keeping native Yahoo `adjusted` &
+ * security guard handling inside `preparePriceInput` untouched.
+ */
+function asWholeObjectRef(
+  value: unknown,
+  source: ReferenceSource,
+): Record<string, unknown> | undefined {
+  const stringId = validEvidenceId(value);
+  if (stringId) {
+    const mode = shouldDefaultToAdjusted(stringId, source);
+    if (mode === "array") return undefined;
+    return mode ? { ref: stringId, path: "adjusted" } : { ref: stringId };
+  }
+  if (!isPlainRecord(value)) return undefined;
+  const refId = validEvidenceId(value.ref);
+  if (!refId) return undefined;
+  const keys = Object.keys(value);
+  if (keys.some((key) => key !== "ref" && key !== "path" && key !== "label")) return undefined;
+  const path = value.path;
+  if (path !== undefined && path !== "" && path !== "adjusted" && path !== ".adjusted") {
+    return undefined;
+  }
+  const mode = shouldDefaultToAdjusted(refId, source);
+  if (mode === "array") return undefined;
+  if ((path === undefined || path === "") && mode) {
+    return { ref: refId, path: "adjusted" };
+  }
+  const out = Object.create(null) as Record<string, unknown>;
+  out.ref = refId;
+  if (typeof path === "string" && path.length > 0) out.path = path;
+  if (typeof value.label === "string") out.label = value.label;
+  return out;
+}
+
+function clonePlainArgs(raw: Record<string, unknown>): Record<string, unknown> {
+  const out = Object.create(null) as Record<string, unknown>;
+  for (const [key, value] of Object.entries(raw)) {
+    out[key] = value;
+  }
+  return out;
+}
+
+function firstSeriesKey(args: Record<string, unknown>): "values" | "prices" | "closes" | undefined {
+  if (args.values !== undefined) return "values";
+  if (args.prices !== undefined) return "prices";
+  if (args.closes !== undefined) return "closes";
+  return undefined;
+}
+
+function firstBarsKey(args: Record<string, unknown>): "closes" | "prices" | "values" | undefined {
+  if (args.closes !== undefined) return "closes";
+  if (args.prices !== undefined) return "prices";
+  if (args.values !== undefined) return "values";
+  return undefined;
+}
+
+interface NormalizedQuantInput {
+  args: Record<string, unknown>;
+  seriesWholeRef?: Record<string, unknown>;
+}
+
+/**
+ * Normalizes shorthand `evidenceId`, `priceHistoryEvidenceId`, `benchmarkEvidenceId`,
+ * and bare `"ev_<8hex>"` / `{"ref":"ev_<8hex>"}` price/benchmark arguments for
+ * `quant_risk`, `quant_indicators`, and `quant_series` before `resolveReferences`.
+ */
+function normalizeQuantInputArgs(
+  toolName: QuantToolName,
+  rawArgs: Record<string, unknown>,
+  source: ReferenceSource,
+): NormalizedQuantInput {
+  if (toolName !== "quant_risk" && toolName !== "quant_indicators" && toolName !== "quant_series") {
+    return { args: rawArgs };
+  }
+
+  const args = clonePlainArgs(rawArgs);
+
+  if (toolName === "quant_risk") {
+    const benchId =
+      args.benchmark === undefined ? validEvidenceId(args.benchmarkEvidenceId) : undefined;
+    const hasBenchmark = args.benchmark !== undefined || benchId !== undefined;
+
+    if (args.series !== undefined) {
+      const seriesRef = asWholeObjectRef(args.series, source);
+      if (seriesRef) args.series = seriesRef;
+    }
+    if (args.asset !== undefined) {
+      const assetRef = asWholeObjectRef(args.asset, source);
+      if (assetRef) args.asset = assetRef;
+    }
+
+    if (args.series === undefined && args.asset === undefined && args.dates === undefined) {
+      const key = firstSeriesKey(args);
+      if (key === undefined) {
+        const topEvId =
+          validEvidenceId(args.evidenceId) ?? validEvidenceId(args.priceHistoryEvidenceId);
+        if (topEvId) {
+          const refObj = asWholeObjectRef(topEvId, source);
+          if (hasBenchmark) args.asset = refObj;
+          else args.series = refObj;
+          args.evidenceId = undefined;
+          args.priceHistoryEvidenceId = undefined;
+        }
+      } else {
+        const whole = asWholeObjectRef(args[key], source);
+        if (whole) {
+          args[key] = undefined;
+          if (hasBenchmark) args.asset = whole;
+          else args.series = whole;
+        }
+      }
+    }
+
+    if (benchId) {
+      args.benchmark = asWholeObjectRef(benchId, source);
+      args.benchmarkEvidenceId = undefined;
+    } else if (args.benchmark !== undefined) {
+      const benchRef = asWholeObjectRef(args.benchmark, source);
+      if (benchRef) args.benchmark = benchRef;
+    }
+    return { args };
+  }
+
+  if (toolName === "quant_indicators") {
+    if (args.bars !== undefined) {
+      const barsRef = asWholeObjectRef(args.bars, source);
+      if (barsRef) args.bars = barsRef;
+    } else if (args.dates === undefined) {
+      const key = firstBarsKey(args);
+      if (key === undefined) {
+        const topEvId =
+          validEvidenceId(args.evidenceId) ?? validEvidenceId(args.priceHistoryEvidenceId);
+        if (topEvId) {
+          args.bars = asWholeObjectRef(topEvId, source);
+          args.evidenceId = undefined;
+          args.priceHistoryEvidenceId = undefined;
+        }
+      } else {
+        const whole = asWholeObjectRef(args[key], source);
+        if (whole) {
+          args[key] = undefined;
+          args.bars = whole;
+        }
+      }
+    }
+    return { args };
+  }
+
+  // quant_series
+  if (Array.isArray(args.series)) {
+    args.series = args.series.map((entry) => asWholeObjectRef(entry, source) ?? entry);
+    return { args };
+  }
+  if (args.operation === "align" || args.operation === "both") {
+    if (args.series === undefined) {
+      const topEvId =
+        validEvidenceId(args.evidenceId) ?? validEvidenceId(args.priceHistoryEvidenceId);
+      if (topEvId) {
+        args.series = [asWholeObjectRef(topEvId, source)];
+        args.evidenceId = undefined;
+        args.priceHistoryEvidenceId = undefined;
+      }
+    }
+    return { args };
+  }
+  if (args.dates === undefined && args.series === undefined) {
+    const key = firstSeriesKey(args);
+    if (key === undefined) {
+      const topEvId =
+        validEvidenceId(args.evidenceId) ?? validEvidenceId(args.priceHistoryEvidenceId);
+      if (topEvId) {
+        args.evidenceId = undefined;
+        args.priceHistoryEvidenceId = undefined;
+        const whole = asWholeObjectRef(topEvId, source);
+        return whole ? { args, seriesWholeRef: whole } : { args };
+      }
+    } else {
+      const whole = asWholeObjectRef(args[key], source);
+      if (whole) {
+        args[key] = undefined;
+        return { args, seriesWholeRef: whole };
+      }
+    }
+  }
+  return { args };
+}
+
 /**
  * Resolves all `{"ref":"ev_<8hex>","path"?: "..."}` references BEFORE validating arguments,
  * then validates strictly and executes the requested deterministic `quant_*` compute engine.
@@ -1368,17 +1625,37 @@ export async function executeQuantTool(
     };
   }
 
-  const normalizedArgs = rawArgs === undefined ? {} : rawArgs;
-  if (!isPlainRecord(normalizedArgs)) {
+  const rawRecord = rawArgs === undefined ? {} : rawArgs;
+  if (!isPlainRecord(rawRecord)) {
     return failInvalid("Tool arguments must be an object.");
   }
 
+  const { args: normalizedArgs, seriesWholeRef } = normalizeQuantInputArgs(
+    toolName,
+    rawRecord,
+    source,
+  );
+
   let resolvedValue: unknown;
+  let resolvedWholeSeries: unknown;
   let inputEvidenceIds: string[];
   try {
-    const resolved = resolveReferences(normalizedArgs, source);
-    resolvedValue = resolved.value;
-    inputEvidenceIds = resolved.inputs;
+    if (seriesWholeRef !== undefined) {
+      const envelope = Object.create(null) as Record<string, unknown>;
+      envelope.root = normalizedArgs;
+      envelope.whole = seriesWholeRef;
+      const resolved = resolveReferences(envelope, source);
+      if (!isPlainRecord(resolved.value)) {
+        return failInvalid("Tool arguments must resolve to an object.");
+      }
+      resolvedValue = resolved.value.root;
+      resolvedWholeSeries = resolved.value.whole;
+      inputEvidenceIds = resolved.inputs;
+    } else {
+      const resolved = resolveReferences(normalizedArgs, source);
+      resolvedValue = resolved.value;
+      inputEvidenceIds = resolved.inputs;
+    }
   } catch (error) {
     if (error instanceof ReferenceResolutionError) {
       return {
@@ -1466,6 +1743,12 @@ export async function executeQuantTool(
       ["quant_series", "quant_correlation", "quant_optimize_portfolio"].includes(toolName)
     ) {
       if (
+        toolName === "quant_series" &&
+        seriesWholeRef !== undefined &&
+        resolvedWholeSeries !== undefined
+      ) {
+        Object.assign(args, prepare(seriesWholeRef, resolvedWholeSeries, { undated: true }));
+      } else if (
         toolName === "quant_series" &&
         (args.operation === "simple_returns" ||
           (args.operation === undefined && args.series === undefined))

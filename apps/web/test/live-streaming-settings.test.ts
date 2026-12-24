@@ -11,6 +11,7 @@ import { mount } from "@vue/test-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { nextTick, watch } from "vue";
 import App from "../src/App.vue";
+import CitationDrawer from "../src/components/CitationDrawer.vue";
 import ConversationTurn from "../src/components/ConversationTurn.vue";
 import DeepResearchProgress from "../src/components/DeepResearchProgress.vue";
 import ReportReader from "../src/components/ReportReader.vue";
@@ -18,6 +19,7 @@ import ReportReferences, {
   localizeEvidenceTitle,
   localizeSourceName,
 } from "../src/components/ReportReferences.vue";
+import SpecialistActivityCard from "../src/components/SpecialistActivityCard.vue";
 import StageTimeline from "../src/components/StageTimeline.vue";
 import {
   type BridgeWebSocket,
@@ -84,6 +86,7 @@ describe("Live streaming markdown & zero-spinner agy settings", () => {
     }
     resetBridgeClient();
     document.body.innerHTML = "";
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -697,8 +700,73 @@ describe("Live streaming markdown & zero-spinner agy settings", () => {
     );
   });
 
-  it("enforces strict single-active-stage FSM in StageTimeline and live status text in DeepResearchProgress", async () => {
-    const quantEvents: WorkbenchEvent[] = [
+  it("enforces honest event-driven stage FSM in StageTimeline and honest auto-collapse in DeepResearchProgress", async () => {
+    const stepItems = (w: ReturnType<typeof mount>) =>
+      w.findAll('[data-testid="timeline-phase-stepper"] li');
+    const isActiveStep = (li: { classes: () => string[] } | undefined) =>
+      li?.classes().some((cls) => cls.includes("text-primary")) ?? false;
+    const isDoneStep = (li: { classes: () => string[] } | undefined) =>
+      li?.classes().some((cls) => cls.includes("text-foreground/85")) ?? false;
+
+    // 1. Opening streaming text before any tool runs: Stage 1 & Stage 2 stay pending (never falsely done).
+    const timeline = mount(StageTimeline, {
+      props: {
+        events: [],
+        sessionStatus: "RUNNING",
+        hasLiveStream: true,
+      },
+    });
+    mountedWrappers.push(timeline);
+
+    expect(isDoneStep(stepItems(timeline)[0])).toBe(false);
+    expect(isDoneStep(stepItems(timeline)[1])).toBe(false);
+    expect(isActiveStep(stepItems(timeline)[1])).toBe(false);
+    expect(isActiveStep(stepItems(timeline)[2])).toBe(true);
+    expect(stepItems(timeline)[2]?.text()).toContain("撰写与核验研报");
+
+    // 2. Active quant_risk or run_agent: Stage 1 done (after yahoo_quote), Stage 2 active, Stage 3 pending even with hasLiveStream=true.
+    const activeQuantEvents: WorkbenchEvent[] = [
+      ...makeToolEvents(),
+      {
+        seq: 2,
+        sessionId: "sess_stream_1",
+        turnId: "turn_stream_1",
+        timestamp: "2026-12-22T10:00:02Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "tool.called",
+        callId: "call_2",
+        toolName: "quant_risk",
+        status: "started",
+      },
+    ];
+    await timeline.setProps({ events: activeQuantEvents, hasLiveStream: true });
+    expect(isDoneStep(stepItems(timeline)[0])).toBe(true);
+    expect(isActiveStep(stepItems(timeline)[1])).toBe(true);
+    expect(isActiveStep(stepItems(timeline)[2])).toBe(false);
+    expect(isDoneStep(stepItems(timeline)[2])).toBe(false);
+
+    // Also verifies run_agent started keeps Stage 2 active and Stage 3 pending.
+    const activeAgentEvents: WorkbenchEvent[] = [
+      ...makeToolEvents(),
+      {
+        seq: 2,
+        sessionId: "sess_stream_1",
+        turnId: "turn_stream_1",
+        timestamp: "2026-12-22T10:00:02Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "tool.called",
+        callId: "call_2",
+        toolName: "run_agent",
+        status: "started",
+      },
+    ];
+    await timeline.setProps({ events: activeAgentEvents, hasLiveStream: false });
+    expect(isDoneStep(stepItems(timeline)[0])).toBe(true);
+    expect(isActiveStep(stepItems(timeline)[1])).toBe(true);
+    expect(isActiveStep(stepItems(timeline)[2])).toBe(false);
+
+    // 3. Once data & quant tools have succeeded and live stream resumes: Stage 1 & 2 done, Stage 3 active.
+    const completedQuantEvents: WorkbenchEvent[] = [
       ...makeToolEvents(),
       {
         seq: 2,
@@ -712,57 +780,79 @@ describe("Live streaming markdown & zero-spinner agy settings", () => {
         status: "succeeded",
       },
     ];
+    await timeline.setProps({ events: completedQuantEvents, hasLiveStream: true });
+    expect(isDoneStep(stepItems(timeline)[0])).toBe(true);
+    expect(isDoneStep(stepItems(timeline)[1])).toBe(true);
+    expect(isActiveStep(stepItems(timeline)[2])).toBe(true);
+    expect(stepItems(timeline)[2]?.text()).toContain("撰写与核验研报");
 
-    const timeline = mount(StageTimeline, {
-      props: {
-        events: quantEvents,
-        sessionStatus: "RUNNING",
-        hasLiveStream: false,
-      },
-    });
-    mountedWrappers.push(timeline);
-
-    const stepItems = () => timeline.findAll('[data-testid="timeline-phase-stepper"] li');
-    const activeSteps = () =>
-      stepItems().filter((li) => li.classes().some((cls) => cls.includes("text-primary")));
-
-    // With quant tools finished and no live stream yet: only stage 2 is active (never 2 spinners).
-    expect(activeSteps()).toHaveLength(1);
-    expect(stepItems()[1]?.text()).toContain("量化与多维分析");
-    expect(stepItems()[1]?.classes().join(" ")).toContain("text-primary");
-    expect(stepItems()[2]?.classes().join(" ")).toContain("text-muted-foreground");
-
-    // Once live stream begins: stage 1 & 2 are done, only stage 3 is active.
-    await timeline.setProps({ hasLiveStream: true });
-    expect(activeSteps()).toHaveLength(1);
-    expect(stepItems()[0]?.classes().join(" ")).not.toContain("text-primary");
-    expect(stepItems()[1]?.classes().join(" ")).not.toContain("text-primary");
-    expect(stepItems()[2]?.text()).toContain("撰写研报正文");
-    expect(stepItems()[2]?.classes().join(" ")).toContain("text-primary");
-
-    // When finalizing overview: stage 3 updates label while staying the single active stage.
+    // 4. Finalizing overview updates Stage 3 label while staying single active stage.
     await timeline.setProps({ finalizingOverview: true });
-    expect(activeSteps()).toHaveLength(1);
-    expect(stepItems()[2]?.text()).toContain("整理核心结论与核验");
+    expect(stepItems(timeline).filter(isActiveStep)).toHaveLength(1);
+    expect(stepItems(timeline)[2]?.text()).toContain("整理核心结论与核验");
 
-    // When completed: 0 active stages.
+    // 5. Completed: 0 active stages, all 3 done when analysis ran.
     await timeline.setProps({ sessionStatus: "COMPLETED" });
-    expect(activeSteps()).toHaveLength(0);
+    expect(stepItems(timeline).filter(isActiveStep)).toHaveLength(0);
+    expect(stepItems(timeline).every(isDoneStep)).toBe(true);
 
-    // DeepResearchProgress header displays live status and hides skeleton when streaming.
+    // 6. DeepResearchProgress: stays expanded while specialist is running even with opening text,
+    //    and auto-collapses only after specialist & tools finish while streaming.
+    const runningSpecialistEvents: WorkbenchEvent[] = [
+      ...makeToolEvents(),
+      {
+        seq: 2,
+        sessionId: "sess_stream_1",
+        turnId: "turn_stream_1",
+        timestamp: "2026-12-22T10:00:02Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "specialist.status",
+        subRunId: "sub_equity_1",
+        agent: "equity",
+        label: "权益基本面研究",
+        brief: "分析估值与盈利",
+        status: "running",
+      },
+    ];
     const progressWrapper = mount(DeepResearchProgress, {
       props: {
         turn: makeTurn({ status: "RUNNING" }),
-        stream: makeStream({ rawTrace: "## 实时研报\n正文开始" }),
-        events: quantEvents,
+        stream: makeStream({ rawTrace: "我将先调取财务与估值数据。" }),
+        events: runningSpecialistEvents,
         sessionTurns: [makeTurn({ status: "RUNNING" })],
       },
     });
     mountedWrappers.push(progressWrapper);
+    expect(progressWrapper.find('[data-testid="turn-process-body"]').exists()).toBe(true);
+    expect(progressWrapper.get('[data-testid="turn-process-toggle"]').text()).toContain(
+      "研究进行中",
+    );
+    expect(isActiveStep(stepItems(progressWrapper)[1])).toBe(true);
+
+    await progressWrapper.setProps({
+      events: [
+        ...runningSpecialistEvents,
+        {
+          seq: 3,
+          sessionId: "sess_stream_1",
+          turnId: "turn_stream_1",
+          timestamp: "2026-12-22T10:00:05Z",
+          schemaVersion: WORKBENCH_SCHEMA_VERSION,
+          type: "specialist.status",
+          subRunId: "sub_equity_1",
+          agent: "equity",
+          label: "权益基本面研究",
+          brief: "已完成权益分析",
+          status: "completed",
+        },
+      ],
+      stream: makeStream({ rawTrace: "## 实时研报\n正文开始" }),
+    });
+    await nextTick();
+    expect(progressWrapper.find('[data-testid="turn-process-body"]').exists()).toBe(false);
     expect(progressWrapper.get('[data-testid="turn-process-toggle"]').text()).toContain(
       "正在实时撰写研报",
     );
-    expect(progressWrapper.find('[data-testid="turn-live-skeleton"]').exists()).toBe(false);
 
     await progressWrapper.setProps({
       stream: makeStream({ rawTrace: "## 实时研报\n正文结束</anchor-final>" }),
@@ -770,6 +860,123 @@ describe("Live streaming markdown & zero-spinner agy settings", () => {
     expect(progressWrapper.get('[data-testid="turn-process-toggle"]').text()).toContain(
       "正在整理核心结论与核验",
     );
+  });
+
+  it("renders agent_report Markdown cleanly in CitationDrawer with inline citations, sanitization, and localized sources", async () => {
+    const underlyingEv: EvidenceRecord = {
+      evidenceId: "ev_ddefe80b",
+      sessionId: "sess_tsla",
+      kind: "data",
+      source: "yahoo:quote",
+      title: "Yahoo Finance Quote: TSLA",
+      asOf: "2026-12-23T09:00:00Z",
+      summary: "TSLA 实时股价 $412.50",
+      rawPayload: { price: 412.5, currency: "USD" },
+      contentHash: "h_tsla",
+      createdAt: "2026-12-23T09:00:00Z",
+    };
+
+    const specialistEv: EvidenceRecord = {
+      evidenceId: "ev_abcd9999",
+      sessionId: "sess_tsla",
+      kind: "agent_report",
+      source: "specialist:equity",
+      title: "权益基本面研究 专项报告",
+      asOf: "2026-12-23T09:05:00Z",
+      summary: "# TSLA 权益研究 ## 一、核心结论 - **盈利承压** [ev_ddefe80b]",
+      rawPayload: {
+        agent: "equity",
+        report: [
+          "# TSLA 权益研究",
+          "",
+          "## 一、核心结论",
+          "",
+          "- **盈利承压** [ev_ddefe80b]",
+          "",
+          '[非法链接](javascript:alert(1)) <script>alert("xss")</script>',
+        ].join("\n"),
+      },
+      contentHash: "h_spec",
+      createdAt: "2026-12-23T09:05:00Z",
+    };
+
+    const wrapper = mount(CitationDrawer, {
+      props: {
+        open: true,
+        citation: specialistEv,
+        evidence: [underlyingEv, specialistEv],
+      },
+      attachTo: document.body,
+    });
+    mountedWrappers.push(wrapper);
+    await nextTick();
+
+    const drawer = document.body.querySelector('[data-testid="citation-drawer"]');
+    expect(drawer).not.toBeNull();
+    expect(drawer?.textContent).toContain("权益基本面专家");
+    expect(drawer?.textContent).not.toContain("specialist:equity");
+    expect(drawer?.textContent).not.toContain("此来源无可安全展示的结构化数值");
+    expect(drawer?.textContent).not.toContain("关键冻结数值");
+
+    const reportContainer = drawer?.querySelector('[data-testid="citation-specialist-report"]');
+    expect(reportContainer).not.toBeNull();
+    expect(reportContainer?.querySelector("h1")?.textContent).toContain("TSLA 权益研究");
+    expect(reportContainer?.querySelector("h2")?.textContent).toContain("一、核心结论");
+    expect(reportContainer?.querySelector("strong")?.textContent).toContain("盈利承压");
+    expect(reportContainer?.textContent).not.toContain("# TSLA");
+    expect(reportContainer?.textContent).not.toContain("## 一、核心结论");
+    expect(reportContainer?.textContent).not.toContain("**盈利承压**");
+    expect(reportContainer?.textContent).not.toContain("ev_ddefe80b");
+    expect(reportContainer?.querySelector("script")).toBeNull();
+    expect(reportContainer?.querySelector('a[href^="javascript:"]')).toBeNull();
+
+    const pill = reportContainer?.querySelector<HTMLButtonElement>(
+      '[data-testid="citation-badge-1"]',
+    );
+    expect(pill).not.toBeNull();
+    expect(pill?.textContent).toBe("[1]");
+
+    // Clicking [1] inside the specialist report inspects the underlying Yahoo quote evidence and allows returning.
+    pill?.click();
+    await nextTick();
+    expect(drawer?.querySelector('[data-testid="citation-source"]')?.textContent).toContain(
+      "Yahoo 实时行情",
+    );
+    expect(drawer?.querySelector('[data-testid="citation-values"]')?.textContent).toContain(
+      "412.5",
+    );
+
+    const backBtn = drawer?.querySelector<HTMLButtonElement>(
+      '[data-testid="citation-back-to-report"]',
+    );
+    expect(backBtn).not.toBeNull();
+    backBtn?.click();
+    await nextTick();
+    expect(drawer?.querySelector('[data-testid="citation-specialist-report"]')).not.toBeNull();
+
+    // Legacy agent_report without rawPayload.report still renders summary via ResearchMarkdown.
+    await wrapper.setProps({
+      citation: {
+        evidenceId: "ev_legacy01",
+        sessionId: "sess_tsla",
+        kind: "agent_report",
+        source: "specialist:macro",
+        title: "宏观策略研究 专项报告",
+        asOf: "2026-12-23T09:06:00Z",
+        summary: "## 历史宏观摘要\n\n- **利率高位维持**",
+        rawPayload: null,
+        contentHash: "h_legacy",
+        createdAt: "2026-12-23T09:06:00Z",
+      },
+    });
+    await nextTick();
+    const legacyReport = drawer?.querySelector('[data-testid="citation-specialist-report"]');
+    expect(legacyReport?.querySelector("h2")?.textContent).toContain("历史宏观摘要");
+    expect(legacyReport?.querySelector("strong")?.textContent).toContain("利率高位维持");
+    expect(legacyReport?.textContent).not.toContain("## 历史宏观摘要");
+    expect(legacyReport?.textContent).not.toContain("**利率高位维持**");
+    expect(drawer?.textContent).toContain("宏观策略专家");
+    expect(drawer?.textContent).not.toContain("此来源无可安全展示的结构化数值");
   });
 
   it("removes top horizontal sources strip, collapses bottom ReportReferences by default, and localizes source names", async () => {
@@ -1111,5 +1318,71 @@ describe("Live streaming markdown & zero-spinner agy settings", () => {
     expect(client.turnStreams.value.turn_b?.rawTrace).toBe("clean session B output");
 
     client.disconnect();
+  });
+
+  it("displays sanitized real failure reason in SpecialistActivityCard and falls back only when error is empty", async () => {
+    const withRealError = mount(SpecialistActivityCard, {
+      props: {
+        specialist: {
+          subRunId: "sub_risk_timeout",
+          agent: "risk",
+          label: "风险评估",
+          brief: "计算风险回撤",
+          status: "failed",
+          error: "子专家「风险评估」运行超时（已超过 240 秒上限）。<script>alert(1)</script>",
+          seq: 1,
+          updatedAt: "2026-12-23T10:00:00Z",
+        },
+      },
+    });
+    mountedWrappers.push(withRealError);
+    const realText = withRealError.get('[data-testid="specialist-error"]').text();
+    expect(realText).toContain("子专家「风险评估」运行超时（已超过 240 秒上限）。");
+    expect(realText).not.toContain("专家任务未完成");
+    expect(realText).not.toContain("alert(1)");
+    expect(withRealError.find('[data-testid="specialist-error"] script').exists()).toBe(false);
+    expect(realText.length).toBeLessThanOrEqual(160);
+
+    const withJargonAndLongError = mount(SpecialistActivityCard, {
+      props: {
+        specialist: {
+          subRunId: "sub_jargon",
+          agent: "quant",
+          label: "量化技术",
+          brief: "计算指标",
+          status: "failed",
+          error: `ACP Agent 调用 MCP Server JSON-RPC 失败：${"错误详情".repeat(50)}`,
+          seq: 2,
+          updatedAt: "2026-12-23T10:01:00Z",
+        },
+      },
+    });
+    mountedWrappers.push(withJargonAndLongError);
+    const scrubbedText = withJargonAndLongError.get('[data-testid="specialist-error"]').text();
+    expect(scrubbedText).not.toMatch(/\b(ACP|MCP|JSON-RPC|stdio)\b/i);
+    expect(scrubbedText).toContain("AI 引擎");
+    expect(scrubbedText).toContain("数据源服务");
+    expect(scrubbedText.length).toBeLessThanOrEqual(160);
+
+    for (const emptyError of [undefined, "", "   ", "<script>bad()</script>"]) {
+      const fallbackCard = mount(SpecialistActivityCard, {
+        props: {
+          specialist: {
+            subRunId: "sub_empty",
+            agent: "macro",
+            label: "宏观策略",
+            brief: "分析利率",
+            status: "failed",
+            ...(emptyError !== undefined ? { error: emptyError } : {}),
+            seq: 3,
+            updatedAt: "2026-12-23T10:02:00Z",
+          },
+        },
+      });
+      mountedWrappers.push(fallbackCard);
+      expect(fallbackCard.get('[data-testid="specialist-error"]').text()).toBe(
+        "专家任务未完成，详情见 Trace。",
+      );
+    }
   });
 });

@@ -50,6 +50,7 @@ import { toast } from "vue-sonner";
 
 interface Props {
   bundle: ReportBundle;
+  prompt?: string | null;
   plan?: boolean;
   ticker?: string | null;
   agentId?: string | null;
@@ -60,6 +61,7 @@ interface Props {
 }
 
 const props = withDefaults(defineProps<Props>(), {
+  prompt: null,
   ticker: null,
   agentId: null,
   processEvidenceCount: null,
@@ -95,6 +97,17 @@ const unusedRecords = computed<EvidenceRecord[]>(() =>
 const safeReportTitle = computed(() => {
   const raw = props.bundle.title ?? "Anchor 金融研究报告";
   return sanitizeDisplayText(raw) || "Anchor 金融研究报告";
+});
+
+const isDuplicatePromptTitle = computed(() => {
+  if (!props.prompt) return false;
+  const cleanPrompt = sanitizeDisplayText(props.prompt).trim();
+  const cleanTitle = safeReportTitle.value.replace(/[.…]+$/, "").trim();
+  if (!cleanPrompt || !cleanTitle) return false;
+  return (
+    cleanPrompt === safeReportTitle.value.trim() ||
+    (cleanTitle.length >= 8 && cleanPrompt.startsWith(cleanTitle))
+  );
 });
 
 const safeGeneratedAt = computed(() =>
@@ -233,15 +246,14 @@ function humanAgentName(agentId: string): string {
             <AlertTriangle class="h-3 w-3" />
             发现 {{ audit.missingCitations.length }} 处未核验引用
           </Badge>
-          <Badge
+          <span
             v-else
-            variant="outline"
             data-testid="citation-audit-badge"
-            class="gap-1 border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+            class="inline-flex items-center gap-1.5 text-xs text-muted-foreground"
           >
-            <CheckCircle2 class="h-3 w-3" />
-            {{ audit.sources.length }} 条引用已匹配（非事实认证）
-          </Badge>
+            <CheckCircle2 class="h-3.5 w-3.5 text-emerald-600/80" />
+            <span>{{ audit.sources.length }} 条引用已匹配（非事实认证）</span>
+          </span>
 
           <button
             v-if="deniedCount > 0"
@@ -322,8 +334,18 @@ function humanAgentName(agentId: string): string {
     </div>
 
     <div :class="view.structured ? 'space-y-5 py-5' : 'space-y-6 py-5'">
-      <header class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1.5 border-b border-border/50 pb-3.5">
-        <h1 data-testid="report-title" class="research-heading text-xl font-semibold tracking-tight text-foreground sm:text-2xl">
+      <header
+        class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1.5"
+        :class="isDuplicatePromptTitle ? 'pb-1' : 'border-b border-border/50 pb-3.5'"
+      >
+        <h1
+          data-testid="report-title"
+          :class="
+            isDuplicatePromptTitle
+              ? 'sr-only'
+              : 'editorial-heading text-xl font-medium tracking-tight text-foreground sm:text-2xl'
+          "
+        >
           {{ safeReportTitle }}
         </h1>
         <p class="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-muted-foreground tabular-nums">
@@ -372,18 +394,18 @@ function humanAgentName(agentId: string): string {
         v-if="quickSummary"
         id="section-summary"
         data-testid="quick-summary-card"
-        class="rounded-xl border border-primary/15 bg-primary/[0.03] px-5 py-4"
+        class="border-l-2 border-primary/65 bg-muted/30 py-3.5 pl-4 pr-4"
       >
-        <div class="flex items-center gap-1.5 text-xs font-semibold text-primary">
-          <Sparkles class="h-3.5 w-3.5" />
+        <div class="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-primary">
+          <Sparkles class="h-3 w-3" />
           <span>核心速览</span>
         </div>
-        <p v-if="quickSummary.headline" class="mt-2 text-sm leading-relaxed text-foreground">
+        <p v-if="quickSummary.headline" class="mt-1.5 text-sm leading-relaxed text-foreground">
           {{ sanitizeDisplayText(quickSummary.headline) }}
         </p>
-        <ul v-if="quickSummary.bullets.length" class="mt-2 space-y-1.5 text-sm leading-relaxed text-foreground/90">
+        <ul v-if="quickSummary.bullets.length" class="mt-2 space-y-1.5 text-[13.5px] leading-relaxed text-foreground/90">
           <li v-for="(item, idx) in quickSummary.bullets" :key="idx" class="flex items-start gap-2">
-            <span class="mt-1 h-1.5 w-1.5 shrink-0 rounded-full bg-primary" />
+            <span class="mt-2 h-1 w-1 shrink-0 rounded-full bg-primary/70" />
             <span>{{ sanitizeDisplayText(item) }}</span>
           </li>
         </ul>
