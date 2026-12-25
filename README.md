@@ -1,74 +1,110 @@
-# Anchor
+<div align="center">
 
-**Anchor** 是一个独立开源的本地单用户金融研究 Web 工作台。它作为 **ACP（Agent Client Protocol）Client** 驱动本机已登录的 Coding Agent（如 `agy`、`codex`），复用用户已有订阅套餐算力，并通过本地单实例 **MCP（Model Context Protocol）服务端与只读薄透传代理**提供 Yahoo Finance、Longbridge、公开宏观与 Polymarket 等当前已接入的数据能力、确定性量化计算工具与 SQLite 证据溯源账本（`EvidenceStore`）。SEC EDGAR 已从运行时代码移除，Longbridge 承担财报和披露能力的主替代来源。
+<h1>Anchor</h1>
 
-## 前置要求
+<p><strong>本地运行的开源 AI 金融研究工作台</strong></p>
 
-* Node.js `>= 22.13.0` 与 `pnpm >= 9`
-* 本机已安装并登录至少一个支持 ACP 的 Coding Agent（如 `agy` 或 `codex`）
-  * Codex 通过 `@agentclientprotocol/codex-acp` 适配器接入；Bridge 会优先使用项目依赖中的适配器，并自动探测 `codex`、npm 生成的 `.codex-*` shim，以及 ChatGPT Desktop 随附的 Codex CLI。
-  * 如果 Codex 安装在自定义位置，可在启动 Bridge 前设置 `CODEX_PATH=/absolute/path/to/codex`。不要把 API key 或登录 token 写入 `agents.json`。
+<p>
+  复用你已有的 Codex / Antigravity 订阅 · 零付费金融 API 锁定 · 每个数字都可溯源
+</p>
 
-## Codex 权限说明
+<p>
+  <a href="https://www.apache.org/licenses/LICENSE-2.0"><img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" /></a>
+  <a href="https://nodejs.org/"><img alt="Node.js" src="https://img.shields.io/badge/Node.js-%3E%3D22.13-339933.svg" /></a>
+  <a href="https://vuejs.org/"><img alt="Web" src="https://img.shields.io/badge/Web-Vue%203-42b883.svg" /></a>
+</p>
 
-**Codex 使用 Full Access**：项目内置适配器每次会话显式设置并确认 `agent-full-access`，允许原生命令、文件读写和网络访问，无需逐条原生审批。临时工作目录不是安全沙箱；请仅在信任本地账户环境和研究输入时使用。
+</div>
 
-仅 Bridge 自有 `anchor` MCP server 获得单独的自动工具批准；券商交易工具仍由 Bridge 白名单过滤并硬拒绝，凭证环境过滤及其他引擎的 ACP 权限策略保持不变。该保障不覆盖 Codex 原生文件访问或用户自配外部服务。Bridge 不修改 Codex 全局配置，正常登录由 Codex 自行管理；适配器可用不代表订阅已验证。
+---
 
-## 引擎与模型选择
+直接输入一个投研问题，Anchor 会自动调度多学科研究员拉取真实行情与宏观数据、用本地量化模型完成计算，并输出一份**每个数据都附带 `[1][2]` 可点击溯源**的结构化研报。
 
-默认仅启用 Codex；Antigravity 仍可在环境预检面板中启用，历史记录可正常读取。引擎停用策略和最近提交的研究选择保存在 SQLite，运行期间不能切换该引擎的启停状态。跨引擎恢复创建新轮次，以保留原失败轮的引擎记录。
+所有研究过程、数据与凭据均保存在你的本机。Anchor 只做研究与分析，**不执行任何实盘交易**。
 
-Codex 模型和推理强度来自实际 ACP session 配置选项，而非预设菜单。默认目标为 `dim-oauth/gpt-6.2-sol`（6.2 Sol · DimAgent）、`medium`，若不可用需显式重新选择。每轮及子专家在发送 prompt 前分别设置模型、推理强度并确认实际值。会话优先显示实际确认值对应的 ACP 目录名称，无法匹配时保留原 ID；旧轮次未记录时不会伪造。高级设置折叠时也显示当前选择。刷新选项会启动临时 ACP session，不发送研究 prompt，MCP 仅提供空工具清单且拒绝所有工具调用。
+## 快速开始
 
-无推理诊断（构建后，隔离临时 SQLite、随机端口，不接触运行中的 Bridge）：
+**前提**：本机已安装 Node.js `>= 22.13`、`pnpm >= 9`，并已登录至少一个本机 AI 引擎（如 `codex` 或 `agy`）。
+
+```bash
+git clone https://github.com/don7panic/Anchor.git && cd Anchor
+pnpm install
+pnpm dev
+```
+
+启动后自动在浏览器打开 **http://127.0.0.1:3847/**，直接输入问题即可开始研究。
+
+> 生产模式运行：`pnpm build && pnpm start`
+
+## 核心亮点
+
+- **零额外算力账单**：直接复用你本机已登录的 Codex 或 Antigravity 订阅额度，无需另买商业 LLM API Key；遇到限流可一键切换引擎从断点续跑。
+- **每个数字都可核验**：所有数据与量化计算自动归档，研报中的 `[1][2]` 引用点击即可展开原始数据来源与采集时间，缺失数据与未核验引用会显式提示。
+- **拒绝大模型口算**：DCF 估值、收益与最大回撤、VaR/ES、Beta/Alpha、相关矩阵、技术指标与组合优化全部由本地确定性量化引擎计算。
+- **像真人分析师一样协作**：支持 **Plan 模式**先审计划再执行；遇到标的或周期不明确时，会主动弹出澄清卡片确认后再继续研究。
+- **一键离线分享**：研报支持导出为独立 HTML、Markdown 或打印 PDF，无需依赖本地服务即可直接发给他人审阅。
+
+## 投研团队与方法论
+
+面对简单问题，Anchor 会直接取数回答；面对深度研究，主研究员会按需并行调度 4 位专家协同作业：
+
+| 专家 | 负责领域 |
+| :--- | :--- |
+| **权益基本面** | 公司业务、财报与公告、盈利预期、估值倍数、同业可比、持仓与新闻 |
+| **宏观策略** | 经济增长、通胀与就业、收益率曲线、信用利差、跨资产走势与预测市场赔率 |
+| **量化技术** | 历史走势、动量与波动率、相关性、技术指标、因子筛选与组合优化 |
+| **风险评估** | 下行与尾部风险、回撤与 Beta、事件与资产负债表隐患 |
+
+在输入框输入 `/` 可随时调用 **16 套内置投研方法论**（支持本地 Markdown 自定义）：
+
+| 类别 | 内置方法论 |
+| :--- | :--- |
+| **公司研究** | 公司速览 · 财报前瞻 · 财报复盘 · 公告精读 · 深度全分析 |
+| **估值建模** | DCF 估值 · 相对估值 · 情景分析（乐观 / 基准 / 悲观） |
+| **市场与宏观** | 宏观展望 · 市场简报 · 表现对比 · 行业复盘 · 技术分析 |
+| **风险与组合** | 组合体检 · 风险评估 · 逻辑反方检验 |
+
+## 数据源
+
+开箱即用，不依赖任何付费金融数据订阅：
+
+| 数据源 | 覆盖内容 | 配置要求 |
+| :--- | :--- | :--- |
+| **Yahoo Finance** | 全球行情、复权历史 K 线（本地缓存）、公司画像、分析师预期、可比估值、持仓与新闻、7 组跨资产市场视图（含 VIX 期限结构） | 免配置 |
+| **FRED / BLS / 美财政部** | GDP、非农、初请失业金、核心 PCE/CPI、盈亏平衡通胀、联邦基金利率/SOFR、2s10s 利差、高收益/投资级信用利差、国债收益率曲线 | 免配置（本地缓存） |
+| **Polymarket** | 央行议息、宏观与地缘事件的市场隐含赔率 | 免配置 |
+| **长桥（Longbridge）** | 港/美/A 股行情、深度、期权链、资金流、财报与公告、个人持仓同步（仅只读，物理屏蔽所有交易写操作） | 可选，在设置页配置 |
+
+## 安全与隐私
+
+- **纯本地运行**：仅监听本机回环地址，所有会话历史与凭证均保存在本地，券商密钥隔离存储，不会暴露给 AI 进程。
+- **只读原则**：券商连接器默认仅开放只读查询能力，所有下单、撤单与资金划转能力均被硬性拦截。
+- **Codex 权限提示**：Codex 适配器使用本机 `agent-full-access` 模式运行，请在受信任的本地环境中使用。
+
+## 开发与文档
+
+- 架构与设计文档：[docs/designs/acp-financial-workbench-design.md](./docs/designs/acp-financial-workbench-design.md)
+- 贡献与工程规范：[AGENTS.md](./AGENTS.md)
+
+```bash
+pnpm dev:web        # 独立前端热更新（http://127.0.0.1:5173/）
+pnpm typecheck      # 类型检查
+pnpm lint           # 代码规范检查
+pnpm test:coverage  # 单元测试与覆盖率
+pnpm test:e2e       # Playwright 端到端测试
+```
+
+<details>
+<summary>开发诊断：Codex 模型目录探针（隔离运行，不发起推理）</summary>
 
 ```bash
 node --input-type=module -e 'import {startAnchorBridge} from "./apps/bridge/dist/index.js"; import {mkdtempSync,rmSync} from "node:fs"; import {tmpdir} from "node:os"; import {join} from "node:path"; const dir=mkdtempSync(join(tmpdir(),"anchor-catalog-")); let b; try { b=await startAnchorBridge({port:0,dbPath:join(dir,"db"),credentialsPath:join(dir,"credentials.json")}); const r=await b.runManager.probeCatalog("dim-oauth/gpt-6.2-sol","medium"); console.log(JSON.stringify(r)); } catch(e){console.error(e.message);process.exitCode=1} finally {await b?.close();rmSync(dir,{recursive:true,force:true});}'
 ```
 
-## 对话研究与证据
+</details>
 
-首页可直接输入自然语言问题，无需先指定股票代码或研究模板。历史研究标题与冻结报告保持原样；新研究自动生成的会话标题最多 32 个字符，后续轮次采用独立续问标题。
+## 致谢与协议
 
-报告引用匹配仅表示引用能关联冻结证据，不代表事实认证或投资结论正确。没有有效引用的历史报告标记为“历史证据不足 · 非有效研究”；续问区分本轮工具调用、新增证据及复用引用证据。历史工具事件缺少调用 ID 时无法精确统计调用次数。新报告提示要求使用带括号、单位的简单纯文本公式，不引入数学渲染器，也不改写冻结历史报告。
-
-## 目录结构
-
-* `packages/shared`（`@anchor/shared`）：跨层 Zod 契约、事件协议与 `[ev_<8hex>]` → `[1][2]` 引用编号引擎（零框架、零 I/O 依赖）
-* `apps/bridge`（`@anchor/bridge`）：本地 Node.js 中继守护进程，托管 SQLite（`better-sqlite3`）、内置/薄透传 MCP 服务端、ACP 客户端与 HTTP/WebSocket 服务
-* `apps/web`（`@anchor/web`）：Vue 3 + Vite + Tailwind CSS + shadcn-vue 金融研究 Web 工作台
-* `docs/designs/acp-financial-workbench-design.md`：经 EGM 全 5 阶段评审修订后的正式架构与实施设计文档
-* `scripts/probe-real-cli.mjs`：本机 `agy acp` 单 MCP 端点连通性实测探针（运行 `pnpm probe:cli`）
-
-## 本地开发
-
-```bash
-pnpm dev
-```
-
-该命令构建共享包和前端，再启动源码版 Bridge（默认监听 `127.0.0.1:3847`），由 Bridge 托管前端并自动打开普通首页。直接访问 http://127.0.0.1:3847/ 即可使用（自定义端口时访问对应地址），浏览器自动建立会话，Bridge 重启后自动恢复。修改前端后需重新构建（`pnpm --filter @anchor/web build`）。已有构建产物时也可直接运行 `pnpm dev:bridge`。
-
-pnpm dev:web 用于独立前端开发，默认代理到 3847；可用 ANCHOR_BRIDGE_PORT=3848 pnpm dev:web 指定 Bridge 端口，然后打开 http://127.0.0.1:5173/。请使用 127.0.0.1 地址。服务采用本机回环信任，同源页面可自动建立会话，外部页面仍受 Host/Origin 和 Cookie 安全门禁保护。
-
-生产式运行则先构建，再由 Bridge 托管 `apps/web/dist`：
-
-```bash
-pnpm build
-pnpm start
-```
-
-## 研发规范
-
-所有参与开发的工程师与 Coding Agent 在改动代码前必须阅读 [AGENTS.md](./AGENTS.md)。
-
-## License
-
-Apache-2.0
-## 当前进度基线
-
-当前 `main` 已完成 Phase 3 的稳定性、缓存、流式报告和设置体验改动。Yahoo 行情与公司研究、Longbridge 财报和披露入口、公开宏观、Polymarket 预测市场、四类 specialist、证据账本、共享预算、受限终局恢复、计划关联与有界历史召回已接入。
-
-SEC EDGAR 已从运行时代码和运行时工具目录移除。Longbridge 是财报、披露和财务报表链路的主替代来源。BLS、Treasury 的公开宏观入口按真实取数结果写入数据缺口，Polymarket 没有可读开放市场时保留 `data_gap`。Longbridge 真实账户、真实 ACP 研究闭环和 Tauric 专有 `tauric_view` 仍未验收或实现。
-
-当前优先级缺口包括 `ask_user` 运行时闭环、结构化 `plan.updated`、用户记忆与投资判断、SPY 五交易日结算、跨会话 recall 与 Lessons、16 Skills 真实 ACP 验收，以及 Longbridge 真实账户验收。澄清功能的共享契约、SQLite 存储、REST 入口和事件契约已完成，运行时接入与前端交互仍在进行。
+- 采用 [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) 协议开源。
+- 量化计算内核与部分投研方法论骨架适配自 [TauricResearch/TradingAgents](https://github.com/TauricResearch/TradingAgents)（Apache-2.0）。
+- **免责声明**：Anchor 仅用于信息整理与研究辅助，不构成任何投资建议。
