@@ -1,11 +1,15 @@
 import { randomBytes } from "node:crypto";
-import type { OAuthClientInformationMixed, AuthorizationServerMetadata, OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
 import {
   discoverOAuthServerInfo,
   exchangeAuthorization,
   registerClient,
   startAuthorization,
 } from "@modelcontextprotocol/sdk/client/auth.js";
+import type {
+  AuthorizationServerMetadata,
+  OAuthClientInformationMixed,
+  OAuthTokens,
+} from "@modelcontextprotocol/sdk/shared/auth.js";
 import type { CredentialsStore } from "../config/credentials.js";
 import { LONGPORT_HOSTED_URL } from "../config/mcp-presets.js";
 
@@ -25,11 +29,16 @@ type PendingAuthorization = {
 export class LongbridgeOAuth {
   private readonly pending = new Map<string, PendingAuthorization>();
 
-  constructor(private readonly credentials: CredentialsStore, private readonly fetchFn: typeof fetch = fetch) {}
+  constructor(
+    private readonly credentials: CredentialsStore,
+    private readonly fetchFn: typeof fetch = fetch,
+  ) {}
 
   async start(redirectUri: string): Promise<{ authorizationUrl: string }> {
     this.prune();
-    const discovered = await discoverOAuthServerInfo(LONGPORT_HOSTED_URL, { fetchFn: this.fetchFn });
+    const discovered = await discoverOAuthServerInfo(LONGPORT_HOSTED_URL, {
+      fetchFn: this.fetchFn,
+    });
     const metadata = discovered.authorizationServerMetadata;
     if (!metadata) throw new Error("Longbridge OAuth metadata unavailable");
     const client = await registerClient(discovered.authorizationServerUrl, {

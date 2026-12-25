@@ -64,7 +64,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     if(params.mcpServers.length || Object.keys(config.mcp_servers).length!==1 ||
        server.default_tools_approval_mode!=='approve' || !server.required || !server.enabled ||
        server.env_vars.join()!=='ANCHOR_MCP_URL' || process.env.APP_SERVER_LOGS ||
-       process.env.LONGPORT_CANARY || process.env.LONGBRIDGE_CANARY || process.env.ANCHOR_SEC_CANARY ||
+       process.env.LONGPORT_CANARY || process.env.LONGBRIDGE_CANARY ||
        process.env.ANCHOR_MCP_URL!==process.env.TEST_EXPECTED_URL ||
        process.env.CODEX_CONFIG.includes(process.env.TEST_EXPECTED_URL) ||
        process.env.CODEX_CONFIG.includes('test-secret')) process.exit(9);
@@ -106,7 +106,6 @@ function fixtureRunner(scenario: string, url: string, listed: () => boolean = ()
       ANCHOR_MCP_URL: "stale-url",
       LONGPORT_CANARY: "test-secret",
       LONGBRIDGE_CANARY: "test-secret",
-      ANCHOR_SEC_CANARY: "test-secret",
     },
   });
 }

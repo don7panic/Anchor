@@ -140,7 +140,6 @@ it("uses the same projection in live or replay evidence events", () => {
   ).toMatchObject({ rawPayload: { price: 123.45, currency: "USD" } });
 });
 
-
 it("projects audited macro series fields and rejects unsafe source URLs", () => {
   const macro: EvidenceRecord = {
     ...record,
@@ -235,4 +234,329 @@ it("projects audited macro series fields and rejects unsafe source URLs", () => 
   expect(frozen.frozenEvidence[0]?.rawPayload).toMatchObject({
     periods: [{ releaseAt: "2026-11-12T13:30:00.000Z" }],
   });
+});
+
+it("TC-DATE-03: preserves valid dcfInputs dates and rejects invalid Gregorian dates", () => {
+  const dcfRecord: EvidenceRecord = {
+    ...record,
+    kind: "compute",
+    source: "quant:dcf",
+    rawPayload: {
+      enterprise_value: 1_000_000,
+      inputEvidenceIds: [record.evidenceId],
+      dcfInputs: {
+        cik: "0000320193",
+        ticker: "AAPL",
+        currency: "USD",
+        start: "2024-01-01",
+        end: "2024-12-31",
+        interestClassification: "operating",
+        interestBasis: "us_gaap_interest_paid_net",
+        actuals: [
+          {
+            name: "operatingCashFlow",
+            evidenceId: record.evidenceId,
+            path: "periods[0].metrics.operatingCashFlow",
+            value: 100_000,
+            asOf: "2026-01-01T00:00:00Z",
+            end: "2024-12-31",
+            sources: [{ unit: "USD", end: "2024-12-31", value: 100_000 }],
+            usable: true,
+          },
+        ],
+        assumptions: [{ name: "tax_rate_pct", value: 21, asOf: "2026-01-01T00:00:00Z" }],
+      },
+    },
+  };
+
+  const projected = evidenceView(dcfRecord).rawPayload as Record<string, unknown>;
+  expect(projected.dcfInputs).toMatchObject({
+    cik: "0000320193",
+    ticker: "AAPL",
+    start: "2024-01-01",
+    end: "2024-12-31",
+    actuals: [
+      {
+        name: "operatingCashFlow",
+        end: "2024-12-31",
+        usable: true,
+      },
+    ],
+  });
+
+  // Invalid Gregorian date must be rejected
+  const invalidDateDcf: EvidenceRecord = {
+    ...dcfRecord,
+    rawPayload: {
+      ...(dcfRecord.rawPayload as Record<string, unknown>),
+      dcfInputs: {
+        ...((dcfRecord.rawPayload as Record<string, unknown>).dcfInputs as Record<string, unknown>),
+        end: "2024-02-30",
+      },
+    },
+  };
+  expect(evidenceView(invalidDateDcf).rawPayload).not.toHaveProperty("dcfInputs");
+});
+
+it("TC-PROJ-01: projects FRED macro:series with quarterly/weekly frequencies, new units, and whitelisted FRED URLs", () => {
+  const fredGdpc1: EvidenceRecord = {
+    ...record,
+    source: "macro:series",
+    title: "Macro Series: GDPC1",
+    url: "https://fred.stlouisfed.org/graph/fredgraph.csv?id=GDPC1",
+    rawPayload: {
+      seriesId: "GDPC1",
+      title: "Real Gross Domestic Product",
+      source: "FRED",
+      frequency: "quarterly",
+      unit: "billions_chained_2017_usd",
+      periods: [
+        {
+          period: "2026-01-01",
+          date: "2026-01-01",
+          value: 23456.7,
+          observationAt: "2026-01-01T00:00:00.000Z",
+          releaseAt: null,
+        },
+        {
+          period: "2026-02-30",
+          date: "2026-02-30",
+          value: 99999,
+          observationAt: "2026-02-30T00:00:00.000Z",
+          releaseAt: null,
+        },
+      ],
+      coverage: {
+        requested: 20,
+        returned: 1,
+        missingPeriods: [],
+        releaseTimeKnown: false,
+      },
+      sourceUrl: "https://fred.stlouisfed.org/graph/fredgraph.csv?id=GDPC1",
+      asOf: "2026-12-24T00:00:00.000Z",
+      secret: "drop-me",
+    },
+  };
+
+  const view = evidenceView(fredGdpc1);
+  expect(view.url).toBe("https://fred.stlouisfed.org/graph/fredgraph.csv?id=GDPC1");
+  expect(view.rawPayload).toEqual({
+    seriesId: "GDPC1",
+    title: "Real Gross Domestic Product",
+    source: "FRED",
+    frequency: "quarterly",
+    unit: "billions_chained_2017_usd",
+    periods: [
+      {
+        period: "2026-01-01",
+        date: "2026-01-01",
+        value: 23456.7,
+        observationAt: "2026-01-01T00:00:00.000Z",
+        releaseAt: null,
+      },
+    ],
+    coverage: { requested: 20, returned: 1, missingPeriods: [], releaseTimeKnown: false },
+    sourceUrl: "https://fred.stlouisfed.org/graph/fredgraph.csv?id=GDPC1",
+    asOf: "2026-12-24T00:00:00.000Z",
+  });
+
+  // Extra query parameter on FRED URL is rejected
+  expect(
+    evidenceView({
+      ...fredGdpc1,
+      url: "https://fred.stlouisfed.org/graph/fredgraph.csv?id=GDPC1&evil=1",
+      rawPayload: {
+        ...(fredGdpc1.rawPayload as Record<string, unknown>),
+        sourceUrl: "https://fred.stlouisfed.org/graph/fredgraph.csv?id=GDPC1&evil=1",
+      },
+    }),
+  ).toMatchObject({ url: null, rawPayload: null });
+
+  // Cross-series URL forgery is rejected
+  expect(
+    evidenceView({
+      ...fredGdpc1,
+      rawPayload: {
+        ...(fredGdpc1.rawPayload as Record<string, unknown>),
+        sourceUrl: "https://fred.stlouisfed.org/graph/fredgraph.csv?id=T10Y2Y",
+      },
+    }).rawPayload,
+  ).toBeNull();
+
+  // Unit tampering is rejected
+  expect(
+    evidenceView({
+      ...fredGdpc1,
+      rawPayload: {
+        ...(fredGdpc1.rawPayload as Record<string, unknown>),
+        unit: "percent",
+      },
+    }).rawPayload,
+  ).toBeNull();
+});
+
+it("TC-PROJ-02: projects yahoo:markets with strict whitelist, termStructure, and strips free-text/XSS fields", () => {
+  const marketsRecord: EvidenceRecord = {
+    ...record,
+    source: "yahoo:markets",
+    title: "Yahoo Finance Market View",
+    url: "https://finance.yahoo.com/markets/",
+    rawPayload: {
+      view: "preset",
+      sampleScope: {
+        kind: "vix_term_structure",
+        requested: ["^VIX9D", "^VIX", "^VIX3M", "^VIX6M", "^VIX1Y"],
+        returned: 2,
+        limit: 25,
+        injected: "<script>alert(1)</script>",
+      },
+      observedAt: "2026-12-24T15:00:00.000Z",
+      rows: [
+        {
+          symbol: "^VIX",
+          shortName: "<img src=x onerror=alert(1)>",
+          price: 15.5,
+          currency: "USD",
+          changePercent: -2.1,
+          marketCap: null,
+          observedAt: "2026-12-24T15:00:00.000Z",
+          secret: "hidden",
+        },
+        {
+          symbol: "^VIX3M",
+          shortName: "CBOE 3M VIX",
+          price: 18.2,
+          currency: "USD",
+          changePercent: -1.0,
+          marketCap: null,
+          observedAt: "2026-12-24T15:00:00.000Z",
+        },
+      ],
+      coverage: {
+        fields: ["symbol", "price"],
+        missingSymbols: ["^VIX9D", "^VIX6M", "^VIX1Y"],
+        complete: false,
+      },
+      sourceUrl: "https://finance.yahoo.com/markets/",
+      asOf: "2026-12-24T15:05:00.000Z",
+      termStructure: {
+        regime: "contango",
+        frontSymbol: "^VIX",
+        backSymbol: "^VIX3M",
+        frontValue: 15.5,
+        backValue: 18.2,
+        spread: 2.7,
+        slopePct: 17.4194,
+        points: [
+          { symbol: "^VIX9D", tenorDays: 9, value: null },
+          { symbol: "^VIX", tenorDays: 30, value: 15.5 },
+          { symbol: "^VIX3M", tenorDays: 90, value: 18.2 },
+          { symbol: "^VIX6M", tenorDays: 180, value: null },
+          { symbol: "^VIX1Y", tenorDays: 365, value: null },
+        ],
+        xss: "<script>evil()</script>",
+      },
+      extra: "drop-me",
+    },
+  };
+
+  const view = evidenceView(marketsRecord);
+  expect(view.url).toBe("https://finance.yahoo.com/markets/");
+  expect(view.rawPayload).toEqual({
+    view: "preset",
+    sampleScope: {
+      kind: "vix_term_structure",
+      requested: ["^VIX9D", "^VIX", "^VIX3M", "^VIX6M", "^VIX1Y"],
+      returned: 2,
+      limit: 25,
+    },
+    observedAt: "2026-12-24T15:00:00.000Z",
+    rows: [
+      {
+        symbol: "^VIX",
+        price: 15.5,
+        currency: "USD",
+        changePercent: -2.1,
+        marketCap: null,
+        observedAt: "2026-12-24T15:00:00.000Z",
+      },
+      {
+        symbol: "^VIX3M",
+        price: 18.2,
+        currency: "USD",
+        changePercent: -1.0,
+        marketCap: null,
+        observedAt: "2026-12-24T15:00:00.000Z",
+      },
+    ],
+    coverage: {
+      missingSymbols: ["^VIX9D", "^VIX6M", "^VIX1Y"],
+      complete: false,
+    },
+    sourceUrl: "https://finance.yahoo.com/markets/",
+    asOf: "2026-12-24T15:05:00.000Z",
+    termStructure: {
+      regime: "contango",
+      frontSymbol: "^VIX",
+      backSymbol: "^VIX3M",
+      frontValue: 15.5,
+      backValue: 18.2,
+      spread: 2.7,
+      slopePct: 17.4194,
+      points: [
+        { symbol: "^VIX9D", tenorDays: 9, value: null },
+        { symbol: "^VIX", tenorDays: 30, value: 15.5 },
+        { symbol: "^VIX3M", tenorDays: 90, value: 18.2 },
+        { symbol: "^VIX6M", tenorDays: 180, value: null },
+        { symbol: "^VIX1Y", tenorDays: 365, value: null },
+      ],
+    },
+  });
+
+  // Rejects unsafe sampleScope.kind
+  expect(
+    evidenceView({
+      ...marketsRecord,
+      rawPayload: {
+        ...(marketsRecord.rawPayload as Record<string, unknown>),
+        sampleScope: {
+          kind: "yahoo_screener:<script>bad</script>",
+          requested: ["^VIX"],
+          returned: 1,
+          limit: 25,
+        },
+      },
+    }).rawPayload,
+  ).toBeNull();
+
+  // Accepts valid yahoo_screener kind and rejects untrusted sourceUrl
+  expect(
+    evidenceView({
+      ...marketsRecord,
+      rawPayload: {
+        ...(marketsRecord.rawPayload as Record<string, unknown>),
+        view: "screener",
+        sampleScope: {
+          kind: "yahoo_screener:most_actives",
+          requested: ["^VIX"],
+          returned: 1,
+          limit: 25,
+        },
+        termStructure: undefined,
+      },
+    }).rawPayload,
+  ).toMatchObject({
+    view: "screener",
+    sampleScope: { kind: "yahoo_screener:most_actives" },
+  });
+
+  expect(
+    evidenceView({
+      ...marketsRecord,
+      rawPayload: {
+        ...(marketsRecord.rawPayload as Record<string, unknown>),
+        sourceUrl: "https://evil.example/markets/",
+      },
+    }).rawPayload,
+  ).toBeNull();
 });

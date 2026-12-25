@@ -6,6 +6,7 @@ import {
   type SessionDetailResponse,
   type SessionTurn,
   type SpecialistStatusEvent,
+  type SubmitClarificationResponse,
   WORKBENCH_SCHEMA_VERSION,
   createSessionRequestSchema,
   createTurnRequestSchema,
@@ -15,6 +16,7 @@ import {
   listSkillsResponseSchema,
   researchModeSchema,
   sessionDetailResponseSchema,
+  sessionStatusSchema,
   sessionTurnSchema,
   sessionTurnStatusSchema,
   skillGroupSchema,
@@ -22,6 +24,7 @@ import {
   specialistRoleSchema,
   specialistStatusEventSchema,
   specialistStatusSchema,
+  submitClarificationResponseSchema,
   workbenchEventSchema,
 } from "../src/index.js";
 
@@ -285,6 +288,7 @@ describe("Phase 2 shared contracts (TC-P2-SHARED-01..03)", () => {
     it("validates createTurnRequestSchema, createTurnResponseSchema, and sessionTurnSchema", () => {
       for (const status of [
         "RUNNING",
+        "AWAITING_CLARIFICATION",
         "COMPLETED",
         "PAUSED_QUOTA",
         "INTERRUPTED",
@@ -482,6 +486,102 @@ describe("Phase 2 shared contracts (TC-P2-SHARED-01..03)", () => {
           recommendedTools: [],
         }).success,
       ).toBe(false);
+    });
+  });
+
+  describe("Phase 5 clarification status & API contracts (TC-CLR-SH-01)", () => {
+    const SAMPLE_CLARIFICATION_SET = {
+      turnId: "turn_1",
+      sessionId: "sess_p2_1",
+      questions: [
+        {
+          id: "horizon",
+          prompt: "Which investment horizon should we focus on?",
+          options: [
+            { id: "short", label: "1-2 quarters" },
+            { id: "long", label: "3-5 years" },
+          ],
+          allowCustom: true,
+        },
+      ],
+      createdAt: "2026-12-19T10:00:00.000Z",
+      expiresAt: "2026-12-19T10:30:00.000Z",
+    };
+
+    it("accepts AWAITING_CLARIFICATION in sessionStatusSchema, sessionTurnStatusSchema, and session.state events", () => {
+      expect(sessionStatusSchema.parse("AWAITING_CLARIFICATION")).toBe("AWAITING_CLARIFICATION");
+      expect(sessionTurnStatusSchema.parse("AWAITING_CLARIFICATION")).toBe(
+        "AWAITING_CLARIFICATION",
+      );
+
+      const awaitingEvent = workbenchEventSchema.parse({
+        seq: 20,
+        sessionId: "sess_p2_1",
+        turnId: "turn_1",
+        timestamp: "2026-12-19T10:01:00Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "session.state",
+        status: "AWAITING_CLARIFICATION",
+      });
+      expect(awaitingEvent.type).toBe("session.state");
+    });
+
+    it("supports optional pendingClarification in sessionDetailResponseSchema", () => {
+      const withNull = sessionDetailResponseSchema.parse({
+        session: SAMPLE_SESSION,
+        report: SAMPLE_REPORT,
+        evidence: [SAMPLE_EVIDENCE],
+        pendingClarification: null,
+      });
+      expect(withNull.pendingClarification).toBeNull();
+
+      const withSet = sessionDetailResponseSchema.parse({
+        session: { ...SAMPLE_SESSION, status: "AWAITING_CLARIFICATION" },
+        turns: [
+          {
+            ...SAMPLE_TURN,
+            status: "AWAITING_CLARIFICATION",
+            report: null,
+            completedAt: null,
+          },
+        ],
+        report: null,
+        evidence: [],
+        pendingClarification: SAMPLE_CLARIFICATION_SET,
+      });
+      expect(withSet.pendingClarification?.turnId).toBe("turn_1");
+    });
+
+    it("validates submitClarificationResponseSchema for single and resumed batch responses", () => {
+      const singleResp: SubmitClarificationResponse = submitClarificationResponseSchema.parse({
+        set: SAMPLE_CLARIFICATION_SET,
+        answer: {
+          answerToTurnId: "turn_1",
+          questionId: "horizon",
+          optionId: "long",
+        },
+      });
+      expect(singleResp.answer?.optionId).toBe("long");
+
+      const batchResumedResp: SubmitClarificationResponse = submitClarificationResponseSchema.parse(
+        {
+          set: SAMPLE_CLARIFICATION_SET,
+          answers: [
+            {
+              answerToTurnId: "turn_1",
+              questionId: "horizon",
+              optionId: "long",
+              customText: "Focus on FY26-FY28",
+            },
+          ],
+          resumed: true,
+          session: { ...SAMPLE_SESSION, status: "RUNNING" },
+          turn: { ...SAMPLE_TURN, status: "RUNNING", report: null, completedAt: null },
+        },
+      );
+      expect(batchResumedResp.resumed).toBe(true);
+      expect(batchResumedResp.answers).toHaveLength(1);
+      expect(batchResumedResp.turn?.status).toBe("RUNNING");
     });
   });
 });

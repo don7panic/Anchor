@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   type ClarificationAnswer,
+  type ClarificationBatchAnswer,
+  type ClarificationQuestion,
   type ClarificationSet,
   DEFAULT_RESEARCH_PREFERENCE,
   type EvidenceId,
@@ -17,6 +19,7 @@ import {
   WORKBENCH_SCHEMA_VERSION,
   type WorkbenchEvent,
   clarificationAnswerSchema,
+  clarificationBatchAnswerSchema,
   clarificationSetSchema,
   reportBundleSchema,
   researchPreferenceSchema,
@@ -150,9 +153,41 @@ interface ClarificationSetRow {
   session_id: string;
   turn_id: string;
   payload_json: string;
-  status: "created" | "pending" | "answered";
+  status: "created" | "pending" | "answered" | "cancelled";
   answered_at: string | null;
-  expires_at: string;
+  expires_at: string | null;
+  answers_json?: string | null;
+}
+
+function isClarificationExpired(expiresAt: string | null, nowMs: number): boolean {
+  if (expiresAt === null) {
+    return true;
+  }
+  const parsed = Date.parse(expiresAt);
+  return Number.isNaN(parsed) || parsed <= nowMs;
+}
+
+function validateAnswerAgainstQuestion(
+  question: ClarificationQuestion,
+  answer: { optionId?: string | undefined; customText?: string | undefined },
+): void {
+  if (answer.optionId === undefined && answer.customText === undefined) {
+    throw new Error("Clarification answer must include optionId or customText");
+  }
+  const selectedOption =
+    answer.optionId !== undefined
+      ? question.options.find((option) => option.id === answer.optionId)
+      : undefined;
+  if (answer.optionId !== undefined && !selectedOption) {
+    throw new Error("Clarification option not found");
+  }
+  if (
+    answer.customText !== undefined &&
+    question.allowCustom !== true &&
+    selectedOption?.custom !== true
+  ) {
+    throw new Error("Custom clarification text is not allowed");
+  }
 }
 
 function hasToJson(value: object): value is { toJSON: () => unknown } {
@@ -417,6 +452,9 @@ export class AnchorRepository {
 
   reconcileInterruptedSessions(now?: string): number {
     const updatedAt = now ?? new Date().toISOString();
+    const parsedNowMs = Date.parse(updatedAt);
+    const effectiveNowMs = Number.isNaN(parsedNowMs) ? Date.now() : parsedNowMs;
+
     const reconcileTx = this.db.transaction((): number => {
       const sessionResult = this.db
         .prepare(
@@ -434,7 +472,32 @@ export class AnchorRepository {
         )
         .run(updatedAt);
 
-      return sessionResult.changes;
+      let expiredClarificationSessions = 0;
+      const awaitingRows = this.db
+        .prepare("SELECT id FROM research_sessions WHERE status = 'AWAITING_CLARIFICATION'")
+        .all() as Array<{ id: string }>;
+
+      for (const row of awaitingRows) {
+        if (this.getPendingClarification(row.id, effectiveNowMs) === null) {
+          this.db
+            .prepare(
+              `UPDATE research_sessions
+               SET status = 'INTERRUPTED', updated_at = ?
+               WHERE id = ? AND status = 'AWAITING_CLARIFICATION'`,
+            )
+            .run(updatedAt, row.id);
+          this.db
+            .prepare(
+              `UPDATE session_turns
+               SET status = 'INTERRUPTED', completed_at = COALESCE(completed_at, ?)
+               WHERE session_id = ? AND status = 'AWAITING_CLARIFICATION'`,
+            )
+            .run(updatedAt, row.id);
+          expiredClarificationSessions += 1;
+        }
+      }
+
+      return sessionResult.changes + expiredClarificationSessions;
     });
 
     return reconcileTx();
@@ -592,21 +655,90 @@ export class AnchorRepository {
     return { ...set, status: row.status, answeredAt: row.answered_at };
   }
 
+  getPendingClarification(sessionId: string, nowMs = Date.now()): ClarificationSet | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, session_id, turn_id, payload_json, status, answered_at, expires_at
+         FROM clarification_sets
+         WHERE session_id = ? AND status = 'pending'
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get(sessionId) as ClarificationSetRow | undefined;
+
+    if (!row || row.session_id !== sessionId || isClarificationExpired(row.expires_at, nowMs)) {
+      return null;
+    }
+
+    return clarificationSetSchema.parse(JSON.parse(row.payload_json) as unknown);
+  }
+
+  reconcileExpiredClarification(sessionId: string, nowMs = Date.now()): boolean {
+    const reconcileTx = this.db.transaction((): boolean => {
+      const session = this.db
+        .prepare("SELECT status FROM research_sessions WHERE id = ?")
+        .get(sessionId) as { status: SessionStatus } | undefined;
+
+      if (!session || session.status !== "AWAITING_CLARIFICATION") {
+        return false;
+      }
+
+      if (this.getPendingClarification(sessionId, nowMs) !== null) {
+        return false;
+      }
+
+      const updatedAt = new Date(nowMs).toISOString();
+      this.db
+        .prepare(
+          `UPDATE research_sessions
+           SET status = 'INTERRUPTED', updated_at = ?
+           WHERE id = ? AND status = 'AWAITING_CLARIFICATION'`,
+        )
+        .run(updatedAt, sessionId);
+
+      this.db
+        .prepare(
+          `UPDATE session_turns
+           SET status = 'INTERRUPTED', completed_at = COALESCE(completed_at, ?)
+           WHERE session_id = ? AND status = 'AWAITING_CLARIFICATION'`,
+        )
+        .run(updatedAt, sessionId);
+
+      return true;
+    });
+
+    return reconcileTx();
+  }
+
+  cancelPendingClarification(sessionId: string): number {
+    const result = this.db
+      .prepare(
+        `UPDATE clarification_sets
+         SET status = 'cancelled'
+         WHERE session_id = ? AND status = 'pending'`,
+      )
+      .run(sessionId);
+
+    return result.changes;
+  }
+
   answerClarification(
     sessionId: string,
     answer: ClarificationAnswer,
+    nowMs = Date.now(),
   ): { set: ClarificationSet; answer: ClarificationAnswer } {
+    const parsedAnswer = clarificationAnswerSchema.parse(answer);
     const answerTx = this.db.transaction(
       (): { set: ClarificationSet; answer: ClarificationAnswer } => {
         const row = this.db
           .prepare(
             `SELECT id, session_id, turn_id, payload_json, status, answered_at, expires_at
-           FROM clarification_sets
-           WHERE turn_id = ?
-           ORDER BY created_at DESC, rowid DESC
-           LIMIT 1`,
+             FROM clarification_sets
+             WHERE turn_id = ?
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1`,
           )
-          .get(answer.answerToTurnId) as ClarificationSetRow | undefined;
+          .get(parsedAnswer.answerToTurnId) as ClarificationSetRow | undefined;
 
         if (!row) {
           throw new Error("Clarification set not found");
@@ -617,39 +749,120 @@ export class AnchorRepository {
         if (row.status !== "pending") {
           throw new Error("Clarification set is not pending");
         }
-        if (Date.parse(row.expires_at) <= Date.now()) {
+        if (isClarificationExpired(row.expires_at, nowMs)) {
           throw new Error("Clarification set has expired");
         }
 
         const set = clarificationSetSchema.parse(JSON.parse(row.payload_json) as unknown);
-        const question = set.questions.find((candidate) => candidate.id === answer.questionId);
+        if (set.questions.length > 1) {
+          throw new Error("All clarification questions must be answered together");
+        }
+
+        const question = set.questions.find(
+          (candidate) => candidate.id === parsedAnswer.questionId,
+        );
         if (!question) {
           throw new Error("Clarification question not found");
         }
-        if (
-          answer.optionId !== undefined &&
-          !question.options.some((option) => option.id === answer.optionId)
-        ) {
-          throw new Error("Clarification option not found");
-        }
-        if (answer.customText !== undefined && question.allowCustom !== true) {
-          throw new Error("Custom clarification text is not allowed");
-        }
 
-        const parsedAnswer = clarificationAnswerSchema.parse(answer);
+        validateAnswerAgainstQuestion(question, parsedAnswer);
+
         const result = this.db
           .prepare(
             `UPDATE clarification_sets
-           SET status = 'answered', answered_at = ?
-           WHERE id = ? AND status = 'pending'`,
+             SET status = 'answered', answered_at = ?, answers_json = ?
+             WHERE id = ? AND status = 'pending'`,
           )
-          .run(new Date().toISOString(), row.id);
+          .run(new Date(nowMs).toISOString(), JSON.stringify([parsedAnswer]), row.id);
 
         if (result.changes !== 1) {
           throw new Error("Clarification set could not be answered");
         }
 
         return { set, answer: parsedAnswer };
+      },
+    );
+
+    return answerTx();
+  }
+
+  answerClarificationBatch(
+    sessionId: string,
+    batch: ClarificationBatchAnswer,
+    nowMs = Date.now(),
+  ): { set: ClarificationSet; answers: ClarificationAnswer[] } {
+    const parsedBatch = clarificationBatchAnswerSchema.parse(batch);
+    const answerTx = this.db.transaction(
+      (): { set: ClarificationSet; answers: ClarificationAnswer[] } => {
+        const row = this.db
+          .prepare(
+            `SELECT id, session_id, turn_id, payload_json, status, answered_at, expires_at
+             FROM clarification_sets
+             WHERE turn_id = ?
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1`,
+          )
+          .get(parsedBatch.answerToTurnId) as ClarificationSetRow | undefined;
+
+        if (!row) {
+          throw new Error("Clarification set not found");
+        }
+        if (row.session_id !== sessionId) {
+          throw new Error("Clarification set belongs to another session");
+        }
+        if (row.status !== "pending") {
+          throw new Error("Clarification set is not pending");
+        }
+        if (isClarificationExpired(row.expires_at, nowMs)) {
+          throw new Error("Clarification set has expired");
+        }
+
+        const set = clarificationSetSchema.parse(JSON.parse(row.payload_json) as unknown);
+        const answerByQuestionId = new Map<string, (typeof parsedBatch.answers)[number]>();
+        for (const item of parsedBatch.answers) {
+          if (answerByQuestionId.has(item.questionId)) {
+            throw new Error(`Duplicate clarification answer for question "${item.questionId}"`);
+          }
+          if (!set.questions.some((candidate) => candidate.id === item.questionId)) {
+            throw new Error("Clarification question not found");
+          }
+          answerByQuestionId.set(item.questionId, item);
+        }
+
+        if (answerByQuestionId.size !== set.questions.length) {
+          throw new Error("All clarification questions must be answered together");
+        }
+
+        const normalizedAnswers: ClarificationAnswer[] = [];
+        for (const question of set.questions) {
+          const item = answerByQuestionId.get(question.id);
+          if (!item) {
+            throw new Error("All clarification questions must be answered together");
+          }
+          validateAnswerAgainstQuestion(question, item);
+          normalizedAnswers.push(
+            clarificationAnswerSchema.parse({
+              answerToTurnId: parsedBatch.answerToTurnId,
+              questionId: item.questionId,
+              ...(item.optionId !== undefined ? { optionId: item.optionId } : {}),
+              ...(item.customText !== undefined ? { customText: item.customText } : {}),
+            }),
+          );
+        }
+
+        const result = this.db
+          .prepare(
+            `UPDATE clarification_sets
+             SET status = 'answered', answered_at = ?, answers_json = ?
+             WHERE id = ? AND status = 'pending'`,
+          )
+          .run(new Date(nowMs).toISOString(), JSON.stringify(normalizedAnswers), row.id);
+
+        if (result.changes !== 1) {
+          throw new Error("Clarification set could not be answered");
+        }
+
+        return { set, answers: normalizedAnswers };
       },
     );
 
@@ -664,7 +877,7 @@ export class AnchorRepository {
     const completedAt =
       options?.completedAt !== undefined
         ? options.completedAt
-        : status === "RUNNING"
+        : status === "RUNNING" || status === "AWAITING_CLARIFICATION"
           ? null
           : new Date().toISOString();
 

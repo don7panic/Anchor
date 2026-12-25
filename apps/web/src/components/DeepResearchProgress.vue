@@ -12,7 +12,15 @@ import {
 import { turnProgress } from "@/utils/adapters/research-progress";
 import { sanitizeDisplayText } from "@/utils/export-report";
 import type { SessionTurn, WorkbenchEvent } from "@anchor/shared";
-import { CheckCircle2, ChevronDown, Loader2, PauseCircle, Users, XCircle } from "lucide-vue-next";
+import {
+  CheckCircle2,
+  ChevronDown,
+  HelpCircle,
+  Loader2,
+  PauseCircle,
+  Users,
+  XCircle,
+} from "lucide-vue-next";
 import { computed, onUnmounted, ref, watch } from "vue";
 
 const props = defineProps<{
@@ -49,7 +57,11 @@ const shouldAutoCollapse = computed(
     !hasActiveTools.value &&
     hasLiveStream.value,
 );
-const processOpen = ref(props.turn.status !== "COMPLETED" && !shouldAutoCollapse.value);
+const processOpen = ref(
+  props.turn.status !== "COMPLETED" &&
+    props.turn.status !== "AWAITING_CLARIFICATION" &&
+    !shouldAutoCollapse.value,
+);
 const nowTick = ref(Date.now());
 let elapsedTimer: ReturnType<typeof setInterval> | undefined;
 function syncElapsedTimer(status: SessionTurn["status"]) {
@@ -69,7 +81,7 @@ watch(
   () => props.turn.status,
   (next, previous) => {
     syncElapsedTimer(next);
-    if (next === "COMPLETED") processOpen.value = false;
+    if (next === "COMPLETED" || next === "AWAITING_CLARIFICATION") processOpen.value = false;
     else if (next !== previous) processOpen.value = next !== "RUNNING" || !shouldAutoCollapse.value;
   },
 );
@@ -96,6 +108,7 @@ const headerStatusTitle = computed(() => {
     }
     return props.turn.mode === "plan" ? "计划制定中" : "研究进行中";
   }
+  if (props.turn.status === "AWAITING_CLARIFICATION") return "等待您补充澄清";
   if (props.turn.status === "FAILED") return "研究失败";
   if (props.turn.status === "INTERRUPTED") return "研究已中断";
   if (props.turn.status === "PAUSED_QUOTA") return "研究已暂停";
@@ -127,6 +140,10 @@ function handleSpecialistViewEvidence(id: string, specialist: SpecialistActivity
               <Loader2
                 v-if="turn.status === 'RUNNING'"
                 class="h-3.5 w-3.5 shrink-0 animate-spin text-primary"
+              />
+              <HelpCircle
+                v-else-if="turn.status === 'AWAITING_CLARIFICATION'"
+                class="h-3.5 w-3.5 shrink-0 text-primary"
               />
               <CheckCircle2
                 v-else-if="turn.status === 'COMPLETED'"

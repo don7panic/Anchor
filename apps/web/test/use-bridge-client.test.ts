@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import {
+  type ClarificationSet,
   type CreateSessionRequest,
   type DatasourceConfig,
   type EvidenceRecord,
@@ -1500,6 +1501,236 @@ describe("latest navigation wins", () => {
     expect(MockWebSocket.instances).toHaveLength(1);
     await expect(client.loadSession("missing")).rejects.toMatchObject({ status: 404 });
     expect(client.apiError.value).toBe("missing");
+    client.disconnect();
+  });
+
+  it("TC-WEB-01: handles question.asked, AWAITING_CLARIFICATION state, and question.answered events", async () => {
+    const sessionId = "sess_clarify_1";
+    const turnId = "turn_clarify_1";
+    const clarificationSet: ClarificationSet = {
+      turnId,
+      sessionId,
+      questions: [
+        {
+          id: "horizon",
+          prompt: "请选择关注周期",
+          options: [
+            { id: "short", label: "3-6 个月", custom: false },
+            { id: "long", label: "3-5 年", custom: false },
+          ],
+          allowCustom: false,
+        },
+        {
+          id: "focus",
+          prompt: "最关注的核心维度？",
+          options: [
+            { id: "valuation", label: "估值倍数", custom: false },
+            { id: "other", label: "自定义", custom: true },
+          ],
+          allowCustom: true,
+        },
+      ],
+      createdAt: "2026-12-24T10:00:00.000Z",
+      expiresAt: "2026-12-24T10:30:00.000Z",
+    };
+
+    const client = createBridgeClient({
+      fetchImpl: vi.fn(async () => new Response(null, { status: 204 })),
+      WebSocketImpl: MockWebSocket as unknown as WebSocketConstructor,
+    });
+    await client.connect(sessionId);
+    const socket = MockWebSocket.instances[0];
+    socket?.triggerOpen();
+
+    client.turns.value = [
+      {
+        id: turnId,
+        sessionId,
+        turnIndex: 1,
+        prompt: "帮我研究半导体行业",
+        mode: "auto",
+        agentId: "codex",
+        skillId: null,
+        status: "RUNNING",
+        report: null,
+        createdAt: "2026-12-24T10:00:00.000Z",
+        completedAt: null,
+      },
+    ];
+
+    socket?.triggerEvent({
+      seq: 1,
+      sessionId,
+      turnId,
+      timestamp: "2026-12-24T10:00:05.000Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "question.asked",
+      payload: clarificationSet,
+    });
+    socket?.triggerEvent({
+      seq: 2,
+      sessionId,
+      turnId,
+      timestamp: "2026-12-24T10:00:06.000Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "session.state",
+      status: "AWAITING_CLARIFICATION",
+    });
+
+    expect(client.sessionStatus.value).toBe("AWAITING_CLARIFICATION");
+    expect(client.turns.value[0]?.status).toBe("AWAITING_CLARIFICATION");
+    expect(client.turns.value[0]?.completedAt).toBeNull();
+    expect(client.pendingClarification.value).toEqual(clarificationSet);
+    expect(client.turnStreams.value[turnId]?.clarification).toEqual({
+      set: clarificationSet,
+      answers: [],
+      status: "pending",
+    });
+
+    socket?.triggerEvent({
+      seq: 3,
+      sessionId,
+      turnId,
+      timestamp: "2026-12-24T10:01:00.000Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "question.answered",
+      payload: {
+        answerToTurnId: turnId,
+        questionId: "horizon",
+        optionId: "long",
+      },
+    });
+    socket?.triggerEvent({
+      seq: 4,
+      sessionId,
+      turnId,
+      timestamp: "2026-12-24T10:01:01.000Z",
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "question.answered",
+      payload: {
+        answerToTurnId: turnId,
+        questionId: "focus",
+        optionId: "other",
+        customText: "现金流质量",
+      },
+    });
+
+    expect(client.pendingClarification.value).toBeNull();
+    expect(client.turnStreams.value[turnId]?.clarification?.status).toBe("answered");
+    expect(client.turnStreams.value[turnId]?.clarification?.answers).toHaveLength(2);
+    expect(client.turnStreams.value[turnId]?.clarification?.answers[1]?.customText).toBe(
+      "现金流质量",
+    );
+    client.disconnect();
+  });
+
+  it("TC-WEB-02 & TC-WEB-03: restores pendingClarification via loadSession and submits clarification with state sync", async () => {
+    const sessionId = "sess_clarify_2";
+    const turnId = "turn_clarify_2";
+    const pendingSet: ClarificationSet = {
+      turnId,
+      sessionId,
+      questions: [
+        {
+          id: "ticker",
+          prompt: "确认研究标的",
+          options: [
+            { id: "nvda", label: "NVDA", custom: false },
+            { id: "amd", label: "AMD", custom: false },
+          ],
+          allowCustom: false,
+        },
+      ],
+      createdAt: "2026-12-24T10:00:00.000Z",
+      expiresAt: "2026-12-24T10:30:00.000Z",
+    };
+    const awaitingSession: ResearchSession = {
+      id: sessionId,
+      title: "AI 芯片研究",
+      ticker: null,
+      status: "AWAITING_CLARIFICATION",
+      preferredAgent: "codex",
+      createdAt: "2026-12-24T10:00:00.000Z",
+      updatedAt: "2026-12-24T10:00:05.000Z",
+    };
+    const awaitingTurn: SessionTurn = {
+      id: turnId,
+      sessionId,
+      turnIndex: 1,
+      prompt: "研究 AI 芯片龙头",
+      mode: "auto",
+      agentId: "codex",
+      skillId: null,
+      status: "AWAITING_CLARIFICATION",
+      report: null,
+      createdAt: "2026-12-24T10:00:00.000Z",
+      completedAt: null,
+    };
+
+    const submittedBodies: unknown[] = [];
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/auth/session") return new Response(null, { status: 204 });
+      if (url === `/api/sessions/${sessionId}` && init?.method === "GET") {
+        return makeResponse({
+          session: awaitingSession,
+          turns: [awaitingTurn],
+          report: null,
+          evidence: [],
+          events: [],
+          pendingClarification: pendingSet,
+        });
+      }
+      if (
+        url === `/api/sessions/${sessionId}/clarifications/${turnId}/answer` &&
+        init?.method === "POST"
+      ) {
+        submittedBodies.push(JSON.parse(String(init.body)));
+        return makeResponse({
+          set: pendingSet,
+          answer: {
+            answerToTurnId: turnId,
+            questionId: "ticker",
+            optionId: "nvda",
+          },
+          resumed: true,
+          session: { ...awaitingSession, status: "RUNNING" },
+          turn: { ...awaitingTurn, status: "RUNNING" },
+        });
+      }
+      return makeResponse({ message: "Not found" }, 404);
+    });
+
+    const client = createBridgeClient({
+      fetchImpl,
+      WebSocketImpl: MockWebSocket as unknown as WebSocketConstructor,
+    });
+
+    // TC-WEB-02: loadSession restores pendingClarification
+    const detail = await client.loadSession(sessionId);
+    expect(detail?.pendingClarification).toEqual(pendingSet);
+    expect(client.pendingClarification.value).toEqual(pendingSet);
+    expect(client.sessionStatus.value).toBe("AWAITING_CLARIFICATION");
+
+    // TC-WEB-03: submitClarification posts answer and syncs session/turn
+    const resp = await client.submitClarification(sessionId, turnId, {
+      answerToTurnId: turnId,
+      questionId: "ticker",
+      optionId: "nvda",
+    });
+
+    expect(submittedBodies).toEqual([
+      {
+        answerToTurnId: turnId,
+        questionId: "ticker",
+        optionId: "nvda",
+      },
+    ]);
+    expect(resp.resumed).toBe(true);
+    expect(client.pendingClarification.value).toBeNull();
+    expect(client.sessionStatus.value).toBe("RUNNING");
+    expect(client.turns.value[0]?.status).toBe("RUNNING");
+    expect(client.turnStreams.value[turnId]?.clarification?.status).toBe("answered");
     client.disconnect();
   });
 });

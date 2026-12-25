@@ -1,5 +1,7 @@
 // @vitest-environment happy-dom
 import type {
+  ClarificationAnswerRequest,
+  ClarificationSet,
   EvidenceRecord,
   ReportBundle,
   ResearchMode,
@@ -13,8 +15,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { nextTick } from "vue";
 import App from "../src/App.vue";
 import ChatComposer, { type ChatComposerSubmitPayload } from "../src/components/ChatComposer.vue";
+import ClarificationCard from "../src/components/ClarificationCard.vue";
 import ConversationTurn from "../src/components/ConversationTurn.vue";
+import SidebarNav from "../src/components/SidebarNav.vue";
 import SpecialistActivityCard from "../src/components/SpecialistActivityCard.vue";
+import StageTimeline from "../src/components/StageTimeline.vue";
 import {
   type BridgeWebSocket,
   type SpecialistActivityState,
@@ -146,7 +151,7 @@ function makeEvidence(overrides: Partial<EvidenceRecord>): EvidenceRecord {
     kind: "data",
     source: "Longbridge",
     title: "AAPL FY2025 10-K",
-    url: "https://mcp.longbridge.cn/mcp",
+    url: "https://www.longbridge.cn/quote/AAPL.US",
     asOf: "2026-12-19T10:00:00Z",
     summary: "Annual revenue grew to $400B.",
     rawPayload: { revenue: 400_000_000_000 },
@@ -224,12 +229,14 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
     expect(wrapper.find('[data-testid="skill-group-Valuation"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="skill-group-Markets"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="skill-group-Risk"]').exists()).toBe(true);
-    expect(wrapper.findAll('[role="option"]').length).toBe(16);
+    expect(popover.findAll('[role="option"]').length).toBe(16);
 
     // Filter by keyword "dcf" -> matches dcf-valuation
     await textarea.setValue("/dcf");
     await nextTick();
-    const filteredOptions = wrapper.findAll('[role="option"]');
+    const filteredOptions = wrapper
+      .find('[data-testid="skill-slash-popover"]')
+      .findAll('[role="option"]');
     expect(filteredOptions.length).toBe(1);
     expect(wrapper.find('[data-testid="skill-option-dcf-valuation"]').exists()).toBe(true);
 
@@ -248,7 +255,9 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
     // Open via trigger button and select with mouse
     await wrapper.find('[data-testid="skill-slash-trigger"]').trigger("click");
     await nextTick();
-    expect(wrapper.findAll('[role="option"]').length).toBe(16);
+    expect(
+      wrapper.find('[data-testid="skill-slash-popover"]').findAll('[role="option"]').length,
+    ).toBe(16);
     await wrapper.find('[data-testid="skill-option-portfolio-review"]').trigger("mousedown");
     await nextTick();
     expect(wrapper.find('[data-testid="selected-skill-chip"]').text()).toContain(
@@ -261,11 +270,11 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
       .find('[data-testid="research-agent-select"]')
       .trigger("keydown", { key: "ArrowDown" });
     await nextTick();
-    const codex = Array.from(document.querySelectorAll('[role="option"]')).find((option) =>
-      option.textContent?.includes("Codex"),
-    );
+    const codex = wrapper
+      .findAll('[role="option"]')
+      .find((option) => option.text().includes("Codex"));
     expect(codex).toBeDefined();
-    codex?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await codex?.trigger("keydown", { key: "Enter" });
     await vi.waitFor(() => expect(wrapper.props("agentId")).toBe("codex"));
     await nextTick();
 
@@ -295,7 +304,7 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
     ).toBe(true);
     const stopBtn = wrapper.find('[data-testid="cancel-session-btn"]');
     expect(stopBtn.exists()).toBe(true);
-    expect(stopBtn.text()).toContain("停止分析");
+    expect(stopBtn.text()).toContain("停止");
     await stopBtn.trigger("click");
     expect(cancelled).toBe(true);
     expect(wrapper.text()).not.toMatch(/\b(ACP|MCP|stdio|JSON-RPC|Streamable HTTP)\b/i);
@@ -426,7 +435,9 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
       },
     });
     mountedWrappers.push(wrapper);
-    expect(wrapper.get('[data-testid="turn-actual-config"]').text()).toBe("Actual label · Medium");
+    expect(wrapper.get('[data-testid="turn-actual-config"]').text()).toBe(
+      "· Actual label · Medium",
+    );
     expect(wrapper.get('[data-testid="turn-process-toggle"]').text()).not.toContain(
       "已调用 0 次工具",
     );
@@ -598,6 +609,7 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
           updatedAt: "2026-12-19T10:00:02Z",
         },
       ],
+      clarification: null,
       runError: null,
     };
 
@@ -739,7 +751,6 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
           ],
           datasources: {
             yahoo: true,
-            longport: { configured: true, configured: true },
             longport: { configured: false },
           },
         });
@@ -860,7 +871,6 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
           ],
           datasources: {
             yahoo: true,
-            longport: { configured: true, configured: true },
             longport: { configured: false },
           },
         });
@@ -938,7 +948,6 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
             ],
             datasources: {
               yahoo: true,
-              longport: { configured: true, configured: true },
               longport: { configured: false },
             },
           }),
@@ -952,7 +961,6 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
         return new Response(
           JSON.stringify({
             yahoo: { enabled: true },
-            longport: { configured: true, configured: true, masked: "****" },
             longport: { enabled: false, configured: false, masked: "" },
           }),
           { status: 200 },
@@ -1243,5 +1251,409 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
     // Ensure no protocol jargon anywhere in rendered UI
     const allText = `${wrapper.text()} ${document.body.textContent ?? ""}`;
     expect(allText).not.toMatch(/\b(ACP|MCP|stdio|JSON-RPC|Streamable HTTP)\b/i);
+  });
+
+  it("TC-WEB-04: ClarificationCard renders multi-question options, custom validation, XSS sanitization, submit payload, and answered read-only state", async () => {
+    const submitted: ClarificationAnswerRequest[] = [];
+    const set: ClarificationSet = {
+      turnId: "turn_c_1",
+      sessionId: "sess_c_1",
+      questions: [
+        {
+          id: "horizon",
+          prompt: "请选择投资周期 <script>alert('xss')</script>",
+          options: [
+            { id: "short", label: "短期 <img src=x onerror=alert(1)>", custom: false },
+            { id: "long", label: "长期（3-5 年）", custom: false },
+          ],
+          allowCustom: false,
+        },
+        {
+          id: "focus",
+          prompt: "最关注的指标维度？",
+          options: [
+            { id: "pe", label: "市盈率", custom: false },
+            { id: "custom_opt", label: "自定义指标", custom: true },
+          ],
+          allowCustom: false,
+        },
+      ],
+      createdAt: "2026-12-24T10:00:00.000Z",
+      expiresAt: "2026-12-24T10:30:00.000Z",
+    };
+
+    const wrapper = mount(ClarificationCard, {
+      props: {
+        clarification: {
+          set,
+          answers: [],
+          status: "pending",
+        },
+        onSubmit: (payload: ClarificationAnswerRequest) => submitted.push(payload),
+      },
+    });
+    mountedWrappers.push(wrapper);
+
+    // XSS sanitization check: no script/img tags injected in DOM
+    expect(wrapper.find("script").exists()).toBe(false);
+    expect(wrapper.find("img").exists()).toBe(false);
+    expect(wrapper.text()).not.toContain("<script>");
+
+    // Submit button disabled initially
+    const submitBtn = () =>
+      wrapper.find('[data-testid="clarification-submit-btn"]').element as HTMLButtonElement;
+    expect(submitBtn().disabled).toBe(true);
+
+    // Select option on Q1, custom input on Q2 not visible until custom option selected
+    await wrapper.find('[data-testid="clarification-option-horizon-long"]').trigger("click");
+    expect(wrapper.find('[data-testid="clarification-custom-input-focus"]').exists()).toBe(false);
+    expect(submitBtn().disabled).toBe(true);
+
+    // Select custom option on Q2 -> input appears, still disabled until non-empty text
+    await wrapper.find('[data-testid="clarification-option-focus-custom_opt"]').trigger("click");
+    await nextTick();
+    const customInput = wrapper.find('[data-testid="clarification-custom-input-focus"]');
+    expect(customInput.exists()).toBe(true);
+    expect(submitBtn().disabled).toBe(true);
+
+    // Enter custom text -> submit enabled
+    await customInput.setValue("自由现金流折现");
+    await nextTick();
+    expect(submitBtn().disabled).toBe(false);
+
+    await wrapper.find('[data-testid="clarification-submit-btn"]').trigger("click");
+    expect(submitted).toEqual([
+      {
+        answerToTurnId: "turn_c_1",
+        answers: [
+          { questionId: "horizon", optionId: "long" },
+          { questionId: "focus", optionId: "custom_opt", customText: "自由现金流折现" },
+        ],
+      },
+    ]);
+
+    // Transition to answered read-only state
+    await wrapper.setProps({
+      clarification: {
+        set,
+        answers: [
+          { answerToTurnId: "turn_c_1", questionId: "horizon", optionId: "long" },
+          {
+            answerToTurnId: "turn_c_1",
+            questionId: "focus",
+            optionId: "custom_opt",
+            customText: "自由现金流折现",
+          },
+        ],
+        status: "answered",
+      },
+    });
+    await nextTick();
+    expect(wrapper.find('[data-testid="clarification-answered-summary"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="clarification-submit-btn"]').exists()).toBe(false);
+    expect(wrapper.text()).toContain("已补充澄清");
+    expect(wrapper.text()).toContain("长期（3-5 年）");
+    expect(wrapper.text()).toContain("自由现金流折现");
+  });
+
+  it("renders AWAITING_CLARIFICATION labels cleanly in StageTimeline, SidebarNav, and App while disabling followup composer", async () => {
+    const timeline = mount(StageTimeline, {
+      props: {
+        events: [],
+        sessionStatus: "AWAITING_CLARIFICATION",
+      },
+    });
+    mountedWrappers.push(timeline);
+    expect(timeline.find('[data-testid="timeline-status-badge"]').text()).toBe("等待澄清");
+    expect(timeline.find('[data-testid="timeline-error-alert"]').exists()).toBe(false);
+
+    const sidebar = mount(SidebarNav, {
+      props: {
+        sessions: [
+          {
+            id: "sess_wait_1",
+            title: "待澄清研究",
+            ticker: "NVDA",
+            status: "AWAITING_CLARIFICATION",
+            preferredAgent: "codex",
+            createdAt: "2026-12-24T10:00:00Z",
+            updatedAt: "2026-12-24T10:00:05Z",
+          },
+        ],
+        activeSessionId: "sess_wait_1",
+        envStatus: { tone: "ok", label: "引擎就绪" },
+      },
+    });
+    mountedWrappers.push(sidebar);
+    expect(sidebar.find('[data-testid="session-item-sess_wait_1"]').text()).toContain("等待澄清");
+
+    // App integration: pendingClarification renders card, disables bottom composer, submits answer
+    class StubSocket implements BridgeWebSocket {
+      readyState = 1;
+      send(): void {}
+      close(): void {}
+    }
+    const pendingSet: ClarificationSet = {
+      turnId: "turn_wait_1",
+      sessionId: "sess_wait_1",
+      questions: [
+        {
+          id: "scope",
+          prompt: "请选择研究范围",
+          options: [
+            { id: "us", label: "仅美股", custom: false },
+            { id: "global", label: "全球同业", custom: false },
+          ],
+          allowCustom: false,
+        },
+      ],
+      createdAt: "2026-12-24T10:00:00.000Z",
+      expiresAt: "2026-12-24T10:30:00.000Z",
+    };
+    const postedAnswers: unknown[] = [];
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/auth/session") return new Response(null, { status: 204 });
+      const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+      if (url.endsWith("/api/preflight")) {
+        return json({
+          preference: { agentId: "codex" },
+          agents: [{ id: "codex", name: "Codex", command: "codex", available: true }],
+          datasources: { yahoo: true, longport: { configured: false } },
+        });
+      }
+      if (url.endsWith("/api/skills")) return json({ skills: [] });
+      if (url.endsWith("/api/sessions")) return json({ sessions: [] });
+      if (url.endsWith("/api/sessions/sess_wait_1")) {
+        return json({
+          session: {
+            id: "sess_wait_1",
+            title: "待澄清研究",
+            ticker: "NVDA",
+            status: "AWAITING_CLARIFICATION",
+            preferredAgent: "codex",
+            createdAt: "2026-12-24T10:00:00Z",
+            updatedAt: "2026-12-24T10:00:05Z",
+          },
+          turns: [
+            makeTurn({
+              id: "turn_wait_1",
+              sessionId: "sess_wait_1",
+              status: "AWAITING_CLARIFICATION",
+              agentId: "codex",
+            }),
+          ],
+          report: null,
+          evidence: [],
+          events: [],
+          pendingClarification: pendingSet,
+        });
+      }
+      if (url.endsWith("/api/sessions/sess_wait_1/clarifications/turn_wait_1/answer")) {
+        postedAnswers.push(JSON.parse(String(init?.body)));
+        return json({
+          set: pendingSet,
+          answer: { answerToTurnId: "turn_wait_1", questionId: "scope", optionId: "global" },
+          resumed: true,
+          session: {
+            id: "sess_wait_1",
+            title: "待澄清研究",
+            ticker: "NVDA",
+            status: "RUNNING",
+            preferredAgent: "codex",
+            createdAt: "2026-12-24T10:00:00Z",
+            updatedAt: "2026-12-24T10:01:00Z",
+          },
+          turn: makeTurn({
+            id: "turn_wait_1",
+            sessionId: "sess_wait_1",
+            status: "RUNNING",
+            agentId: "codex",
+          }),
+        });
+      }
+      return json({});
+    });
+
+    const client = useBridgeClient({
+      fetchImpl,
+      WebSocketImpl: StubSocket as unknown as WebSocketConstructor,
+      autoReconnect: false,
+    });
+    const app = mount(App);
+    mountedWrappers.push(app);
+    await vi.waitFor(() => expect(client.preflight.value).not.toBeNull());
+    await client.loadSession("sess_wait_1");
+    await nextTick();
+
+    expect(app.find('[data-testid="session-status-badge"]').text()).toContain("等待澄清");
+    expect(app.find('[data-testid="turn-process-toggle"]').text()).toContain("等待您补充澄清");
+    expect(app.find('[data-testid="quota-resume-banner"]').exists()).toBe(false);
+    expect(app.find('[data-testid="clarification-card"]').exists()).toBe(true);
+
+    const followupInput = app.find(
+      '[data-testid="followup-composer-dock"] [data-testid="research-prompt-input"]',
+    );
+    expect((followupInput.element as HTMLTextAreaElement).disabled).toBe(true);
+    expect(followupInput.attributes("placeholder")).toBe("请先回答上方的澄清问题");
+
+    await app.find('[data-testid="clarification-option-scope-global"]').trigger("click");
+    await app.find('[data-testid="clarification-submit-btn"]').trigger("click");
+    await vi.waitFor(() => expect(client.sessionStatus.value).toBe("RUNNING"));
+    expect(postedAnswers).toEqual([
+      {
+        answerToTurnId: "turn_wait_1",
+        questionId: "scope",
+        optionId: "global",
+      },
+    ]);
+  });
+
+  it("does not render a submittable ClarificationCard when a turn transitions from question.asked to INTERRUPTED (including reload events replay)", async () => {
+    const askedSet: ClarificationSet = {
+      turnId: "turn_int_1",
+      sessionId: "sess_int_1",
+      questions: [
+        {
+          id: "scope",
+          prompt: "请选择研究范围",
+          options: [
+            { id: "us", label: "仅美股", custom: false },
+            { id: "global", label: "全球同业", custom: false },
+          ],
+          allowCustom: false,
+        },
+      ],
+      createdAt: "2026-12-24T10:00:00.000Z",
+      expiresAt: "2026-12-24T10:30:00.000Z",
+    };
+
+    // 1. Direct ConversationTurn check: pending stream clarification on an INTERRUPTED turn stays hidden
+    const directTurn = mount(ConversationTurn, {
+      props: {
+        turn: makeTurn({
+          id: "turn_int_1",
+          sessionId: "sess_int_1",
+          status: "INTERRUPTED",
+          agentId: "codex",
+          completedAt: "2026-12-24T10:01:00.000Z",
+        }),
+        stream: {
+          rawTrace: "",
+          thoughtTrace: "",
+          toolCalls: [],
+          deniedTools: [],
+          specialistRuns: [],
+          clarification: {
+            set: askedSet,
+            answers: [],
+            status: "pending",
+          },
+          runError: null,
+        },
+        evidence: [],
+        isLatestTurn: true,
+        canResume: true,
+      },
+    });
+    mountedWrappers.push(directTurn);
+    expect(directTurn.find('[data-testid="clarification-card"]').exists()).toBe(false);
+    expect(directTurn.find('[data-testid="clarification-submit-btn"]').exists()).toBe(false);
+
+    // 2. Reload events replay check: question.asked followed by session.state(INTERRUPTED)
+    class StubSocket implements BridgeWebSocket {
+      readyState = 1;
+      send(): void {}
+      close(): void {}
+    }
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/auth/session") return new Response(null, { status: 204 });
+      const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+      if (url.endsWith("/api/preflight")) {
+        return json({
+          preference: { agentId: "codex" },
+          agents: [{ id: "codex", name: "Codex", command: "codex", available: true }],
+          datasources: { yahoo: true, longport: { configured: false } },
+        });
+      }
+      if (url.endsWith("/api/skills")) return json({ skills: [] });
+      if (url.endsWith("/api/sessions")) return json({ sessions: [] });
+      if (url.endsWith("/api/sessions/sess_int_1")) {
+        return json({
+          session: {
+            id: "sess_int_1",
+            title: "已中断澄清研究",
+            ticker: "NVDA",
+            status: "INTERRUPTED",
+            preferredAgent: "codex",
+            createdAt: "2026-12-24T10:00:00Z",
+            updatedAt: "2026-12-24T10:01:00Z",
+          },
+          turns: [
+            makeTurn({
+              id: "turn_int_1",
+              sessionId: "sess_int_1",
+              status: "INTERRUPTED",
+              agentId: "codex",
+              completedAt: "2026-12-24T10:01:00Z",
+            }),
+          ],
+          report: null,
+          evidence: [],
+          events: [
+            {
+              schemaVersion: 1,
+              seq: 1,
+              type: "session.state",
+              sessionId: "sess_int_1",
+              turnId: "turn_int_1",
+              status: "RUNNING",
+              agentId: "codex",
+              timestamp: "2026-12-24T10:00:01.000Z",
+            },
+            {
+              schemaVersion: 1,
+              seq: 2,
+              type: "question.asked",
+              sessionId: "sess_int_1",
+              turnId: "turn_int_1",
+              payload: askedSet,
+              timestamp: "2026-12-24T10:00:05.000Z",
+            },
+            {
+              schemaVersion: 1,
+              seq: 3,
+              type: "session.state",
+              sessionId: "sess_int_1",
+              turnId: "turn_int_1",
+              status: "INTERRUPTED",
+              agentId: "codex",
+              reason: "研究任务已被用户取消",
+              timestamp: "2026-12-24T10:01:00.000Z",
+            },
+          ],
+          pendingClarification: null,
+        });
+      }
+      return json({});
+    });
+
+    const client = useBridgeClient({
+      fetchImpl,
+      WebSocketImpl: StubSocket as unknown as WebSocketConstructor,
+      autoReconnect: false,
+    });
+    const app = mount(App);
+    mountedWrappers.push(app);
+    await vi.waitFor(() => expect(client.preflight.value).not.toBeNull());
+    await client.loadSession("sess_int_1");
+    await nextTick();
+
+    expect(client.sessionStatus.value).toBe("INTERRUPTED");
+    expect(client.pendingClarification.value).toBeNull();
+    expect(client.turnStreams.value.turn_int_1?.clarification).toBeNull();
+    expect(app.find('[data-testid="clarification-card"]').exists()).toBe(false);
+    expect(app.find('[data-testid="clarification-submit-btn"]').exists()).toBe(false);
   });
 });

@@ -312,7 +312,7 @@ describe("production Longbridge lifecycle", () => {
         await wait;
         return Response.json({ jsonrpc: "2.0", id: msg.id, result: initialized });
       }
-        return new Response(null, { status: 302, headers: { location: "https://evil.invalid/" } });
+      return new Response(null, { status: 302, headers: { location: "https://evil.invalid/" } });
     });
     const first = rest("/api/datasources", "PUT", {
       longport: { transport: "hosted", enabled: true, oauthAccessToken: token },

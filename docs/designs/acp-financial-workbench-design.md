@@ -295,10 +295,12 @@ RP-03F, RP-04B, and RP-04C are complete. Clarification shared contracts, SQLite 
 ### 接口与数据契约规格（Zero-Decision 锁定）
 
 #### 1. SQLite 完整 DDL（`apps/bridge/src/db/schema.ts`，驱动：`better-sqlite3`）
-开启 `PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA user_version = 1;`：
-* `research_sessions`: `id TEXT PRIMARY KEY, title TEXT NOT NULL, ticker TEXT, status TEXT NOT NULL CHECK(status IN ('IDLE','RUNNING','PAUSED_QUOTA','INTERRUPTED','COMPLETED','FAILED')), preferred_agent TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL`
+开启 `PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA user_version = 6;`（支持从 v2–v5 无损迁移并执行 `PRAGMA foreign_key_check`）：
+* `research_sessions`: `id TEXT PRIMARY KEY, title TEXT NOT NULL, ticker TEXT, status TEXT NOT NULL CHECK(status IN ('IDLE','RUNNING','AWAITING_CLARIFICATION','PAUSED_QUOTA','INTERRUPTED','COMPLETED','FAILED')), preferred_agent TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL`
+* `session_turns`: 记录每轮研究状态（含 `AWAITING_CLARIFICATION`）、`approved_plan_turn_id`、`requested_config`、`actual_config` 与 `report_snapshot_id`
+* `clarification_sets`: `id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE, turn_id TEXT NOT NULL, payload_json TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('created','pending','answered','cancelled')), created_at TEXT NOT NULL, expires_at TEXT, answered_at TEXT, answers_json TEXT`（索引：`idx_clarification_sets_session_status (session_id, status)`）
 * `event_log`: `seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL`（索引：`idx_event_log_session_seq (session_id, seq)`）
-* `evidence_records`: `evidence_id TEXT NOT NULL, session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE, kind TEXT NOT NULL CHECK(kind IN ('data','compute','data_gap')), source TEXT NOT NULL, title TEXT NOT NULL, url TEXT, as_of TEXT NOT NULL, summary TEXT NOT NULL, payload_json TEXT NOT NULL, content_hash TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (session_id, evidence_id)`
+* `evidence_records`: `evidence_id TEXT NOT NULL, session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE, kind TEXT NOT NULL CHECK(kind IN ('data','compute','data_gap','agent_report')), source TEXT NOT NULL, title TEXT NOT NULL, url TEXT, as_of TEXT NOT NULL, summary TEXT NOT NULL, payload_json TEXT NOT NULL, content_hash TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (session_id, evidence_id)`
 * `report_snapshots`: `id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE, schema_version INTEGER NOT NULL, bundle_json TEXT NOT NULL, created_at TEXT NOT NULL`
 
 #### 2. HTTP REST & WebSocket 契约（`apps/bridge/src/server/http-ws-server.ts`）
@@ -308,16 +310,20 @@ RP-03F, RP-04B, and RP-04C are complete. Clarification shared contracts, SQLite 
   * 正式 Yahoo 研究取证与搜索/即时行情使用独立 CookieJar 及客户端，后者每个请求独立，避免共享 crumb 初始化 Promise 和取消信号影响其他研究/请求。Web 的 loadSession 仅应用最新导航并连接对应 WS，clearCurrentSession 取消待处理导航、断开 WS、清空当前会话；readSessionDetail 独立读取冻结历史，不切换当前会话。
   * `GET /api/preflight` → `{ agents: [{ id, available, command, authenticatedHint }], datasources: { yahoo: true, secEdgar: { configured, userAgentSet }, longport: { configured } } }`
   * `GET /api/sessions` / `POST /api/sessions`（`{ title?, ticker?, prompt, agentId, skillId }`）→ 创建并启动 `Research Session`
-  * `GET /api/sessions/:id` → 返回会话详情、最新 `ReportBundle` 与全部 `evidence_records` 元数据
+  * `GET /api/sessions/:id` → 先收敛已过期澄清状态，返回会话详情、最新 `ReportBundle`、全部 `evidence_records` 元数据及未过期 `pendingClarification`
+  * `GET /api/sessions/:id/clarifications/:turnId` / `POST /api/sessions/:id/clarifications/:turnId/answer` → 支持单题与 1–3 题批量作答；若目标 turn 处于 `AWAITING_CLARIFICATION`，先预校验引擎可用性再消费澄清并自动续跑同一 turn（注入 `## User Clarification Answers`、禁再次 `ask_user`、保留原 `approvedPlanTurnId` 与 `requestedConfig`）；澄清挂起期间并发 `turns` / `resume` 返回 HTTP `409 Conflict`
   * `POST /api/sessions/:id/resume`（`{ agentId? }`）→ 切换或沿用引擎从 SQLite 证据账本续跑
-  * `POST /api/sessions/:id/cancel` → 终止当前 ACP 进程组
+  * `POST /api/sessions/:id/cancel` → 终止当前 ACP 进程组（或取消 `AWAITING_CLARIFICATION` 会话并收敛为 `INTERRUPTED`）
   * `GET /api/datasources` / `PUT /api/datasources` → 读写 `~/.anchor/credentials.json`（GET 返回脱敏掩码）
 * **WebSocket（`GET /ws`）**：
   * 客户端帧：`{ type: "subscribe", sessionId, lastSeq }`、`{ type: "ping" }`
   * 服务端帧：`{ type: "event", event: WorkbenchEvent }`、`{ type: "pong" }`
 
 #### 3. Bridge MCP 工具清单（`apps/bridge/src/mcp/`，底层 `Server` API）
-* **内置数据源工具**：`yahoo_quote`、`yahoo_price_history`、`yahoo_profile`、`yahoo_estimates`、`yahoo_comps`、`yahoo_ownership`、`sec_company_facts`、`sec_filings`
+* **内置数据源与澄清交互工具**：`yahoo_quote`、`yahoo_price_history`、`yahoo_profile`、`yahoo_estimates`、`yahoo_comps`、`yahoo_ownership`、`markets`、`macro_series`、`ask_user`
+  * **FRED 公共 CSV 宏观源与本地磁盘缓存（`macro_series`）**：在 BLS（`CUSR0000SA0`、`LNS14000000`）与 Treasury（`DGS1`..`DGS30`）之外扩展 13 个免 Key 白名单 FRED 序列（`GDPC1`、`PAYEMS`、`ICSA`、`PCEPILFE`、`CPILFESL`、`T10YIE`、`T5YIE`、`DFF`、`SOFR`、`T10Y2Y`、`BAMLH0A0HYM2`、`BAMLC0A0CM`、`VIXCLS`），固定请求 `https://fred.stlouisfed.org/graph/fredgraph.csv?id=<ID>`、`redirect: "error"`、15 秒超时与 10 MiB 响应体上限；过滤 `"."`/非有限值并按输出窗口记录 `missingPeriods`。本地磁盘 TTL 缓存目录解析为 `ANCHOR_MARKET_DATA_DIR/macro`（缺省 `~/.anchor/market-data/macro`，`NODE_ENV === "test"` 默认禁用），采用 `.tmp` + `rename` 原子写（TTL：daily 6h / weekly 24h / monthly & quarterly 72h），损坏 JSON 降级为实时拉取。
+  * **Yahoo 市场视图扩容（`markets`）与安全投影**：`MARKET_PRESETS` 扩展至 7 组（`major_indices`、`sector_etfs`、`fx_commodity`、`vix_term_structure`、`cross_asset`、`commodities`、`global_indices`）；`vix_term_structure` 按 `^VIX` 与 `^VIX3M` 计算 `termStructure`（`contango`/`backwardation`/`flat`/`unknown` 及 5 点曲线）。`evidence-view.ts` 对 `macro:series` 核验 `seriesId` 对应的 `source`/`frequency`/`unit`、合法 UTC 日期与精确 FRED CSV URL；对 `yahoo:markets` 执行 `yahooMarketsView` 严格白名单投影（限 `user_symbols`/7 组预设/`yahoo_screener:<safe>`、`rows` 上限 50、固定 `https://finance.yahoo.com/markets/` 及 `termStructure` 4 态校验）。
+  * **`ask_user` 澄清交互**：仅主研究且 `allowClarification !== false` 可用（单轮最多 1 次，1–3 题、每题 2–4 选项、支持 `allowCustom`/`option.custom`）；`RunManager` 先原子清理运行态与落库 `AWAITING_CLARIFICATION` 再广播 `question.asked` 与 `session.state`，前端 `ClarificationCard` 支持刷新恢复与提交答案自动续跑。
   * 公司画像固定请求 price、assetProfile、summaryProfile、summaryDetail、defaultKeyStatistics、financialData。分析师预期固定请求 price、financialData、earningsTrend、recommendationTrend、earningsHistory、calendarEvents。仅接受经 price.symbol 核验的同标的数据。预测保留当前/下一季及当前/下一年、最近四个历史季度和四个月评级计数，供应商财期、GAAP/non-GAAP 方法、各模块显式币种、原始比例及单位。目标价期限、日历共识币种及财期和财务快照报告期未提供时明确记录缺口，不从报价日期推算。asOf/collectedAt 为采集时点，observedAt 为未知，quoteMarketTime 单独记录。
   * 研究 MCP 以 15 秒截止和独立 CookieJar 调用 Yahoo Finance。验证值范围、区间顺序、日期、计数及有界长度；有效部分与关联缺口分别落入 SQLite，MCP 返回 coverageGapId 和 coverage.missing，整项失败仅写 data_gap。12KB 预览外可通过 get_evidence 召回。冻结/事件/REST 使用经标的、来源及字段值校验的公开投影，保留数值、币种、日期与枚举，省略自由文本。旧报价工具及证据契约继续有效。
   * 显式零分析师计数清除同组目标价、评级或 EPS/营收共识；零 EPS 覆盖同时清除 EPS 趋势及修正计数。保留已知零覆盖及缺口（完全无有效数据时在 data_gap 中记录）。预测财期按采集日校验合理时效，允许已结束待发布财期。相邻季/年分别须相隔 60–122 / 330–400 天，同一季度与财年可共享截止日；冲突相邻财期均剔除。0q、+1q、0y、+1y 的日期相对采集日分别限于 [-120,110]、[-50,220]、[-180,380]、[150,780] 天。日历日期缺失时保留有效 EPS/营收共识，明确币种、财期、计数和日期缺口。ETF 的 defaultKeyStatistics.totalAssets/yield 保留原单位口径（yield 为 fraction，资产币种及报告期未知），不因其他模块缺失而丢弃。

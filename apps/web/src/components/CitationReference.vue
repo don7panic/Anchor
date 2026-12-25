@@ -12,9 +12,6 @@ const SOURCE_LABELS: Record<string, string> = {
   "longport:statements": "Longbridge 财务报表",
   "longport:filings": "Longbridge 监管公告",
   longport: "Longbridge 数据源",
-  "sec:company_facts": "SEC 官方财报",
-  "sec:statements": "SEC 官方财报",
-  "sec:filings": "SEC 监管公告",
   "quant:calc": "量化指标计算",
   "quant:wacc": "WACC 资本成本模型",
   "quant:dcf": "DCF 现金流估值模型",
@@ -56,8 +53,6 @@ const TOOL_LABELS: Record<string, string> = {
   yahoo_find_instrument: "Yahoo 证券检索",
   yahoo_news: "Yahoo 财经新闻",
   yahoo_corporate_actions: "Yahoo 公司行动",
-  sec_statements: "SEC 官方财报",
-  sec_filings: "SEC 监管公告",
 };
 
 const YAHOO_TITLE_LABELS: Record<string, string> = {
@@ -82,9 +77,6 @@ export function localizeSourceName(source: string): string {
   }
   if (clean.startsWith("yahoo:") || clean.startsWith("yahoo_")) {
     return "Yahoo Finance";
-  }
-  if (clean.startsWith("sec:") || clean.startsWith("sec_")) {
-    return "SEC 官方财报";
   }
   if (clean.startsWith("quant:") || clean.startsWith("quant_")) {
     return "量化计算模型";

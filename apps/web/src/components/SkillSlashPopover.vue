@@ -27,7 +27,12 @@ const FALLBACK_SKILLS: readonly SkillSummary[] = [
     group: "Companies",
     description:
       "A quick picture of one stock: what the company is, its price and recent move, valuation snapshot, core financial facts, and cited takeaways.",
-    recommendedTools: ["yahoo_quote", "yahoo_price_history", "longport_financial_report_key_metrics", "quant_risk"],
+    recommendedTools: [
+      "yahoo_quote",
+      "yahoo_price_history",
+      "longport_financial_report_key_metrics",
+      "quant_risk",
+    ],
   },
   {
     id: "earnings-preview",
@@ -35,7 +40,12 @@ const FALLBACK_SKILLS: readonly SkillSummary[] = [
     group: "Companies",
     description:
       "Pre-earnings checklist for an upcoming report: recent quarterly financial trajectory, price/volatility setup into the print, and key operational metrics to watch.",
-    recommendedTools: ["longport_financial_report_key_metrics", "longport_filings", "yahoo_quote", "quant_calc"],
+    recommendedTools: [
+      "longport_financial_report_key_metrics",
+      "longport_filings",
+      "yahoo_quote",
+      "quant_calc",
+    ],
   },
   {
     id: "earnings-review",
@@ -43,7 +53,12 @@ const FALLBACK_SKILLS: readonly SkillSummary[] = [
     group: "Companies",
     description:
       "Post-earnings analysis of a company's latest filed quarter: year-over-year revenue, margins, EPS, cash flow, and filing context.",
-    recommendedTools: ["longport_financial_report_key_metrics", "longport_filings", "yahoo_quote", "quant_calc"],
+    recommendedTools: [
+      "longport_financial_report_key_metrics",
+      "longport_filings",
+      "yahoo_quote",
+      "quant_calc",
+    ],
   },
   {
     id: "filing-review",
@@ -59,7 +74,12 @@ const FALLBACK_SKILLS: readonly SkillSummary[] = [
     group: "Companies",
     description:
       "Comprehensive multi-discipline company analysis combining Equity, Quant, Macro, and Risk specialists into a unified, cited research report.",
-    recommendedTools: ["yahoo_quote", "longport_financial_report_key_metrics", "quant_dcf", "run_agent"],
+    recommendedTools: [
+      "yahoo_quote",
+      "longport_financial_report_key_metrics",
+      "quant_dcf",
+      "run_agent",
+    ],
   },
   {
     id: "dcf-valuation",
@@ -67,7 +87,12 @@ const FALLBACK_SKILLS: readonly SkillSummary[] = [
     group: "Valuation",
     description:
       "Intrinsic value model using discounted cash flows (DCF) and CAPM WACC, with explicit assumptions, market-implied expectations, and a sensitivity grid.",
-    recommendedTools: ["longport_financial_report_key_metrics", "yahoo_quote", "quant_dcf", "quant_calc"],
+    recommendedTools: [
+      "longport_financial_report_key_metrics",
+      "yahoo_quote",
+      "quant_dcf",
+      "quant_calc",
+    ],
   },
   {
     id: "relative-valuation",
@@ -75,7 +100,12 @@ const FALLBACK_SKILLS: readonly SkillSummary[] = [
     group: "Valuation",
     description:
       "Peer multiples comparison (P/E, forward P/E, price-to-sales, price-to-book, operating margins) and peer-median implied valuation.",
-    recommendedTools: ["yahoo_quote", "longport_financial_report_key_metrics", "quant_screen", "quant_calc"],
+    recommendedTools: [
+      "yahoo_quote",
+      "longport_financial_report_key_metrics",
+      "quant_screen",
+      "quant_calc",
+    ],
   },
   {
     id: "scenario-analysis",
@@ -83,7 +113,12 @@ const FALLBACK_SKILLS: readonly SkillSummary[] = [
     group: "Valuation",
     description:
       "Bull, base, and bear case modeling with distinct fundamental drivers, implied valuation or price range, skew assessment, and observable signposts.",
-    recommendedTools: ["longport_financial_report_key_metrics", "yahoo_quote", "quant_dcf", "quant_calc"],
+    recommendedTools: [
+      "longport_financial_report_key_metrics",
+      "yahoo_quote",
+      "quant_dcf",
+      "quant_calc",
+    ],
   },
   {
     id: "macro-outlook",
@@ -144,7 +179,11 @@ const FALLBACK_SKILLS: readonly SkillSummary[] = [
     group: "Risk",
     description:
       "Comprehensive downside risk assessment for a single instrument: volatility, deepest drawdown, 1-day VaR/ES, beta, balance-sheet leverage, and filing/event risks.",
-    recommendedTools: ["yahoo_price_history", "longport_financial_report_key_metrics", "quant_risk"],
+    recommendedTools: [
+      "yahoo_price_history",
+      "longport_financial_report_key_metrics",
+      "quant_risk",
+    ],
   },
   {
     id: "thesis-review",
@@ -173,7 +212,8 @@ const SKILL_ZH: Record<string, { name: string; description: string }> = {
   },
   "filing-review": {
     name: "官方财报深读",
-    description: "深度拆解 company announcements and financial reports 公告，核查关键财务变化、负债结构与风险披露。",
+    description:
+      "深度拆解 company announcements and financial reports 公告，核查关键财务变化、负债结构与风险披露。",
   },
   "full-analysis": {
     name: "多专家全面深度研究",

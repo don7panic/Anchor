@@ -1,6 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
 import type { ClarificationSet } from "@anchor/shared";
+import { describe, expect, it, vi } from "vitest";
 import { AnchorRepository } from "../src/db/repository.js";
+import { ALL_MACRO_SERIES_IDS, MARKET_PRESET_NAMES } from "../src/mcp/providers/market-macro.js";
 import { AnchorMcpHttpServer } from "../src/mcp/server.js";
 
 async function rpc(server: AnchorMcpHttpServer, runId: string, method: string, params: object) {
@@ -10,10 +11,18 @@ async function rpc(server: AnchorMcpHttpServer, runId: string, method: string, p
     headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
     body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
   });
-  const body = (await response.json()) as { result?: { content?: Array<{ text?: string }>; isError?: boolean }; error?: unknown };
+  const body = (await response.json()) as {
+    result?: { content?: Array<{ text?: string }>; isError?: boolean };
+    error?: unknown;
+  };
   const result = body.result ?? {};
   const text = result.content?.[0]?.text;
-  return { status: response.status, result, error: body.error, payload: text ? JSON.parse(text) as Record<string, unknown> : undefined };
+  return {
+    status: response.status,
+    result,
+    error: body.error,
+    payload: text ? (JSON.parse(text) as Record<string, unknown>) : undefined,
+  };
 }
 
 async function toolNames(server: AnchorMcpHttpServer, runId: string): Promise<string[]> {
@@ -23,10 +32,20 @@ async function toolNames(server: AnchorMcpHttpServer, runId: string): Promise<st
 }
 
 function question() {
-  return { id: "scope", prompt: "Choose scope", options: [{ id: "us", label: "US" }, { id: "hk", label: "HK" }] };
+  return {
+    id: "scope",
+    prompt: "Choose scope",
+    options: [
+      { id: "us", label: "US" },
+      { id: "hk", label: "HK" },
+    ],
+  };
 }
 
-function createServer(repository: AnchorRepository, onClarificationAsked?: (set: ClarificationSet) => void | Promise<void>) {
+function createServer(
+  repository: AnchorRepository,
+  onClarificationAsked?: (set: ClarificationSet) => void | Promise<void>,
+) {
   return new AnchorMcpHttpServer({
     repository,
     now: () => "2026-12-21T20:00:00.000Z",
@@ -43,32 +62,64 @@ describe("ask_user MCP tool", () => {
     await server.listen();
     try {
       const mainRun = server.registerRun(sessionId, { turnId: "turn-1" });
-      const specialistRun = server.registerRun(sessionId, { turnId: "turn-2", specialistRole: "equity" });
-      const terminalRun = server.registerRun(sessionId, { turnId: "turn-3", terminalNoTools: true });
+      const specialistRun = server.registerRun(sessionId, {
+        turnId: "turn-2",
+        specialistRole: "equity",
+      });
+      const terminalRun = server.registerRun(sessionId, {
+        turnId: "turn-3",
+        terminalNoTools: true,
+      });
       const catalogRun = server.registerRun(sessionId, { catalogOnly: true });
       expect(await toolNames(server, mainRun)).toContain("ask_user");
       expect(await toolNames(server, specialistRun)).not.toContain("ask_user");
       expect(await toolNames(server, terminalRun)).not.toContain("ask_user");
       expect(await toolNames(server, catalogRun)).not.toContain("ask_user");
 
-      const success = await rpc(server, mainRun, "tools/call", { name: "ask_user", arguments: { questions: [question()] } });
+      const success = await rpc(server, mainRun, "tools/call", {
+        name: "ask_user",
+        arguments: { questions: [question()] },
+      });
       expect(success.result.isError).toBeUndefined();
-      expect(success.payload).toEqual({ status: "CLARIFICATION_REQUIRED", turnId: "turn-1", questionCount: 1 });
+      expect(success.payload).toEqual({
+        status: "CLARIFICATION_REQUIRED",
+        turnId: "turn-1",
+        questionCount: 1,
+      });
       expect(observed).toHaveLength(1);
-      expect(observed[0]).toMatchObject({ sessionId, turnId: "turn-1", createdAt: "2026-12-21T20:00:00.000Z", expiresAt: "2026-12-21T20:30:00.000Z" });
-      expect(repository.getClarificationSet(sessionId, "turn-1")?.questions).toMatchObject([question()]);
+      expect(observed[0]).toMatchObject({
+        sessionId,
+        turnId: "turn-1",
+        createdAt: "2026-12-21T20:00:00.000Z",
+        expiresAt: "2026-12-21T20:30:00.000Z",
+      });
+      expect(repository.getClarificationSet(sessionId, "turn-1")?.questions).toMatchObject([
+        question(),
+      ]);
 
-      const duplicate = await rpc(server, mainRun, "tools/call", { name: "ask_user", arguments: { questions: [question()] } });
+      const duplicate = await rpc(server, mainRun, "tools/call", {
+        name: "ask_user",
+        arguments: { questions: [question()] },
+      });
       expect(duplicate.result.isError).toBe(true);
       expect(duplicate.payload?.code).toBe("CLARIFICATION_ALREADY_ASKED");
 
-      const specialist = await rpc(server, specialistRun, "tools/call", { name: "ask_user", arguments: { questions: [question()] } });
+      const specialist = await rpc(server, specialistRun, "tools/call", {
+        name: "ask_user",
+        arguments: { questions: [question()] },
+      });
       expect(specialist.result.isError).toBe(true);
       expect(specialist.payload?.code).toBe("TOOL_NOT_ALLOWED");
-      const terminal = await rpc(server, terminalRun, "tools/call", { name: "ask_user", arguments: { questions: [question()] } });
+      const terminal = await rpc(server, terminalRun, "tools/call", {
+        name: "ask_user",
+        arguments: { questions: [question()] },
+      });
       expect(terminal.result.isError).toBe(true);
       expect(terminal.payload?.code).toBe("TOOL_NOT_ALLOWED");
-      const catalog = await rpc(server, catalogRun, "tools/call", { name: "ask_user", arguments: { questions: [question()] } });
+      const catalog = await rpc(server, catalogRun, "tools/call", {
+        name: "ask_user",
+        arguments: { questions: [question()] },
+      });
       expect(catalog.result.isError).toBe(true);
       expect(catalog.payload?.code).toBe("TOOL_NOT_ALLOWED");
     } finally {
@@ -85,21 +136,271 @@ describe("ask_user MCP tool", () => {
     await server.listen();
     try {
       const run = server.registerRun(sessionId, { turnId: "turn-1" });
-      const invalid = await rpc(server, run, "tools/call", { name: "ask_user", arguments: { questions: [{ id: "scope", prompt: "x", options: [{ id: "only", label: "Only" }] }] } });
+      const invalid = await rpc(server, run, "tools/call", {
+        name: "ask_user",
+        arguments: {
+          questions: [{ id: "scope", prompt: "x", options: [{ id: "only", label: "Only" }] }],
+        },
+      });
       expect(invalid.result.isError).toBe(true);
       expect(invalid.payload?.code).toBe("INVALID_ARGUMENTS");
       expect(repository.getClarificationSet(sessionId, "turn-1")).toBeNull();
 
-      const failed = await rpc(server, run, "tools/call", { name: "ask_user", arguments: { questions: [question()] } });
+      const failed = await rpc(server, run, "tools/call", {
+        name: "ask_user",
+        arguments: { questions: [question()] },
+      });
       expect(failed.result.isError).toBe(true);
       expect(failed.payload?.code).toBe("CLARIFICATION_PERSISTENCE_FAILED");
       expect(callback).toHaveBeenCalledTimes(1);
       expect(repository.getClarificationSet(sessionId, "turn-1")).not.toBeNull();
 
       callback.mockResolvedValue(undefined);
-      const retry = await rpc(server, run, "tools/call", { name: "ask_user", arguments: { questions: [question()] } });
+      const retry = await rpc(server, run, "tools/call", {
+        name: "ask_user",
+        arguments: { questions: [question()] },
+      });
       expect(retry.result.isError).toBeUndefined();
       expect(retry.payload?.status).toBe("CLARIFICATION_REQUIRED");
+    } finally {
+      await server.close();
+      repository.close();
+    }
+  });
+
+  it("hides and rejects ask_user when allowClarification is false", async () => {
+    const repository = new AnchorRepository(":memory:");
+    const sessionId = repository.createSession({ title: "Resume", preferredAgent: "codex" }).id;
+    const server = createServer(repository);
+    await server.listen();
+    try {
+      const resumedRun = server.registerRun(sessionId, {
+        turnId: "turn-resumed",
+        allowClarification: false,
+      });
+      expect(await toolNames(server, resumedRun)).not.toContain("ask_user");
+
+      const denied = await rpc(server, resumedRun, "tools/call", {
+        name: "ask_user",
+        arguments: { questions: [question()] },
+      });
+      expect(denied.result.isError).toBe(true);
+      expect(denied.payload?.code).toBe("TOOL_NOT_ALLOWED");
+    } finally {
+      await server.close();
+      repository.close();
+    }
+  });
+});
+
+describe("TC-DATE-01..02 & MCP FRED/Yahoo catalog sync", () => {
+  it("TC-DATE-01 & TC-DATE-02: screen accepts valid ISO dates and rejects malformed or invalid Gregorian dates", async () => {
+    const repository = new AnchorRepository(":memory:");
+    const sessionId = repository.createSession({ title: "Screen", preferredAgent: "codex" }).id;
+    const stmtEvidence = repository.recordEvidence({
+      sessionId,
+      kind: "data",
+      source: "longport:statements",
+      title: "AAPL Annual Statements",
+      asOf: "2026-12-21T20:00:00.000Z",
+      summary: "AAPL annual revenue",
+      rawPayload: {
+        cik: "0000320193",
+        ticker: "AAPL",
+        periodType: "annual",
+        periods: [
+          {
+            start: "2025-01-01",
+            end: "2025-12-31",
+            fiscalPeriod: "FY",
+            currency: "USD",
+            metrics: {
+              revenue: {
+                value: 400_000_000_000,
+                unit: "USD",
+                sources: [{ accession: "0000320193-26-000001" }],
+              },
+            },
+          },
+          {
+            start: "2024-01-01",
+            end: "2024-12-31",
+            fiscalPeriod: "FY",
+            currency: "USD",
+            metrics: {
+              revenue: {
+                value: 380_000_000_000,
+                unit: "USD",
+                sources: [{ accession: "0000320193-25-000001" }],
+              },
+            },
+          },
+        ],
+      },
+    });
+    const server = createServer(repository);
+    await server.listen();
+    try {
+      const runId = server.registerRun(sessionId, { turnId: "turn-screen" });
+
+      // TC-DATE-01: valid periodEnd and priorPeriodEnd enter screening logic cleanly
+      const valid = await rpc(server, runId, "tools/call", {
+        name: "screen",
+        arguments: {
+          evidenceIds: [stmtEvidence.evidenceId],
+          metric: "revenue",
+          periodEnd: "2025-12-31",
+          priorPeriodEnd: "2024-12-31",
+        },
+      });
+      expect(valid.result.isError).toBeUndefined();
+      expect(valid.payload?.evidenceId).toMatch(/^ev_[0-9a-f]{8}$/);
+
+      // TC-DATE-02: malformed or impossible Gregorian dates are rejected
+      for (const badDate of ["2025/12/31", "2025-1-1", "2025-02-30", "2025-13-01"]) {
+        const invalid = await rpc(server, runId, "tools/call", {
+          name: "screen",
+          arguments: {
+            evidenceIds: [stmtEvidence.evidenceId],
+            metric: "revenue",
+            periodEnd: badDate,
+          },
+        });
+        expect(invalid.result.isError).toBe(true);
+        expect(invalid.payload?.code).toBe("INVALID_ARGUMENTS");
+      }
+    } finally {
+      await server.close();
+      repository.close();
+    }
+  });
+
+  it("exposes synced ALL_MACRO_SERIES_IDS and MARKET_PRESET_NAMES in tools/list and validates FRED/preset calls", async () => {
+    const repository = new AnchorRepository(":memory:");
+    const sessionId = repository.createSession({ title: "MacroSync", preferredAgent: "codex" }).id;
+    const macroProvider = vi.fn().mockResolvedValue({
+      seriesId: "T10Y2Y",
+      title: "10-Year Minus 2-Year Treasury Spread",
+      source: "FRED",
+      frequency: "daily",
+      unit: "percent",
+      periods: [
+        {
+          period: "2026-12-23",
+          date: "2026-12-23",
+          value: 0.35,
+          observationAt: "2026-12-23T00:00:00.000Z",
+          releaseAt: null,
+        },
+      ],
+      coverage: { requested: 60, returned: 1, missingPeriods: [], releaseTimeKnown: false },
+      sourceUrl: "https://fred.stlouisfed.org/graph/fredgraph.csv?id=T10Y2Y",
+      asOf: "2026-12-24T00:00:00.000Z",
+    });
+    const marketProvider = vi.fn().mockResolvedValue({
+      view: "preset",
+      sampleScope: {
+        kind: "vix_term_structure",
+        requested: ["^VIX9D", "^VIX", "^VIX3M", "^VIX6M", "^VIX1Y"],
+        returned: 2,
+        limit: 25,
+      },
+      observedAt: "2026-12-24T00:00:00.000Z",
+      rows: [
+        {
+          symbol: "^VIX",
+          price: 15,
+          currency: "USD",
+          changePercent: -1.2,
+          marketCap: null,
+          observedAt: "2026-12-24T00:00:00.000Z",
+        },
+        {
+          symbol: "^VIX3M",
+          price: 18,
+          currency: "USD",
+          changePercent: -0.5,
+          marketCap: null,
+          observedAt: "2026-12-24T00:00:00.000Z",
+        },
+      ],
+      coverage: {
+        fields: ["symbol", "price", "currency", "changePercent", "observedAt"],
+        missingSymbols: [],
+        complete: false,
+      },
+      sourceUrl: "https://finance.yahoo.com/markets/",
+      asOf: "2026-12-24T00:00:00.000Z",
+      termStructure: {
+        regime: "contango",
+        frontSymbol: "^VIX",
+        backSymbol: "^VIX3M",
+        frontValue: 15,
+        backValue: 18,
+        spread: 3,
+        slopePct: 20,
+        points: [
+          { symbol: "^VIX9D", tenorDays: 9, value: null },
+          { symbol: "^VIX", tenorDays: 30, value: 15 },
+          { symbol: "^VIX3M", tenorDays: 90, value: 18 },
+          { symbol: "^VIX6M", tenorDays: 180, value: null },
+          { symbol: "^VIX1Y", tenorDays: 365, value: null },
+        ],
+      },
+    });
+    const server = new AnchorMcpHttpServer({
+      repository,
+      now: () => "2026-12-24T00:00:00.000Z",
+      providers: {
+        macroSeries: macroProvider,
+        marketView: marketProvider,
+      },
+    });
+    await server.listen();
+    try {
+      const runId = server.registerRun(sessionId, { turnId: "turn-sync" });
+      const listed = await rpc(server, runId, "tools/list", {});
+      const tools = (
+        listed.result as {
+          tools?: Array<{
+            name?: string;
+            inputSchema?: { properties?: Record<string, { enum?: string[] }> };
+          }>;
+        }
+      ).tools;
+
+      const macroTool = tools?.find((t) => t.name === "macro_series");
+      expect(macroTool?.inputSchema?.properties?.seriesId?.enum).toEqual([...ALL_MACRO_SERIES_IDS]);
+
+      const marketsTool = tools?.find((t) => t.name === "markets");
+      expect(marketsTool?.inputSchema?.properties?.preset?.enum).toEqual([...MARKET_PRESET_NAMES]);
+
+      // Valid FRED series call
+      const fredCall = await rpc(server, runId, "tools/call", {
+        name: "macro_series",
+        arguments: { seriesId: "T10Y2Y" },
+      });
+      expect(fredCall.result.isError).toBeUndefined();
+      expect(macroProvider).toHaveBeenCalledTimes(1);
+
+      // Non-whitelisted seriesId is rejected without calling provider
+      const badFred = await rpc(server, runId, "tools/call", {
+        name: "macro_series",
+        arguments: { seriesId: "../etc/passwd" },
+      });
+      expect(badFred.result.isError).toBe(true);
+      expect(badFred.payload?.code).toBe("INVALID_ARGUMENTS");
+      expect(macroProvider).toHaveBeenCalledTimes(1);
+
+      // New Yahoo market preset call
+      const vixCall = await rpc(server, runId, "tools/call", {
+        name: "markets",
+        arguments: { preset: "vix_term_structure" },
+      });
+      expect(vixCall.result.isError).toBeUndefined();
+      expect(marketProvider).toHaveBeenCalledWith(
+        expect.objectContaining({ preset: "vix_term_structure" }),
+      );
     } finally {
       await server.close();
       repository.close();

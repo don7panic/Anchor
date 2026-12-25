@@ -36,7 +36,6 @@ const availableAgentCount = computed(
     0,
 );
 
-
 function handleClose(): void {
   emit("update:open", false);
   emit("continueToWorkbench");

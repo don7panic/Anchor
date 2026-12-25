@@ -486,7 +486,7 @@ defineExpose({
         :rows="compact ? 1 : popoverPlacement === 'top' ? 2 : 3"
         :disabled="disabled"
         :placeholder="placeholder"
-        class="max-h-[180px] w-full resize-none overflow-y-auto rounded-t-2xl border-0 bg-transparent px-4 text-[15px] leading-relaxed text-foreground placeholder:text-muted-foreground/65 focus:outline-none disabled:opacity-60"
+        class="max-h-[180px] w-full resize-none overflow-y-auto rounded-t-2xl border-0 bg-transparent px-4 text-[15px] leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none disabled:opacity-60"
         :class="compact ? 'min-h-[42px] pb-1.5 pt-3' : 'min-h-[88px] pb-2 pt-3.5'"
         @input="handleTextareaInput"
         @keydown="handleKeydown"

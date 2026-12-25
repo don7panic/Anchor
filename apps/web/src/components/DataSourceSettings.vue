@@ -64,7 +64,6 @@ function handleSubmit(): void {
 
   const payload: UpdateDatasourcesRequest = {};
 
-
   const hasLongportCredentials =
     trimmedAppKey.length > 0 ||
     trimmedAppSecret.length > 0 ||

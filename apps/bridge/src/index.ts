@@ -10,8 +10,8 @@ import {
 import type { AcpSessionRunnerOptions } from "./acp/session-runner.js";
 import { CredentialsStore } from "./config/credentials.js";
 import { AnchorRepository } from "./db/repository.js";
-import { LongportLifecycle } from "./mcp/longport-lifecycle.js";
 import { LongbridgeOAuth } from "./mcp/longbridge-oauth.js";
+import { LongportLifecycle } from "./mcp/longport-lifecycle.js";
 import type { PassthroughMcpProxy } from "./mcp/passthrough-proxy.js";
 import {
   AnchorMcpHttpServer,
@@ -129,6 +129,9 @@ export async function startAnchorBridge(
     },
     onDataSourceError: (event) => {
       refs.runManager?.handleDataSourceError(event);
+    },
+    onClarificationAsked: (set) => {
+      refs.runManager?.handleClarificationAsked(set);
     },
   };
   const mcpServer = new AnchorMcpHttpServer(mcpOptions);

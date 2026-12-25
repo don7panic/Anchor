@@ -232,10 +232,37 @@ describe("config/mcp-presets", () => {
     "market_temperature",
     "trading_session",
     "trading_days",
+    "filings",
+    "filing_detail",
+    "news",
+    "news_detail",
+    "company_profile",
+    "financial_report",
+    "financial_report_latest",
+    "financial_report_key_metrics",
+    "valuations",
+    "dividends",
+    "fund_holdings",
+    "shareholders",
+    "executives",
+    "corp_action",
+    "earnings_calendar",
+    "dividend_calendar",
+    "ipo_calendar",
+    "split_calendar",
+    "macro_calendar",
+    "analyst_rating",
+    "index_components",
+    "market_status",
+    "trading_stats",
+    "news_search",
+    "stock_positions",
+    "fund_positions",
+    "account_balance",
   ] as const;
 
   it("locks the Longbridge read-only allowlist and allows all of them", () => {
-    expect(LONGPORT_READONLY_ALLOWLIST.slice(0, expectedAllowlist.length)).toEqual(expectedAllowlist);
+    expect(LONGPORT_READONLY_ALLOWLIST).toEqual(expectedAllowlist);
 
     for (const tool of expectedAllowlist) {
       expect(isLongportToolAllowed(tool)).toBe(true);
@@ -251,7 +278,7 @@ describe("config/mcp-presets", () => {
       "place_order",
       "modify_order",
       "transfer_funds",
-      "account_balance",
+      "margin_transfer",
       "longport_submit_order",
       "longport_quote",
       "",

@@ -939,4 +939,697 @@ describe("SQLite schema & AnchorRepository (TC-DB-01..04)", () => {
       repo.close();
     }
   });
+
+  it("TC-CLR-DB-01: migrates v2/v3/v4/v5 databases to v6 losslessly with zero foreign key violations", () => {
+    for (const legacyVersion of [2, 3, 4, 5] as const) {
+      const dbPath = createTempDbPath(`v${legacyVersion}-to-v6.db`);
+      mkdirSync(dirname(dbPath), { recursive: true });
+
+      const legacyDb = new Database(dbPath);
+      try {
+        legacyDb.pragma("journal_mode = WAL");
+        legacyDb.pragma("busy_timeout = 5000");
+        legacyDb.pragma("foreign_keys = ON");
+        legacyDb.exec(`
+          CREATE TABLE research_sessions (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            ticker TEXT,
+            status TEXT NOT NULL CHECK(status IN ('IDLE','RUNNING','PAUSED_QUOTA','INTERRUPTED','COMPLETED','FAILED')),
+            preferred_agent TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          );
+
+          CREATE TABLE event_log (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE,
+            event_type TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+          );
+
+          CREATE TABLE evidence_records (
+            evidence_id TEXT NOT NULL,
+            session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL CHECK(kind IN ('data','compute','data_gap','agent_report')),
+            source TEXT NOT NULL,
+            title TEXT NOT NULL,
+            url TEXT,
+            as_of TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (session_id, evidence_id)
+          );
+
+          CREATE TABLE report_snapshots (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE,
+            schema_version INTEGER NOT NULL,
+            bundle_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+          );
+
+          CREATE TABLE session_turns (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE,
+            turn_index INTEGER NOT NULL,
+            prompt TEXT NOT NULL,
+            mode TEXT NOT NULL CHECK(mode IN ('auto','plan')),
+            agent_id TEXT NOT NULL,
+            skill_id TEXT,
+            ${legacyVersion >= 5 ? "approved_plan_turn_id TEXT REFERENCES session_turns(id) ON DELETE SET NULL," : ""}
+            ${legacyVersion >= 5 ? "requested_config TEXT," : ""}
+            ${legacyVersion >= 5 ? "actual_config TEXT," : ""}
+            status TEXT NOT NULL CHECK(status IN ('RUNNING','COMPLETED','PAUSED_QUOTA','INTERRUPTED','FAILED')),
+            report_snapshot_id TEXT REFERENCES report_snapshots(id) ON DELETE SET NULL,
+            created_at TEXT NOT NULL,
+            completed_at TEXT,
+            UNIQUE(session_id, turn_index)
+          );
+        `);
+
+        if (legacyVersion >= 4) {
+          legacyDb.exec(`
+            CREATE TABLE clarification_sets (
+              id TEXT PRIMARY KEY,
+              session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE,
+              turn_id TEXT NOT NULL,
+              payload_json TEXT NOT NULL,
+              status TEXT NOT NULL CHECK(status IN ('created','pending','answered')),
+              created_at TEXT NOT NULL,
+              expires_at TEXT,
+              answered_at TEXT
+            );
+          `);
+        }
+
+        legacyDb.pragma(`user_version = ${legacyVersion}`);
+
+        legacyDb
+          .prepare(
+            `INSERT INTO research_sessions (id, title, ticker, status, preferred_agent, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            "sess-1",
+            `Legacy v${legacyVersion}`,
+            "AAPL",
+            "COMPLETED",
+            "codex",
+            "2026-12-18T10:00:00Z",
+            "2026-12-18T10:05:00Z",
+          );
+
+        if (legacyVersion >= 5) {
+          legacyDb
+            .prepare(
+              `INSERT INTO session_turns (
+                id, session_id, turn_index, prompt, mode, agent_id, skill_id,
+                approved_plan_turn_id, requested_config, actual_config, status,
+                report_snapshot_id, created_at, completed_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+            )
+            .run(
+              "turn-plan",
+              "sess-1",
+              1,
+              "Plan research",
+              "plan",
+              "codex",
+              null,
+              null,
+              JSON.stringify({ modelId: "m1", effortId: "medium" }),
+              JSON.stringify({ modelId: "m1", effortId: "medium" }),
+              "COMPLETED",
+              "2026-12-18T10:00:00Z",
+              "2026-12-18T10:01:00Z",
+            );
+          legacyDb
+            .prepare(
+              `INSERT INTO session_turns (
+                id, session_id, turn_index, prompt, mode, agent_id, skill_id,
+                approved_plan_turn_id, requested_config, actual_config, status,
+                report_snapshot_id, created_at, completed_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+            )
+            .run(
+              "turn-exec",
+              "sess-1",
+              2,
+              "Execute plan",
+              "auto",
+              "codex",
+              null,
+              "turn-plan",
+              null,
+              null,
+              "COMPLETED",
+              "2026-12-18T10:02:00Z",
+              "2026-12-18T10:05:00Z",
+            );
+        } else {
+          legacyDb
+            .prepare(
+              `INSERT INTO session_turns (
+                id, session_id, turn_index, prompt, mode, agent_id, skill_id,
+                status, report_snapshot_id, created_at, completed_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+            )
+            .run(
+              "turn-plan",
+              "sess-1",
+              1,
+              "Plan research",
+              "plan",
+              "codex",
+              null,
+              "COMPLETED",
+              "2026-12-18T10:00:00Z",
+              "2026-12-18T10:01:00Z",
+            );
+        }
+
+        if (legacyVersion >= 4) {
+          legacyDb
+            .prepare(
+              `INSERT INTO clarification_sets (
+                id, session_id, turn_id, payload_json, status, created_at, expires_at, answered_at
+              ) VALUES (?, ?, ?, ?, 'answered', ?, ?, ?)`,
+            )
+            .run(
+              "clr-legacy-1",
+              "sess-1",
+              "turn-plan",
+              JSON.stringify({
+                sessionId: "sess-1",
+                turnId: "turn-plan",
+                questions: [
+                  {
+                    id: "scope",
+                    prompt: "Scope?",
+                    options: [
+                      { id: "us", label: "US", custom: false },
+                      { id: "hk", label: "HK", custom: false },
+                    ],
+                    allowCustom: false,
+                  },
+                ],
+                createdAt: "2026-12-18T10:00:00.000Z",
+                expiresAt: "2026-12-18T10:30:00.000Z",
+              }),
+              "2026-12-18T10:00:00.000Z",
+              "2026-12-18T10:30:00.000Z",
+              "2026-12-18T10:01:00.000Z",
+            );
+        }
+      } finally {
+        legacyDb.close();
+      }
+
+      const repo = new AnchorRepository(dbPath);
+      try {
+        expect(repo.db.pragma("user_version", { simple: true })).toBe(6);
+        expect(repo.db.pragma("foreign_keys", { simple: true })).toBe(1);
+        expect(repo.db.pragma("foreign_key_check")).toEqual([]);
+
+        expect(repo.getSession("sess-1")?.title).toBe(`Legacy v${legacyVersion}`);
+        expect(repo.getTurn("turn-plan")?.status).toBe("COMPLETED");
+        if (legacyVersion >= 5) {
+          expect(repo.getTurn("turn-plan")?.requestedConfig).toEqual({
+            modelId: "m1",
+            effortId: "medium",
+          });
+          expect(repo.getTurn("turn-exec")?.approvedPlanTurnId).toBe("turn-plan");
+        }
+        if (legacyVersion >= 4) {
+          expect(repo.getClarificationSet("sess-1", "turn-plan")?.status).toBe("answered");
+        }
+
+        // Verify v6 constraints allow AWAITING_CLARIFICATION, cancelled, and answers_json
+        const updatedSession = repo.updateSessionStatus("sess-1", "AWAITING_CLARIFICATION");
+        expect(updatedSession?.status).toBe("AWAITING_CLARIFICATION");
+
+        const newTurn = repo.createTurn({
+          sessionId: "sess-1",
+          prompt: "Clarify scope",
+          agentId: "codex",
+          status: "AWAITING_CLARIFICATION",
+        });
+        expect(newTurn.status).toBe("AWAITING_CLARIFICATION");
+
+        repo.createClarificationSet({
+          sessionId: "sess-1",
+          turnId: newTurn.id,
+          questions: [
+            {
+              id: "horizon",
+              prompt: "Time horizon?",
+              options: [
+                { id: "short", label: "3M", custom: false },
+                { id: "long", label: "1Y", custom: false },
+              ],
+              allowCustom: false,
+            },
+          ],
+          createdAt: "2026-12-24T10:00:00.000Z",
+          expiresAt: "2026-12-24T10:30:00.000Z",
+        });
+        expect(repo.cancelPendingClarification("sess-1")).toBe(1);
+        expect(repo.getClarificationSet("sess-1", newTurn.id)?.status).toBe("cancelled");
+        expect(repo.db.pragma("foreign_key_check")).toEqual([]);
+      } finally {
+        repo.close();
+      }
+    }
+  });
+
+  it("TC-CLR-DB-02: reconcileInterruptedSessions preserves unexpired AWAITING_CLARIFICATION and converges expired/null-expiry ones", () => {
+    const repo = new AnchorRepository(":memory:");
+    try {
+      const nowIso = "2026-12-24T12:00:00.000Z";
+
+      // 1. RUNNING session -> INTERRUPTED
+      const sRunning = repo.createSession({
+        id: "s-running",
+        title: "Running",
+        status: "RUNNING",
+        preferredAgent: "codex",
+      });
+      const tRunning = repo.createTurn({
+        sessionId: sRunning.id,
+        prompt: "running",
+        agentId: "codex",
+        status: "RUNNING",
+      });
+
+      // 2. Unexpired AWAITING_CLARIFICATION -> preserved
+      const sValid = repo.createSession({
+        id: "s-await-valid",
+        title: "Awaiting valid",
+        status: "AWAITING_CLARIFICATION",
+        preferredAgent: "codex",
+      });
+      const tValid = repo.createTurn({
+        sessionId: sValid.id,
+        prompt: "valid wait",
+        agentId: "codex",
+        status: "AWAITING_CLARIFICATION",
+      });
+      repo.createClarificationSet({
+        sessionId: sValid.id,
+        turnId: tValid.id,
+        questions: [
+          {
+            id: "q1",
+            prompt: "Pick one",
+            options: [
+              { id: "a", label: "A", custom: false },
+              { id: "b", label: "B", custom: false },
+            ],
+            allowCustom: false,
+          },
+        ],
+        createdAt: "2026-12-24T11:50:00.000Z",
+        expiresAt: "2026-12-24T12:20:00.000Z",
+      });
+
+      // 3. Expired AWAITING_CLARIFICATION -> INTERRUPTED
+      const sExpired = repo.createSession({
+        id: "s-await-expired",
+        title: "Awaiting expired",
+        status: "AWAITING_CLARIFICATION",
+        preferredAgent: "codex",
+      });
+      const tExpired = repo.createTurn({
+        sessionId: sExpired.id,
+        prompt: "expired wait",
+        agentId: "codex",
+        status: "AWAITING_CLARIFICATION",
+      });
+      repo.createClarificationSet({
+        sessionId: sExpired.id,
+        turnId: tExpired.id,
+        questions: [
+          {
+            id: "q1",
+            prompt: "Pick one",
+            options: [
+              { id: "a", label: "A", custom: false },
+              { id: "b", label: "B", custom: false },
+            ],
+            allowCustom: false,
+          },
+        ],
+        createdAt: "2026-12-24T11:00:00.000Z",
+        expiresAt: "2026-12-24T11:30:00.000Z",
+      });
+
+      // 4. NULL expires_at AWAITING_CLARIFICATION -> INTERRUPTED
+      const sNullExp = repo.createSession({
+        id: "s-await-null",
+        title: "Awaiting null expiry",
+        status: "AWAITING_CLARIFICATION",
+        preferredAgent: "codex",
+      });
+      const tNullExp = repo.createTurn({
+        sessionId: sNullExp.id,
+        prompt: "null expiry wait",
+        agentId: "codex",
+        status: "AWAITING_CLARIFICATION",
+      });
+      repo.db
+        .prepare(
+          `INSERT INTO clarification_sets (id, session_id, turn_id, payload_json, status, created_at, expires_at)
+           VALUES (?, ?, ?, ?, 'pending', ?, NULL)`,
+        )
+        .run(
+          "clr-null-exp",
+          sNullExp.id,
+          tNullExp.id,
+          JSON.stringify({
+            sessionId: sNullExp.id,
+            turnId: tNullExp.id,
+            questions: [
+              {
+                id: "q1",
+                prompt: "Pick one",
+                options: [
+                  { id: "a", label: "A", custom: false },
+                  { id: "b", label: "B", custom: false },
+                ],
+                allowCustom: false,
+              },
+            ],
+            createdAt: "2026-12-24T11:50:00.000Z",
+            expiresAt: "2026-12-24T12:20:00.000Z",
+          }),
+          "2026-12-24T11:50:00.000Z",
+        );
+
+      const affected = repo.reconcileInterruptedSessions(nowIso);
+      expect(affected).toBe(3);
+
+      expect(repo.getSession(sRunning.id)?.status).toBe("INTERRUPTED");
+      expect(repo.getTurn(tRunning.id)?.status).toBe("INTERRUPTED");
+
+      expect(repo.getSession(sValid.id)?.status).toBe("AWAITING_CLARIFICATION");
+      expect(repo.getTurn(tValid.id)?.status).toBe("AWAITING_CLARIFICATION");
+
+      expect(repo.getSession(sExpired.id)?.status).toBe("INTERRUPTED");
+      expect(repo.getTurn(tExpired.id)?.status).toBe("INTERRUPTED");
+
+      expect(repo.getSession(sNullExp.id)?.status).toBe("INTERRUPTED");
+      expect(repo.getTurn(tNullExp.id)?.status).toBe("INTERRUPTED");
+    } finally {
+      repo.close();
+    }
+  });
+
+  it("TC-CLR-DB-03: getPendingClarification, reconcileExpiredClarification, and cancelPendingClarification handle expiry and null expires_at", () => {
+    const repo = new AnchorRepository(":memory:");
+    try {
+      const session = repo.createSession({
+        id: "s-pending",
+        title: "Pending",
+        status: "AWAITING_CLARIFICATION",
+        preferredAgent: "codex",
+      });
+      const turn = repo.createTurn({
+        sessionId: session.id,
+        prompt: "Need info",
+        agentId: "codex",
+        status: "AWAITING_CLARIFICATION",
+      });
+      const set: ClarificationSet = {
+        sessionId: session.id,
+        turnId: turn.id,
+        questions: [
+          {
+            id: "scope",
+            prompt: "Scope?",
+            options: [
+              { id: "us", label: "US", custom: false },
+              { id: "global", label: "Global", custom: false },
+            ],
+            allowCustom: false,
+          },
+        ],
+        createdAt: "2026-12-24T10:00:00.000Z",
+        expiresAt: "2026-12-24T10:30:00.000Z",
+      };
+      repo.createClarificationSet(set);
+
+      const beforeExpiry = Date.parse("2026-12-24T10:15:00.000Z");
+      const atExpiry = Date.parse("2026-12-24T10:30:00.000Z");
+
+      expect(repo.getPendingClarification(session.id, beforeExpiry)).toEqual(set);
+      expect(repo.reconcileExpiredClarification(session.id, beforeExpiry)).toBe(false);
+      expect(repo.getSession(session.id)?.status).toBe("AWAITING_CLARIFICATION");
+
+      // Expired
+      expect(repo.getPendingClarification(session.id, atExpiry)).toBeNull();
+      expect(repo.reconcileExpiredClarification(session.id, atExpiry)).toBe(true);
+      expect(repo.getSession(session.id)?.status).toBe("INTERRUPTED");
+      expect(repo.getTurn(turn.id)?.status).toBe("INTERRUPTED");
+      // Second reconcile is a no-op
+      expect(repo.reconcileExpiredClarification(session.id, atExpiry)).toBe(false);
+
+      // Cancel pending set
+      expect(repo.cancelPendingClarification(session.id)).toBe(1);
+      expect(repo.getPendingClarification(session.id, beforeExpiry)).toBeNull();
+      expect(repo.getClarificationSet(session.id, turn.id)?.status).toBe("cancelled");
+
+      // Null expires_at is treated as expired
+      repo.db
+        .prepare(
+          `INSERT INTO clarification_sets (id, session_id, turn_id, payload_json, status, created_at, expires_at)
+           VALUES ('clr-null', ?, ?, ?, 'pending', '2026-12-24T10:00:00.000Z', NULL)`,
+        )
+        .run(session.id, turn.id, JSON.stringify(set));
+      expect(repo.getPendingClarification(session.id, beforeExpiry)).toBeNull();
+    } finally {
+      repo.close();
+    }
+  });
+
+  it("TC-CLR-DB-04: enforces unified single and batch clarification answer validation and persists answers_json", () => {
+    const repo = new AnchorRepository(":memory:");
+    try {
+      const nowMs = Date.parse("2026-12-24T10:10:00.000Z");
+      const session = repo.createSession({
+        id: "s-batch",
+        title: "Batch",
+        preferredAgent: "codex",
+      });
+      const otherSession = repo.createSession({
+        id: "s-other",
+        title: "Other",
+        preferredAgent: "codex",
+      });
+
+      const multiSet: ClarificationSet = {
+        sessionId: session.id,
+        turnId: "turn-multi",
+        questions: [
+          {
+            id: "ticker",
+            prompt: "Which ticker?",
+            options: [
+              { id: "nvda", label: "NVDA", custom: false },
+              { id: "other", label: "Other", custom: true },
+            ],
+            allowCustom: false,
+          },
+          {
+            id: "horizon",
+            prompt: "Investment horizon?",
+            options: [
+              { id: "short", label: "3M", custom: false },
+              { id: "long", label: "1Y", custom: false },
+            ],
+            allowCustom: true,
+          },
+        ],
+        createdAt: "2026-12-24T10:00:00.000Z",
+        expiresAt: "2026-12-24T10:30:00.000Z",
+      };
+      repo.createClarificationSet(multiSet);
+
+      // Multi-question set rejects single-question format
+      expect(() =>
+        repo.answerClarification(
+          session.id,
+          { answerToTurnId: "turn-multi", questionId: "ticker", optionId: "nvda" },
+          nowMs,
+        ),
+      ).toThrow("All clarification questions must be answered together");
+
+      // Cross-session rejected
+      expect(() =>
+        repo.answerClarificationBatch(
+          otherSession.id,
+          {
+            answerToTurnId: "turn-multi",
+            answers: [
+              { questionId: "ticker", optionId: "nvda" },
+              { questionId: "horizon", optionId: "long" },
+            ],
+          },
+          nowMs,
+        ),
+      ).toThrow("Clarification set belongs to another session");
+
+      // Missing question rejected
+      expect(() =>
+        repo.answerClarificationBatch(
+          session.id,
+          {
+            answerToTurnId: "turn-multi",
+            answers: [{ questionId: "ticker", optionId: "nvda" }],
+          },
+          nowMs,
+        ),
+      ).toThrow("All clarification questions must be answered together");
+
+      // Duplicate questionId rejected
+      expect(() =>
+        repo.answerClarificationBatch(
+          session.id,
+          {
+            answerToTurnId: "turn-multi",
+            answers: [
+              { questionId: "ticker", optionId: "nvda" },
+              { questionId: "ticker", optionId: "other", customText: "AAPL" },
+            ],
+          },
+          nowMs,
+        ),
+      ).toThrow(/Duplicate clarification answer/);
+
+      // Unknown optionId rejected
+      expect(() =>
+        repo.answerClarificationBatch(
+          session.id,
+          {
+            answerToTurnId: "turn-multi",
+            answers: [
+              { questionId: "ticker", optionId: "bad" },
+              { questionId: "horizon", optionId: "long" },
+            ],
+          },
+          nowMs,
+        ),
+      ).toThrow("Clarification option not found");
+
+      // Disallowed customText when neither allowCustom nor option.custom is true
+      expect(() =>
+        repo.answerClarificationBatch(
+          session.id,
+          {
+            answerToTurnId: "turn-multi",
+            answers: [
+              { questionId: "ticker", optionId: "nvda", customText: "not allowed here" },
+              { questionId: "horizon", optionId: "long" },
+            ],
+          },
+          nowMs,
+        ),
+      ).toThrow("Custom clarification text is not allowed");
+
+      // Expired batch rejected
+      expect(() =>
+        repo.answerClarificationBatch(
+          session.id,
+          {
+            answerToTurnId: "turn-multi",
+            answers: [
+              { questionId: "ticker", optionId: "nvda" },
+              { questionId: "horizon", optionId: "long" },
+            ],
+          },
+          Date.parse("2026-12-24T10:31:00.000Z"),
+        ),
+      ).toThrow("Clarification set has expired");
+
+      // Valid batch with option.custom: true + customText on q1 and allowCustom: true on q2
+      const batchResult = repo.answerClarificationBatch(
+        session.id,
+        {
+          answerToTurnId: "turn-multi",
+          answers: [
+            { questionId: "horizon", customText: "18 months" },
+            { questionId: "ticker", optionId: "other", customText: "MSFT" },
+          ],
+        },
+        nowMs,
+      );
+      expect(batchResult.set).toEqual(multiSet);
+      expect(batchResult.answers).toEqual([
+        {
+          answerToTurnId: "turn-multi",
+          questionId: "ticker",
+          optionId: "other",
+          customText: "MSFT",
+        },
+        {
+          answerToTurnId: "turn-multi",
+          questionId: "horizon",
+          customText: "18 months",
+        },
+      ]);
+      expect(repo.getClarificationSet(session.id, "turn-multi")?.status).toBe("answered");
+      const storedRow = repo.db
+        .prepare("SELECT answers_json FROM clarification_sets WHERE turn_id = ?")
+        .get("turn-multi") as { answers_json: string | null };
+      expect(JSON.parse(storedRow.answers_json ?? "null")).toEqual(batchResult.answers);
+
+      // Single-question set rejects empty answer (neither optionId nor customText)
+      repo.createClarificationSet({
+        sessionId: session.id,
+        turnId: "turn-single",
+        questions: [
+          {
+            id: "focus",
+            prompt: "Focus?",
+            options: [
+              { id: "val", label: "Valuation", custom: false },
+              { id: "custom_opt", label: "Custom", custom: true },
+            ],
+            allowCustom: false,
+          },
+        ],
+        createdAt: "2026-12-24T10:00:00.000Z",
+        expiresAt: "2026-12-24T10:30:00.000Z",
+      });
+      expect(() =>
+        repo.answerClarification(
+          session.id,
+          { answerToTurnId: "turn-single", questionId: "focus" },
+          nowMs,
+        ),
+      ).toThrow("Clarification answer must include optionId or customText");
+
+      // Single-question set allows customText when selected option has custom: true
+      const singleResult = repo.answerClarification(
+        session.id,
+        {
+          answerToTurnId: "turn-single",
+          questionId: "focus",
+          optionId: "custom_opt",
+          customText: "Margin durability",
+        },
+        nowMs,
+      );
+      expect(singleResult.answer.customText).toBe("Margin durability");
+      const singleStored = repo.db
+        .prepare("SELECT answers_json FROM clarification_sets WHERE turn_id = ?")
+        .get("turn-single") as { answers_json: string | null };
+      expect(JSON.parse(singleStored.answers_json ?? "null")).toEqual([singleResult.answer]);
+    } finally {
+      repo.close();
+    }
+  });
 });

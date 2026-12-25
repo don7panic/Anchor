@@ -1,5 +1,8 @@
 import {
   type CancelSessionResponse,
+  type ClarificationAnswer,
+  type ClarificationAnswerRequest,
+  type ClarificationSet,
   type CreateSessionRequest,
   type CreateTurnRequest,
   type CreateTurnResponse,
@@ -25,6 +28,7 @@ import {
   type SpecialistRole,
   type SpecialistStatus,
   type SpecialistStatusEvent,
+  type SubmitClarificationResponse,
   type ToolCalledEvent,
   type ToolDeniedEvent,
   type UpdateDatasourcesRequest,
@@ -46,6 +50,7 @@ import {
   researchPreferenceSchema,
   resumeSessionResponseSchema,
   sessionDetailResponseSchema,
+  submitClarificationResponseSchema,
   wsServerFrameSchema,
 } from "@anchor/shared";
 import {
@@ -97,12 +102,19 @@ export interface SpecialistActivityState {
 
 export type SpecialistRunItem = SpecialistActivityState;
 
+export interface TurnClarificationState {
+  set: ClarificationSet;
+  answers: ClarificationAnswer[];
+  status: "pending" | "answered";
+}
+
 export interface TurnStreamState {
   rawTrace: string;
   thoughtTrace: string;
   toolCalls: ToolCallProgressItem[];
   deniedTools: DeniedToolAlert[];
   specialistRuns: SpecialistActivityState[];
+  clarification: TurnClarificationState | null;
   runError: RunErrorState | null;
 }
 
@@ -186,6 +198,7 @@ export interface BridgeClient {
   report: Ref<ReportBundle | null>;
   rawTrace: Ref<string>;
   thoughtTrace: Ref<string>;
+  pendingClarification: Ref<ClarificationSet | null>;
   runError: Ref<RunErrorState | null>;
   datasources: Ref<DatasourceConfig | null>;
   mcpDiscovery: Ref<McpDiscoveryResponse | null>;
@@ -203,6 +216,11 @@ export interface BridgeClient {
   listSessions(): Promise<ResearchSession[]>;
   createSession(req: CreateSessionRequest): Promise<ResearchSession>;
   createTurn(sessionId: string, req: CreateTurnRequest): Promise<CreateTurnResponse>;
+  submitClarification(
+    sessionId: string,
+    turnId: string,
+    payload: ClarificationAnswerRequest,
+  ): Promise<SubmitClarificationResponse>;
   getSession(id: string): Promise<SessionDetailResponse>;
   loadSession(id: string): Promise<SessionDetailResponse | null>;
   invalidateNavigation(): void;
@@ -381,6 +399,7 @@ function createEmptyTurnStreamState(): TurnStreamState {
     toolCalls: [],
     deniedTools: [],
     specialistRuns: [],
+    clarification: null,
     runError: null,
   };
 }
@@ -397,6 +416,44 @@ function applyEventToTurnStream(state: TurnStreamState, event: WorkbenchEvent): 
     }
     case "specialist.status": {
       state.specialistRuns = upsertSpecialistRunInList(state.specialistRuns, event);
+      break;
+    }
+    case "question.asked": {
+      state.clarification = {
+        set: event.payload,
+        answers: [],
+        status: "pending",
+      };
+      break;
+    }
+    case "question.answered": {
+      if (state.clarification) {
+        const existingIdx = state.clarification.answers.findIndex(
+          (item) => item.questionId === event.payload.questionId,
+        );
+        const nextAnswers = [...state.clarification.answers];
+        if (existingIdx >= 0) {
+          nextAnswers[existingIdx] = event.payload;
+        } else {
+          nextAnswers.push(event.payload);
+        }
+        state.clarification = {
+          ...state.clarification,
+          answers: nextAnswers,
+          status: "answered",
+        };
+      }
+      break;
+    }
+    case "session.state": {
+      if (
+        event.status !== "AWAITING_CLARIFICATION" &&
+        event.status !== "RUNNING" &&
+        event.status !== "IDLE" &&
+        state.clarification?.status === "pending"
+      ) {
+        state.clarification = null;
+      }
       break;
     }
     case "agent.delta": {
@@ -436,7 +493,8 @@ function isTerminalRefreshEvent(event: WorkbenchEvent): boolean {
       event.status === "COMPLETED" ||
       event.status === "FAILED" ||
       event.status === "INTERRUPTED" ||
-      event.status === "PAUSED_QUOTA"
+      event.status === "PAUSED_QUOTA" ||
+      event.status === "AWAITING_CLARIFICATION"
     );
   }
   return false;
@@ -563,6 +621,7 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
       },
     };
   });
+  const pendingClarification = ref<ClarificationSet | null>(null);
   const runError = ref<RunErrorState | null>(null);
   const datasources = ref<DatasourceConfig | null>(null);
   const mcpDiscovery = ref<McpDiscoveryResponse | null>(null);
@@ -897,7 +956,11 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
       ...existing,
       status,
       ...(turnReport !== undefined ? { report: turnReport } : {}),
-      ...(isTerminal ? { completedAt: existing.completedAt ?? timestamp } : {}),
+      ...(isTerminal
+        ? { completedAt: existing.completedAt ?? timestamp }
+        : status === "AWAITING_CLARIFICATION"
+          ? { completedAt: null }
+          : {}),
     };
     turns.value = next;
   }
@@ -910,6 +973,7 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     thoughtTraceBuffer = "";
     rawTraceTrigger?.();
     thoughtTraceTrigger?.();
+    pendingClarification.value = null;
     runError.value = null;
   }
 
@@ -963,6 +1027,33 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
           activeSession.value = updated;
           upsertSessionInList(updated);
         }
+        if (
+          event.status === "COMPLETED" ||
+          event.status === "FAILED" ||
+          event.status === "INTERRUPTED" ||
+          event.status === "PAUSED_QUOTA"
+        ) {
+          if (
+            pendingClarification.value &&
+            (event.turnId === undefined || pendingClarification.value.turnId === event.turnId)
+          ) {
+            pendingClarification.value = null;
+          }
+          if (event.turnId === undefined) {
+            let cleared = false;
+            const nextStreams = { ...turnStreamsMap };
+            for (const [key, stream] of Object.entries(nextStreams)) {
+              if (stream.clarification?.status === "pending") {
+                nextStreams[key] = { ...stream, clarification: null };
+                cleared = true;
+              }
+            }
+            if (cleared) {
+              turnStreamsMap = nextStreams;
+              turnStreamsVersion.value += 1;
+            }
+          }
+        }
         if (event.turnId !== undefined && event.status !== "IDLE") {
           updateTurnFromEvent(event.turnId, event.status, event.timestamp);
           // RUNNING marks a new execution attempt, including retries during replay.
@@ -973,6 +1064,16 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
               return { ...rest, completedAt: null };
             });
           }
+        }
+        break;
+      }
+      case "question.asked": {
+        pendingClarification.value = event.payload;
+        break;
+      }
+      case "question.answered": {
+        if (pendingClarification.value?.turnId === event.payload.answerToTurnId) {
+          pendingClarification.value = null;
         }
         break;
       }
@@ -1017,6 +1118,7 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
       }
       case "run.completed": {
         sessionStatus.value = "COMPLETED";
+        pendingClarification.value = null;
         runError.value = null;
         if (event.bundle !== undefined) {
           report.value = event.bundle;
@@ -1281,6 +1383,11 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
       rebuildTurnCachesFromRawEvents();
     }
     report.value = data.report;
+    if (data.pendingClarification !== undefined) {
+      pendingClarification.value = data.pendingClarification;
+    } else if (data.session.status !== "AWAITING_CLARIFICATION") {
+      pendingClarification.value = null;
+    }
     upsertSessionInList(data.session);
     // Already-seen WS events may be newer than the detail snapshot.
     const snapshotSeq = data.events?.at(-1)?.seq ?? 0;
@@ -1289,12 +1396,89 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
       if (
         event.type === "session.state" ||
         event.type === "config.confirmed" ||
+        event.type === "question.asked" ||
+        event.type === "question.answered" ||
         event.type === "run.completed" ||
         event.type === "run.failed"
       ) {
         applySingleEvent(event);
       }
     }
+  }
+
+  async function submitClarification(
+    sessionId: string,
+    turnId: string,
+    payload: ClarificationAnswerRequest,
+  ): Promise<SubmitClarificationResponse> {
+    const generation = navigationGeneration;
+    const data = await requestJson(
+      `/api/sessions/${encodeURIComponent(sessionId)}/clarifications/${encodeURIComponent(turnId)}/answer`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+      submitClarificationResponseSchema,
+      () => generation === navigationGeneration,
+    );
+    if (data.session) {
+      upsertSessionInList(data.session);
+    }
+    if (generation !== navigationGeneration) return data;
+    if (pendingClarification.value?.turnId === turnId) {
+      pendingClarification.value = null;
+    }
+    const submittedAnswers: ClarificationAnswer[] =
+      data.answers ?? (data.answer ? [data.answer] : []);
+    const existingStream = turnStreamsMap[turnId];
+    if (existingStream?.clarification) {
+      turnStreamsMap = {
+        ...turnStreamsMap,
+        [turnId]: {
+          ...existingStream,
+          clarification: {
+            ...existingStream.clarification,
+            answers:
+              submittedAnswers.length > 0 ? submittedAnswers : existingStream.clarification.answers,
+            status: "answered",
+          },
+        },
+      };
+      turnStreamsVersion.value += 1;
+    } else if (submittedAnswers.length > 0) {
+      const baseStream = existingStream ?? createEmptyTurnStreamState();
+      turnStreamsMap = {
+        ...turnStreamsMap,
+        [turnId]: {
+          ...baseStream,
+          clarification: {
+            set: data.set,
+            answers: submittedAnswers,
+            status: "answered",
+          },
+        },
+      };
+      turnStreamsVersion.value += 1;
+    }
+    if (subscribedSessionId === null) {
+      subscribedSessionId = sessionId;
+    }
+    if (data.session) {
+      activeSession.value = data.session;
+      sessionStatus.value = data.session.status;
+    }
+    if (data.turn) {
+      upsertTurn(data.turn);
+    }
+    if (
+      (data.resumed || data.session?.status === "RUNNING") &&
+      subscribedSessionId === sessionId &&
+      (!activeSocket || wsStatus.value === "disconnected")
+    ) {
+      await connect(sessionId);
+    }
+    return data;
   }
 
   async function createTurn(
@@ -1805,6 +1989,7 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     report,
     rawTrace,
     thoughtTrace,
+    pendingClarification,
     runError,
     datasources,
     mcpDiscovery,
@@ -1821,6 +2006,7 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     listSessions,
     createSession,
     createTurn,
+    submitClarification,
     getSession,
     loadSession,
     invalidateNavigation,

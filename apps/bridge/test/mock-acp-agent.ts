@@ -516,19 +516,22 @@ function main(): void {
             { ticker: "0700.HK", range: "1y", interval: "1d" },
             capture,
           );
-          const annual = await callMcpTool(
+          const msft = await callMcpTool(mcpClient, "yahoo_quote", { ticker: "MSFT" }, capture);
+          const aaplRisk = await callMcpTool(
             mcpClient,
-            "sec_company_facts",
-            { tickerOrCik: "AAPL" },
+            "quant_risk",
+            {
+              label: "AAPL",
+              dates: { ref: long.evidenceId, path: "dates" },
+              closes: { ref: long.evidenceId, path: "closes" },
+            },
             capture,
           );
-          const quarterly = await callMcpTool(
-            mcpClient,
-            "sec_company_facts",
-            { tickerOrCik: "MSFT" },
-            capture,
-          );
-          const ids = [short, long, us, hk, hkHistory, annual, quarterly].map(
+          const riskEnvelope = JSON.parse(aaplRisk.text) as {
+            asOf: string;
+            data: { volatility_pct: number };
+          };
+          const ids = [short, long, us, hk, hkHistory, msft, aaplRisk].map(
             (item) => item.evidenceId,
           );
           const report = `# 跨市场组合研报\n\n${ids.map((id) => `[${id}]`).join(" ")}`;
@@ -542,7 +545,7 @@ function main(): void {
             analyses: [
               {
                 dimension: "fundamentals",
-                summary: "跨标的估值与财务期间",
+                summary: "跨标的估值与风险统计期间",
                 evidenceIds: ids.slice(2),
                 metrics: [
                   {
@@ -560,18 +563,18 @@ function main(): void {
                     evidenceId: hk.evidenceId,
                   },
                   {
-                    label: "revenue",
-                    value: 100,
-                    unit: "USD",
-                    asOf: "2026-09-26",
-                    evidenceId: annual.evidenceId,
+                    label: "trailingPE",
+                    value: 32.1,
+                    unit: "x",
+                    asOf: "2026-12-19T12:00:00.000Z",
+                    evidenceId: msft.evidenceId,
                   },
                   {
-                    label: "revenue",
-                    value: 200,
-                    unit: "USD",
-                    asOf: "2026-09-30",
-                    evidenceId: quarterly.evidenceId,
+                    label: "volatility_pct",
+                    value: riskEnvelope.data.volatility_pct,
+                    unit: "%",
+                    asOf: riskEnvelope.asOf,
+                    evidenceId: aaplRisk.evidenceId,
                   },
                 ],
               },
@@ -822,6 +825,99 @@ function main(): void {
               break;
             }
           }
+          return { stopReason: "end_turn" as const };
+        }
+
+        if (scenario === "clarify-then-complete") {
+          const isResumedAfterClarification = promptText.includes("## User Clarification Answers");
+          const listed = await mcpClient.listTools();
+          capture.listedToolNames = listed.tools.map((t) => t.name);
+          flushCapture(capture);
+
+          if (!isResumedAfterClarification) {
+            await client.notify("session/update", {
+              sessionId,
+              update: {
+                sessionUpdate: "agent_thought_chunk",
+                content: {
+                  type: "text",
+                  text: "Clarifying research focus and horizon via ask_user...",
+                },
+              },
+            });
+
+            await callMcpTool(
+              mcpClient,
+              "ask_user",
+              {
+                questions: [
+                  {
+                    id: "focus",
+                    prompt: "Which research angle should we prioritize for AAPL?",
+                    options: [
+                      { id: "valuation", label: "Valuation & Multiples" },
+                      { id: "growth", label: "Revenue & Margin Growth" },
+                    ],
+                    allowCustom: false,
+                  },
+                  {
+                    id: "horizon",
+                    prompt: "What investment horizon or custom focus should apply?",
+                    options: [
+                      { id: "one_year", label: "12-Month Outlook" },
+                      { id: "three_year", label: "3-Year Long-Term" },
+                    ],
+                    allowCustom: true,
+                  },
+                ],
+              },
+              capture,
+            );
+
+            return { stopReason: "end_turn" as const };
+          }
+
+          if (listed.tools.some((t) => t.name === "ask_user")) {
+            throw RequestError.internalError(
+              "Security invariant violated: ask_user exposed during clarification resume",
+            );
+          }
+
+          const rawClarificationBlock =
+            promptText.split("## User Clarification Answers")[1]?.split("\n\n")[0] ?? "";
+          const answerSection = rawClarificationBlock
+            .split("\n")
+            .map((line) => line.trim())
+            .filter((line) => line.startsWith("- Question") || line.startsWith("User Answer:"))
+            .join(" | ");
+          const quote = await callMcpTool(mcpClient, "yahoo_quote", { ticker: "AAPL" }, capture);
+          const citation = quote.evidenceId ? `[${quote.evidenceId}]` : "";
+          const report = [
+            "# Clarified AAPL Research Report",
+            "",
+            `User constraints applied: ${answerSection}`,
+            "",
+            `Verified market quote confirms AAPL trading data ${citation}.`,
+          ].join("\n");
+          const overview = JSON.stringify({
+            version: 1,
+            verdict: {
+              rating: "hold",
+              summary: "AAPL research completed with user clarification constraints.",
+              evidenceIds: quote.evidenceId ? [quote.evidenceId] : [],
+            },
+          });
+
+          await client.notify("session/update", {
+            sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: {
+                type: "text",
+                text: `<anchor-final>${report}</anchor-final><anchor-overview>${overview}</anchor-overview>`,
+              },
+            },
+          });
           return { stopReason: "end_turn" as const };
         }
 

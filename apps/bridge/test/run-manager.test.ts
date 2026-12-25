@@ -3877,4 +3877,171 @@ describe("RunManager & AcpSessionRunner integration", () => {
       await manager.shutdown();
     }
   });
+
+  it("TC-CAL-04: injects UTC calendarContext matching injected now() into both main and specialist prompts", async () => {
+    const frozenNow = "2026-12-24T16:30:00.000Z";
+    const capturedPrompts: { main?: string; specialist?: string } = {};
+
+    const session = repository.createSession({
+      title: "Calendar Context Check",
+      preferredAgent: "codex",
+    });
+    const seeded = repository.recordEvidence({
+      sessionId: session.id,
+      kind: "data",
+      source: "yahoo:quote",
+      title: "NVDA quote",
+      asOf: frozenNow,
+      summary: "NVDA $140",
+      rawPayload: { symbol: "NVDA", price: 140 },
+    });
+
+    let resolveMain!: (res: AcpRunResult) => void;
+    const manager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      now: () => frozenNow,
+      createRunner: (runnerOptions) => {
+        const isSpecialist = Boolean(runnerOptions.extraEnv?.ANCHOR_SPECIALIST_ROLE);
+        return {
+          async run(prompt: string): Promise<AcpRunResult> {
+            if (isSpecialist) {
+              capturedPrompts.specialist = prompt;
+              return {
+                acpSessionId: "spec-cal",
+                stopReason: "end_turn",
+                finalMessage: `Specialist conclusion [${seeded.evidenceId}].`,
+                stderr: "",
+                initializeResponse: { protocolVersion: 1 },
+                newSessionResponse: { sessionId: "spec-cal" },
+              };
+            }
+            capturedPrompts.main = prompt;
+            return new Promise<AcpRunResult>((resolve) => {
+              resolveMain = resolve;
+            });
+          },
+          async terminate(): Promise<void> {},
+        };
+      },
+    });
+
+    const handle = manager.startRun(session.id, {
+      prompt: "Check UTC calendar injection",
+      agentId: "codex",
+      mode: "auto",
+    });
+
+    try {
+      await manager.runSpecialist({
+        runId: handle.runId,
+        sessionId: session.id,
+        agent: "macro",
+        brief: "Check macro calendar",
+        task: "Check macro calendar",
+        evidenceIds: [seeded.evidenceId],
+      });
+
+      expect(capturedPrompts.main).toContain("## Session Calendar Context");
+      expect(capturedPrompts.main).toContain("Calendar (UTC): today is 2026-12-24 (Thursday).");
+      expect(capturedPrompts.main).toContain("2026-12-17 (Thursday)");
+
+      expect(capturedPrompts.specialist).toContain("## Session Calendar Context");
+      expect(capturedPrompts.specialist).toContain(
+        "Calendar (UTC): today is 2026-12-24 (Thursday).",
+      );
+      expect(capturedPrompts.specialist).toContain("2026-12-17 (Thursday)");
+    } finally {
+      resolveMain({
+        acpSessionId: "main-cal",
+        stopReason: "end_turn",
+        finalMessage: `# Done [${seeded.evidenceId}]`,
+        stderr: "",
+        initializeResponse: { protocolVersion: 1 },
+        newSessionResponse: { sessionId: "main-cal" },
+      });
+      await handle.done;
+      await manager.shutdown();
+    }
+  });
+
+  it("handleClarificationAsked terminates hanging runner after grace window and emits question.asked only after activeRuns cleanup", async () => {
+    const events: WorkbenchEvent[] = [];
+    const session = repository.createSession({
+      title: "Clarification Grace Terminate",
+      preferredAgent: "codex",
+    });
+
+    let rejectRun!: (err: Error) => void;
+    let terminated = false;
+    let activeDuringQuestionAsked: boolean | undefined;
+    let dbStatusDuringQuestionAsked: string | undefined;
+
+    const manager = new RunManager({
+      repository,
+      mcpServer,
+      agentProfiles: createMockProfiles(),
+      onEvent: (event) => {
+        events.push(event);
+        if (event.type === "question.asked") {
+          activeDuringQuestionAsked = manager.isRunning(session.id);
+          dbStatusDuringQuestionAsked = repository.getSession(session.id)?.status;
+        }
+      },
+      createRunner: () => ({
+        async run(): Promise<AcpRunResult> {
+          return new Promise<AcpRunResult>((_resolve, reject) => {
+            rejectRun = reject;
+          });
+        },
+        async terminate(): Promise<void> {
+          terminated = true;
+          rejectRun(new Error("terminated for clarification"));
+        },
+      }),
+    });
+
+    const handle = manager.startRun(session.id, {
+      prompt: "Clarify me",
+      agentId: "codex",
+      mode: "auto",
+    });
+
+    const set = repository.createClarificationSet({
+      sessionId: session.id,
+      turnId: handle.turnId,
+      questions: [
+        {
+          id: "q1",
+          prompt: "Choose?",
+          options: [
+            { id: "a", label: "A", custom: false },
+            { id: "b", label: "B", custom: false },
+          ],
+          allowCustom: false,
+        },
+      ],
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+    });
+
+    // Trigger clarification hook while runner is still hanging
+    manager.handleClarificationAsked(set);
+    // Immediately after sync hook: MCP run must NOT be unregistered yet and question.asked must NOT be emitted yet
+    expect(events.some((e) => e.type === "question.asked")).toBe(false);
+
+    const result = await handle.done;
+    expect(terminated).toBe(true);
+    expect(result.status).toBe("AWAITING_CLARIFICATION");
+    expect(activeDuringQuestionAsked).toBe(false);
+    expect(dbStatusDuringQuestionAsked).toBe("AWAITING_CLARIFICATION");
+    expect(events.some((e) => e.type === "run.failed")).toBe(false);
+    expect(events.some((e) => e.type === "question.asked")).toBe(true);
+    expect(
+      events.some((e) => e.type === "session.state" && e.status === "AWAITING_CLARIFICATION"),
+    ).toBe(true);
+
+    await manager.shutdown();
+  });
 });

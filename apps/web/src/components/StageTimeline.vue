@@ -18,6 +18,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  HelpCircle,
   Loader2,
   PauseCircle,
   ShieldAlert,
@@ -67,6 +68,7 @@ const TOOL_DISPLAY_LABELS: Record<string, string> = {
   run_agents: "批量并行调度专项研究",
   get_evidence: "读取已落库证据切片",
   list_evidence: "盘点研究证据账本",
+  ask_user: "发起研究需求澄清",
 };
 
 const SOURCE_GROUP_LABELS: Record<string, string> = {
@@ -236,6 +238,8 @@ const statusLabel = computed(() => {
   switch (props.sessionStatus) {
     case "RUNNING":
       return "正在深度研究";
+    case "AWAITING_CLARIFICATION":
+      return "等待澄清";
     case "PAUSED_QUOTA":
       return "限流暂停";
     case "INTERRUPTED":
@@ -297,6 +301,10 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
         <Activity
           v-if="sessionStatus === 'RUNNING'"
           class="h-3.5 w-3.5 animate-pulse text-primary"
+        />
+        <HelpCircle
+          v-else-if="sessionStatus === 'AWAITING_CLARIFICATION'"
+          class="h-3.5 w-3.5 text-primary"
         />
         <PauseCircle
           v-else-if="sessionStatus === 'PAUSED_QUOTA' || sessionStatus === 'INTERRUPTED'"
@@ -505,7 +513,9 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
         {{
           sessionStatus === "RUNNING"
             ? "正在连接 AI 引擎并调度数据源查询（通常需要 30 秒 ~ 2 分钟）..."
-            : "暂无工具调用记录。"
+            : sessionStatus === "AWAITING_CLARIFICATION"
+              ? "等待补充澄清信息后继续执行..."
+              : "暂无工具调用记录。"
         }}
       </div>
 

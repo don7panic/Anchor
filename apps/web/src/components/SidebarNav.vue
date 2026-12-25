@@ -109,6 +109,8 @@ function statusDotClass(status: SessionStatus): string {
       return "bg-emerald-500";
     case "RUNNING":
       return "animate-pulse bg-primary";
+    case "AWAITING_CLARIFICATION":
+      return "bg-sky-500";
     case "PAUSED_QUOTA":
     case "INTERRUPTED":
       return "bg-amber-500";
@@ -125,6 +127,8 @@ function statusShortLabel(status: SessionStatus): string {
       return "已完成";
     case "RUNNING":
       return "研究中";
+    case "AWAITING_CLARIFICATION":
+      return "等待澄清";
     case "PAUSED_QUOTA":
       return "限流暂停";
     case "INTERRUPTED":

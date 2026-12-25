@@ -1,6 +1,21 @@
 import type { EvidenceRecord, ReportBundle, WorkbenchEvent } from "@anchor/shared";
+import {
+  FRED_SERIES,
+  MACRO_SERIES_META,
+  MARKET_PRESET_NAMES,
+  isFredSeriesId,
+} from "../mcp/providers/market-macro.js";
+import { projectYahooComps } from "../mcp/providers/yahoo-comps.js";
+import { projectYahooResearch } from "../mcp/providers/yahoo-research.js";
+import { projectYahooSummary } from "../mcp/providers/yahoo-summary.js";
+import { frozenMarketSnapshots } from "./market-snapshot.js";
+import { rsiObservations, validatedOverview } from "./research-overview.js";
 
-const isDate = (value: unknown): value is string => typeof value === "string" && /^\\d{4}-\\d{2}-\\d{2}$/.test(value);
+const isDate = (value: unknown): value is string => {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+};
 const sourceView = (value: unknown) => {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const item = value as Record<string, unknown>;
@@ -10,11 +25,6 @@ const sourceView = (value: unknown) => {
     value: typeof item.value === "number" ? item.value : null,
   };
 };
-import { projectYahooComps } from "../mcp/providers/yahoo-comps.js";
-import { projectYahooResearch } from "../mcp/providers/yahoo-research.js";
-import { projectYahooSummary } from "../mcp/providers/yahoo-summary.js";
-import { frozenMarketSnapshots } from "./market-snapshot.js";
-import { rsiObservations, validatedOverview } from "./research-overview.js";
 
 const dataFields: Record<string, readonly string[]> = {
   "yahoo:quote": [
@@ -396,24 +406,25 @@ function predictionMarketView(rawPayload: unknown): unknown {
   return result;
 }
 
-const macroSeriesIds = new Set([
-  "CUSR0000SA0",
-  "LNS14000000",
-  "DGS1",
-  "DGS2",
-  "DGS5",
-  "DGS7",
-  "DGS10",
-  "DGS20",
-  "DGS30",
-]);
 const macroSourceUrls = new Set([
   "https://api.bls.gov/publicAPI/v2/timeseries/data/",
   "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/TextView?type=daily_treasury_yield_curve",
 ]);
-const macroDatePattern = /^\d{4}-\d{2}-\d{2}$/;
 const macroTimestampPattern =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const YAHOO_MARKETS_SOURCE_URL = "https://finance.yahoo.com/markets/";
+const MARKET_SYMBOL_PATTERN = /^[A-Z0-9^=._-]{1,20}$/;
+const MARKET_CURRENCY_PATTERN = /^[A-Z]{3}$/;
+const MARKET_SCREENER_KIND_PATTERN = /^yahoo_screener:[a-z0-9_-]{1,40}$/i;
+const MARKET_PRESET_SET = new Set<string>(MARKET_PRESET_NAMES);
+const VIX_TERM_REGIMES = new Set(["contango", "backwardation", "flat", "unknown"]);
+const VIX_TERM_TENOR_BY_SYMBOL: Readonly<Record<string, number>> = {
+  "^VIX9D": 9,
+  "^VIX": 30,
+  "^VIX3M": 90,
+  "^VIX6M": 180,
+  "^VIX1Y": 365,
+};
 
 function macroTimestamp(value: unknown): string | null {
   return typeof value === "string" &&
@@ -429,29 +440,213 @@ function macroSourceUrl(value: unknown): string | null {
     const url = new URL(value);
     if (url.protocol !== "https:" || url.username || url.password || url.port || url.hash)
       return null;
-    return macroSourceUrls.has(url.href) ? url.href : null;
+    if (macroSourceUrls.has(url.href)) return url.href;
+    if (
+      url.hostname === "fred.stlouisfed.org" &&
+      url.pathname === "/graph/fredgraph.csv" &&
+      url.searchParams.size === 1
+    ) {
+      const id = url.searchParams.get("id");
+      if (id !== null && isFredSeriesId(id) && url.href === FRED_SERIES[id].sourceUrl) {
+        return url.href;
+      }
+    }
+    return null;
   } catch {
     return null;
   }
+}
+
+function finiteOrNull(value: unknown): number | null | undefined {
+  if (value === null) return null;
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function vixTermStructureView(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  if (
+    typeof raw.regime !== "string" ||
+    !VIX_TERM_REGIMES.has(raw.regime) ||
+    raw.frontSymbol !== "^VIX" ||
+    raw.backSymbol !== "^VIX3M" ||
+    !Array.isArray(raw.points)
+  ) {
+    return null;
+  }
+  const frontValue = finiteOrNull(raw.frontValue);
+  const backValue = finiteOrNull(raw.backValue);
+  const spread = finiteOrNull(raw.spread);
+  const slopePct = finiteOrNull(raw.slopePct);
+  if (
+    frontValue === undefined ||
+    backValue === undefined ||
+    spread === undefined ||
+    slopePct === undefined
+  ) {
+    return null;
+  }
+
+  const points: Array<{ symbol: string; tenorDays: number; value: number | null }> = [];
+  for (const item of raw.points.slice(0, 5)) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const point = item as Record<string, unknown>;
+    const symbol = typeof point.symbol === "string" ? point.symbol : null;
+    const expectedTenor =
+      symbol !== null && Object.hasOwn(VIX_TERM_TENOR_BY_SYMBOL, symbol)
+        ? VIX_TERM_TENOR_BY_SYMBOL[symbol]
+        : undefined;
+    const pointValue = finiteOrNull(point.value);
+    if (
+      symbol === null ||
+      expectedTenor === undefined ||
+      point.tenorDays !== expectedTenor ||
+      pointValue === undefined
+    ) {
+      return null;
+    }
+    points.push({ symbol, tenorDays: expectedTenor, value: pointValue });
+  }
+
+  return {
+    regime: raw.regime,
+    frontSymbol: "^VIX",
+    backSymbol: "^VIX3M",
+    frontValue,
+    backValue,
+    spread,
+    slopePct,
+    points,
+  };
+}
+
+function yahooMarketsView(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const view = raw.view;
+  if (view !== "symbols" && view !== "preset" && view !== "screener") return null;
+
+  const observedAt = macroTimestamp(raw.observedAt);
+  const asOf = macroTimestamp(raw.asOf);
+  const sourceUrl =
+    typeof raw.sourceUrl === "string" && publicUrl(raw.sourceUrl) === YAHOO_MARKETS_SOURCE_URL
+      ? YAHOO_MARKETS_SOURCE_URL
+      : null;
+  if (!observedAt || !asOf || !sourceUrl) return null;
+
+  if (!raw.sampleScope || typeof raw.sampleScope !== "object" || Array.isArray(raw.sampleScope)) {
+    return null;
+  }
+  const scope = raw.sampleScope as Record<string, unknown>;
+  const kind = scope.kind;
+  const validKind =
+    typeof kind === "string" &&
+    (kind === "user_symbols" ||
+      MARKET_PRESET_SET.has(kind) ||
+      MARKET_SCREENER_KIND_PATTERN.test(kind));
+  if (
+    !validKind ||
+    !Array.isArray(scope.requested) ||
+    typeof scope.returned !== "number" ||
+    !Number.isInteger(scope.returned) ||
+    scope.returned < 0 ||
+    typeof scope.limit !== "number" ||
+    !Number.isInteger(scope.limit) ||
+    scope.limit < 0 ||
+    scope.limit > 50
+  ) {
+    return null;
+  }
+  const requested = scope.requested
+    .slice(0, 50)
+    .filter((item): item is string => typeof item === "string" && MARKET_SYMBOL_PATTERN.test(item));
+
+  if (!Array.isArray(raw.rows)) return null;
+  const rows = raw.rows.slice(0, 50).flatMap((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
+    const row = entry as Record<string, unknown>;
+    const symbol =
+      typeof row.symbol === "string" && MARKET_SYMBOL_PATTERN.test(row.symbol) ? row.symbol : null;
+    const price = typeof row.price === "number" && Number.isFinite(row.price) ? row.price : null;
+    const currency =
+      typeof row.currency === "string" && MARKET_CURRENCY_PATTERN.test(row.currency)
+        ? row.currency
+        : null;
+    const rowObservedAt = macroTimestamp(row.observedAt);
+    const changePercent = row.changePercent === undefined ? null : finiteOrNull(row.changePercent);
+    const marketCap = row.marketCap === undefined ? null : finiteOrNull(row.marketCap);
+    if (
+      symbol === null ||
+      price === null ||
+      currency === null ||
+      rowObservedAt === null ||
+      changePercent === undefined ||
+      marketCap === undefined
+    ) {
+      return [];
+    }
+    return [
+      {
+        symbol,
+        price,
+        currency,
+        changePercent,
+        marketCap,
+        observedAt: rowObservedAt,
+      },
+    ];
+  });
+
+  if (!raw.coverage || typeof raw.coverage !== "object" || Array.isArray(raw.coverage)) {
+    return null;
+  }
+  const coverage = raw.coverage as Record<string, unknown>;
+  if (coverage.complete !== false || !Array.isArray(coverage.missingSymbols)) return null;
+  const missingSymbols = coverage.missingSymbols
+    .slice(0, 50)
+    .filter((item): item is string => typeof item === "string" && MARKET_SYMBOL_PATTERN.test(item));
+
+  const projected: Record<string, unknown> = {
+    view,
+    sampleScope: {
+      kind,
+      requested,
+      returned: scope.returned,
+      limit: scope.limit,
+    },
+    observedAt,
+    rows,
+    coverage: {
+      missingSymbols,
+      complete: false,
+    },
+    sourceUrl,
+    asOf,
+  };
+
+  if (raw.termStructure !== undefined) {
+    const projectedTermStructure = vixTermStructureView(raw.termStructure);
+    if (projectedTermStructure !== null) {
+      projected.termStructure = projectedTermStructure;
+    }
+  }
+
+  return projected;
 }
 
 function macroSeriesView(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const raw = value as Record<string, unknown>;
   const seriesId = raw.seriesId;
+  if (typeof seriesId !== "string" || !Object.hasOwn(MACRO_SERIES_META, seriesId)) return null;
+  const meta = MACRO_SERIES_META[seriesId as keyof typeof MACRO_SERIES_META];
   const source = raw.source;
   const frequency = raw.frequency;
   const unit = raw.unit;
   if (
-    typeof seriesId !== "string" ||
-    !macroSeriesIds.has(seriesId) ||
-    (source !== "BLS" && source !== "Treasury") ||
-    (frequency !== "monthly" && frequency !== "daily") ||
-    (unit !== "index" && unit !== "percent") ||
-    (source === "BLS" && frequency !== "monthly") ||
-    (source === "Treasury" && frequency !== "daily") ||
-    (seriesId === "CUSR0000SA0" && unit !== "index") ||
-    (seriesId !== "CUSR0000SA0" && unit !== "percent") ||
+    source !== meta.source ||
+    frequency !== meta.frequency ||
+    unit !== meta.unit ||
     typeof raw.title !== "string" ||
     raw.title.length === 0 ||
     raw.title.length > 160 ||
@@ -470,6 +665,7 @@ function macroSeriesView(value: unknown): Record<string, unknown> | null {
   if (
     !asOf ||
     !sourceUrl ||
+    sourceUrl !== meta.sourceUrl ||
     !Array.isArray(raw.periods) ||
     !coverage ||
     typeof requested !== "number" ||
@@ -488,9 +684,7 @@ function macroSeriesView(value: unknown): Record<string, unknown> | null {
     if (
       typeof row.period !== "string" ||
       row.period.length > 20 ||
-      typeof row.date !== "string" ||
-      !macroDatePattern.test(row.date) ||
-      !Number.isFinite(Date.parse(`${row.date}T00:00:00Z`)) ||
+      !isDate(row.date) ||
       (typeof row.value !== "number" && row.value !== null) ||
       (typeof row.value === "number" && !Number.isFinite(row.value)) ||
       !macroTimestamp(row.observationAt)
@@ -510,7 +704,10 @@ function macroSeriesView(value: unknown): Record<string, unknown> | null {
   });
   const missingPeriods = coverage.missingPeriods
     .slice(0, 366)
-    .filter((period): period is string => typeof period === "string" && period.length <= 20);
+    .filter(
+      (period): period is string =>
+        typeof period === "string" && (isDate(period) || /^\d{4}-M(?:0[1-9]|1[0-2])$/.test(period)),
+    );
   return {
     seriesId,
     title: raw.title,
@@ -740,6 +937,8 @@ function dcfInputsView(value: unknown, ids: unknown): unknown {
 
 function publicUrl(url: string | null | undefined): string | null {
   if (!url) return null;
+  const verifiedMacroUrl = macroSourceUrl(url);
+  if (verifiedMacroUrl !== null) return verifiedMacroUrl;
   try {
     const parsed = new URL(url);
     if (
@@ -750,7 +949,11 @@ function publicUrl(url: string | null | undefined): string | null {
       parsed.hash
     )
       return null;
-    if (parsed.hostname === "finance.yahoo.com" && parsed.pathname === "/lookup/" && !parsed.search)
+    if (
+      parsed.hostname === "finance.yahoo.com" &&
+      (parsed.pathname === "/lookup/" || parsed.pathname === "/markets/") &&
+      !parsed.search
+    )
       return parsed.href;
     if (
       parsed.hostname === "finance.yahoo.com" &&
@@ -865,11 +1068,13 @@ export function evidenceView(record: EvidenceRecord): EvidenceRecord {
     ? projectYahooResearch(record.source, record.rawPayload)
     : record.kind === "data" && record.source === "macro:series"
       ? macroSeriesView(record.rawPayload)
-      : record.kind === "data" && record.source === "polymarket:prediction_markets"
-        ? predictionMarketView(record.rawPayload)
-        : fields
-              ? (project(record.rawPayload, fields) ?? null)
-              : null;
+      : record.kind === "data" && record.source === "yahoo:markets"
+        ? yahooMarketsView(record.rawPayload)
+        : record.kind === "data" && record.source === "polymarket:prediction_markets"
+          ? predictionMarketView(record.rawPayload)
+          : fields
+            ? (project(record.rawPayload, fields) ?? null)
+            : null;
   const raw = record.rawPayload as Record<string, unknown> | null;
   const dcfInputs =
     record.kind === "compute" && record.source === "quant:dcf" && raw?.dcfInputs !== undefined

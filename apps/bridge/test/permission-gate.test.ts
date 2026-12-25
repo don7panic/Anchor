@@ -697,7 +697,7 @@ describe("agent-profiles", () => {
 
     // Upstream data source 429 must classify as DATA_SOURCE_ERROR, not ENGINE_QUOTA_OR_AUTH
     expect(
-      classifyAgentError("agy", "SEC EDGAR returned HTTP 429 rate limit", {
+      classifyAgentError("agy", "Longbridge returned HTTP 429 rate limit", {
         configPath: missingConfig,
       }),
     ).toBe("DATA_SOURCE_ERROR");

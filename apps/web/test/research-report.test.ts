@@ -353,45 +353,23 @@ it("chooses the best single frozen history per period independent of input order
   expect(selectMarketHistory([sparse, long, short], "1Y")).toBe(long);
 });
 
-it("renders cross-symbol quote and SEC fact context with actual annual and quarter dates", async () => {
+it("renders cross-symbol quote, unattributed data, and compute input context without session ticker fallback", async () => {
   const b = bundle();
   const msft = "ev_55555555";
-  const annual = "ev_66666666";
-  const quarterly = "ev_77777777";
-  const missing = "ev_88888888";
-  const calc = "ev_99999999";
+  const financialReport = "ev_66666666";
+  const calc = "ev_77777777";
+  const partialCalc = "ev_88888888";
   addRecord(b, evidence(msft));
   b.marketSnapshots?.push({ ...quote, symbol: "MSFT", evidenceId: msft });
-  const sec = (
-    id: string,
-    ticker: string | null,
-    cik: string,
-    start: string | null,
-    end: string,
-    fp: string | null,
-  ): EvidenceRecord => ({
-    ...evidence(id, "data", "sec:company_facts"),
-    title: `Longbridge Company Facts: ${ticker ?? cik}`,
-    url: `https://www.sec.gov/edgar/browse/?CIK=${cik}`,
+  addRecord(b, {
+    ...evidence(financialReport, "data", "longport:financial_report"),
+    title: "Longbridge Financial Report: AAPL",
     rawPayload: {
-      ticker,
-      cik,
-      metrics: {
-        revenue: {
-          value: 100,
-          unit: "USD",
-          start,
-          end,
-          fy: fp ? 2026 : null,
-          fp,
-          filed: "2026-12-01",
-        },
-      },
+      ticker: "AAPL",
+      currency: "USD",
+      revenue: 100,
     },
   });
-  addRecord(b, sec(annual, "AAPL", "0000320193", "2025-09-28", "2026-09-26", "FY"));
-  addRecord(b, sec(quarterly, "MSFT", "0000789019", "2026-07-01", "2026-09-30", "Q1"));
-  addRecord(b, sec(missing, null, "0000001234", null, "2026-06-30", null));
   addRecord(b, {
     ...evidence(calc, "compute", "quant:correlation"),
     rawPayload: {
@@ -401,14 +379,22 @@ it("renders cross-symbol quote and SEC fact context with actual annual and quart
       to: "2026-12-19",
     },
   });
+  addRecord(b, {
+    ...evidence(partialCalc, "compute", "quant:correlation"),
+    rawPayload: {
+      inputEvidenceIds: [qid, financialReport],
+      correlation: 0.25,
+      from: "2026-01-01",
+      to: "2026-12-19",
+    },
+  });
   const analysis = b.researchOverview?.analyses?.[0];
   if (!analysis) throw new Error("missing fixture analysis");
   analysis.metrics?.push(
     { label: "trailingPE", value: 28.4, unit: "x", asOf: date, evidenceId: msft },
-    { label: "revenue", value: 100, unit: "USD", asOf: "2026-09-26", evidenceId: annual },
-    { label: "revenue", value: 100, unit: "USD", asOf: "2026-09-30", evidenceId: quarterly },
-    { label: "revenue", value: 100, unit: "USD", asOf: "2026-06-30", evidenceId: missing },
+    { label: "revenue", value: 100, unit: "USD", asOf: "2026-09-26", evidenceId: financialReport },
     { label: "correlation", value: 0.5, unit: "pure", asOf: date, evidenceId: calc },
+    { label: "correlation", value: 0.25, unit: "pure", asOf: date, evidenceId: partialCalc },
   );
   const wrapper = mount(ReportReader, {
     props: { bundle: b, ticker: "AAPL", portfolio: true },
@@ -418,17 +404,13 @@ it("renders cross-symbol quote and SEC fact context with actual annual and quart
   const rows = wrapper.findAll('[data-testid="analysis-metric"]').map((row) => row.text());
   expect(rows[0]).toContain("标的 AAPL");
   expect(rows[1]).toContain("标的 MSFT");
-  expect(rows[2]).toContain("标的 AAPL");
-  expect(rows[2]).toContain("2025-09-28 — 2026-09-26");
-  expect(rows[2]).toContain("2026 / FY");
-  expect(rows[3]).toContain("标的 MSFT");
-  expect(rows[3]).toContain("2026-07-01 — 2026-09-30");
-  expect(rows[3]).toContain("2026 / Q1");
-  expect(rows[4]).toContain("标的 未确认");
-  expect(rows[4]).toContain("起始未提供 — 2026-06-30");
-  expect(rows[4]).toContain("财年未提供 / 财期未提供");
-  expect(rows[5]).toContain("标的 未确认 · 输入标的 AAPL / MSFT");
-  expect(rows[5]).toContain("2026-01-01 — 2026-12-19");
+  expect(rows[2]).toContain("标的 未确认");
+  expect(rows[2]).toContain("数据截止 2026-09-26");
+  expect(rows[2]).not.toContain("标的 AAPL");
+  expect(rows[3]).toContain("标的 未确认 · 输入标的 AAPL / MSFT");
+  expect(rows[3]).toContain("2026-01-01 — 2026-12-19");
+  expect(rows[4]).toContain("标的 未确认 · 输入标的 AAPL / 部分未确认");
+  expect(rows[4]).toContain("2026-01-01 — 2026-12-19");
   wrapper.unmount();
 });
 

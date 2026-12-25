@@ -116,10 +116,17 @@ function parseStoredCredentials(raw: unknown): StoredCredentials {
       "longport",
     );
     if (oauthAccessToken !== undefined) longport.oauthAccessToken = oauthAccessToken;
-    const oauthRefreshToken = readOptionalNonEmptyString(rawLongport, "oauthRefreshToken", "longport");
+    const oauthRefreshToken = readOptionalNonEmptyString(
+      rawLongport,
+      "oauthRefreshToken",
+      "longport",
+    );
     if (oauthRefreshToken !== undefined) longport.oauthRefreshToken = oauthRefreshToken;
     if (rawLongport.oauthExpiresAt !== undefined) {
-      if (typeof rawLongport.oauthExpiresAt !== "number" || !Number.isFinite(rawLongport.oauthExpiresAt)) {
+      if (
+        typeof rawLongport.oauthExpiresAt !== "number" ||
+        !Number.isFinite(rawLongport.oauthExpiresAt)
+      ) {
         throw new Error('Invalid credentials field "longport.oauthExpiresAt": expected number');
       }
       longport.oauthExpiresAt = rawLongport.oauthExpiresAt;
@@ -228,7 +235,10 @@ export class CredentialsStore {
       if (oauthAccessToken !== undefined) merged.oauthAccessToken = oauthAccessToken;
       const oauthRefreshToken =
         input.longport.oauthRefreshToken !== undefined
-          ? normalizeRequiredInputString(input.longport.oauthRefreshToken, "longport.oauthRefreshToken")
+          ? normalizeRequiredInputString(
+              input.longport.oauthRefreshToken,
+              "longport.oauthRefreshToken",
+            )
           : existing.longport?.oauthRefreshToken;
       if (oauthRefreshToken !== undefined) merged.oauthRefreshToken = oauthRefreshToken;
       const oauthExpiresAt = input.longport.oauthExpiresAt ?? existing.longport?.oauthExpiresAt;

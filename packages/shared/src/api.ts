@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { clarificationAnswerSchema, clarificationSetSchema } from "./clarification.js";
 import { researchModeSchema, sessionStatusSchema, workbenchEventSchema } from "./events.js";
 import { evidenceRecordSchema, reportBundleSchema } from "./evidence.js";
 
@@ -224,6 +225,7 @@ export type CreateSessionRequest = z.infer<typeof createSessionRequestSchema>;
 
 export const sessionTurnStatusSchema = z.enum([
   "RUNNING",
+  "AWAITING_CLARIFICATION",
   "COMPLETED",
   "PAUSED_QUOTA",
   "INTERRUPTED",
@@ -276,8 +278,19 @@ export const sessionDetailResponseSchema = z.object({
   report: reportBundleSchema.nullable(),
   evidence: z.array(evidenceRecordSchema),
   events: z.array(workbenchEventSchema).optional(),
+  pendingClarification: clarificationSetSchema.nullable().optional(),
 });
 export type SessionDetailResponse = z.infer<typeof sessionDetailResponseSchema>;
+
+export const submitClarificationResponseSchema = z.object({
+  set: clarificationSetSchema,
+  answer: clarificationAnswerSchema.optional(),
+  answers: z.array(clarificationAnswerSchema).optional(),
+  resumed: z.boolean().optional(),
+  session: researchSessionSchema.optional(),
+  turn: sessionTurnSchema.optional(),
+});
+export type SubmitClarificationResponse = z.infer<typeof submitClarificationResponseSchema>;
 
 export const skillGroupSchema = z.enum(["Companies", "Valuation", "Markets", "Risk"]);
 export type SkillGroup = z.infer<typeof skillGroupSchema>;

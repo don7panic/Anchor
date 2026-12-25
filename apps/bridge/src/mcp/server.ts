@@ -36,8 +36,11 @@ import {
 } from "./passthrough-proxy.js";
 import { DataSourceError } from "./providers/data-source-error.js";
 import {
+  ALL_MACRO_SERIES_IDS,
+  MARKET_PRESET_NAMES,
   type MacroSeriesOptions,
   type MacroSeriesResult,
+  type MarketPreset,
   type MarketViewOptions,
   type MarketViewResult,
   fetchMacroSeries,
@@ -48,8 +51,12 @@ import {
   type PredictionMarketSearchResult,
   fetchPolymarketPredictionMarkets,
 } from "./providers/polymarket.js";
-const isDateString = (value: unknown): value is string =>
-  typeof value === "string" && /^\\d{4}-\\d{2}-\\d{2}$/.test(value);
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const isDateString = (value: unknown): value is string => {
+  if (typeof value !== "string" || !ISO_DATE_RE.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+};
 const isCurrencyCode = (value: unknown): value is string =>
   typeof value === "string" && /^[A-Z]{3}$/.test(value);
 const isUnitString = (value: unknown): value is string =>
@@ -295,6 +302,7 @@ export interface RegisterRunOptions {
   maxToolCalls?: number | undefined;
   sharedBudget?: { used: number; limit: number; softLimit?: number | undefined } | undefined;
   allowDelegation?: boolean | undefined;
+  allowClarification?: boolean | undefined;
   specialistRole?: SpecialistRole | undefined;
   turnId?: string | undefined;
   generation?: number | undefined;
@@ -312,6 +320,7 @@ interface RunContext {
   readonly generation: number;
   lifecycle: RunLifecycleState;
   allowDelegation: boolean;
+  allowClarification: boolean;
   specialistRole?: SpecialistRole | undefined;
   specialistToolAllowlist?: ReadonlySet<string> | undefined;
   toolsListed: boolean;
@@ -419,18 +428,6 @@ interface ScreenInputRow {
 }
 
 const MARKET_SYMBOL_RE = /^[A-Z0-9^=._-]{1,20}$/;
-const MARKET_PRESET_NAMES = ["major_indices", "sector_etfs", "fx_commodity"] as const;
-const MACRO_SERIES_IDS = [
-  "CUSR0000SA0",
-  "LNS14000000",
-  "DGS1",
-  "DGS2",
-  "DGS5",
-  "DGS7",
-  "DGS10",
-  "DGS20",
-  "DGS30",
-] as const;
 
 const BUILTIN_TOOLS: readonly McpToolDefinition[] = [
   {
@@ -550,12 +547,12 @@ const BUILTIN_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "markets",
     description:
-      "Fetch a bounded Yahoo market cross-section for explicit symbols, one of major_indices, sector_etfs or fx_commodity, or a bounded Yahoo screener. The sample and coverage are explicit and do not represent the full market. Automatically persisted as ev_<8hex>.",
+      "Fetch a bounded Yahoo market cross-section for explicit symbols, one of major_indices, sector_etfs, fx_commodity, vix_term_structure (with termStructure regime summary), cross_asset, commodities, or global_indices, or a bounded Yahoo screener. The sample and coverage are explicit and do not represent the full market. Automatically persisted as ev_<8hex>.",
     inputSchema: {
       type: "object",
       properties: {
         symbols: { type: "array", items: { type: "string" }, maxItems: 50 },
-        preset: { type: "string", enum: ["major_indices", "sector_etfs", "fx_commodity"] },
+        preset: { type: "string", enum: [...MARKET_PRESET_NAMES] },
         screener: { type: "string", maxLength: 40 },
         limit: { type: "integer", minimum: 1, maximum: 50 },
       },
@@ -578,13 +575,13 @@ const BUILTIN_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "macro_series",
     description:
-      "Fetch a bounded public BLS CPI or unemployment series, or a Treasury constant-maturity yield series such as DGS10. Each observation retains frequency, unit, observation date, release-time knowledge and source coverage. Automatically persisted as ev_<8hex>.",
+      "Fetch a bounded public BLS (CPI/unemployment), Treasury constant-maturity yield (DGS1..DGS30), or FRED public CSV macroeconomic series (GDPC1, PAYEMS, ICSA, PCEPILFE, CPILFESL, T10YIE, T5YIE, DFF, SOFR, T10Y2Y, BAMLH0A0HYM2, BAMLC0A0CM, VIXCLS). Each observation retains frequency, unit, observation date, release-time knowledge and source coverage. Automatically persisted as ev_<8hex>.",
     inputSchema: {
       type: "object",
       properties: {
         seriesId: {
           type: "string",
-          enum: ["CUSR0000SA0", "LNS14000000", "DGS1", "DGS2", "DGS5", "DGS10", "DGS30"],
+          enum: [...ALL_MACRO_SERIES_IDS],
         },
         startYear: { type: "integer", minimum: 1900, maximum: 9999 },
         endYear: { type: "integer", minimum: 1900, maximum: 9999 },
@@ -1159,6 +1156,7 @@ export class AnchorMcpHttpServer {
       terminalReadOnly: options?.terminalReadOnly ?? false,
       terminalNoTools: options?.terminalNoTools ?? false,
       allowDelegation: options?.allowDelegation ?? true,
+      allowClarification: options?.allowClarification ?? true,
       ...(options?.specialistRole !== undefined
         ? {
             specialistRole: options.specialistRole,
@@ -1462,7 +1460,11 @@ export class AnchorMcpHttpServer {
       const tools: Array<Record<string, unknown>> = BUILTIN_TOOLS.filter((tool) =>
         isToolAllowedForRun(run, tool.name),
       ).map((tool) => ({ ...tool }));
-      if (!run.specialistRole && isToolAllowedForRun(run, ASK_USER_TOOL_DEFINITION.name)) {
+      if (
+        !run.specialistRole &&
+        run.allowClarification &&
+        isToolAllowedForRun(run, ASK_USER_TOOL_DEFINITION.name)
+      ) {
         tools.push({ ...ASK_USER_TOOL_DEFINITION });
       }
       if (run.allowDelegation && isToolAllowedForRun(run, RUN_AGENT_TOOL_DEFINITION.name)) {
@@ -1572,7 +1574,13 @@ export class AnchorMcpHttpServer {
             true,
           );
         }
-        if (run.specialistRole || run.catalogOnly || run.terminalNoTools || run.terminalReadOnly) {
+        if (
+          run.specialistRole ||
+          run.catalogOnly ||
+          run.terminalNoTools ||
+          run.terminalReadOnly ||
+          !run.allowClarification
+        ) {
           return textResult(
             {
               error: "ask_user is available only to the main research run.",
@@ -1960,7 +1968,8 @@ export class AnchorMcpHttpServer {
       return {
         result: textResult(
           {
-            error: error instanceof Error ? error.message : "Failed to create clarification request.",
+            error:
+              error instanceof Error ? error.message : "Failed to create clarification request.",
             code: "CLARIFICATION_PERSISTENCE_FAILED",
           },
           true,
@@ -2217,9 +2226,7 @@ export class AnchorMcpHttpServer {
         ((options?: MarketViewOptions): Promise<unknown> => fetchYahooMarketView(options));
       const marketOptions: MarketViewOptions = {
         ...(normalizedSymbols ? { symbols: [...new Set(normalizedSymbols)] as string[] } : {}),
-        ...(typeof preset === "string"
-          ? { preset: preset as "major_indices" | "sector_etfs" | "fx_commodity" }
-          : {}),
+        ...(typeof preset === "string" ? { preset: preset as MarketPreset } : {}),
         ...(typeof screener === "string" ? { screener } : {}),
         ...(typeof limit === "number" ? { limit } : {}),
         ...this.options.yahooProviderOptions,
@@ -2272,7 +2279,7 @@ export class AnchorMcpHttpServer {
       (typeof value === "number" && Number.isInteger(value) && value >= 1900 && value <= 9999);
     const validSeriesId =
       typeof seriesId === "string" &&
-      (MACRO_SERIES_IDS as readonly string[]).includes(seriesId.trim());
+      (ALL_MACRO_SERIES_IDS as readonly string[]).includes(seriesId.trim());
     const validLimit =
       limit === undefined ||
       (typeof limit === "number" && Number.isInteger(limit) && limit >= 1 && limit <= 366);

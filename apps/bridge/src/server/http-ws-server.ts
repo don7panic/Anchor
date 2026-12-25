@@ -9,12 +9,13 @@ import {
 import type { AddressInfo, Socket } from "node:net";
 import path from "node:path";
 import {
+  type ClarificationAnswer,
   type DatasourceConfig,
   type PreflightAgent,
   type WorkbenchEvent,
   cancelSessionResponseSchema,
   catalogRequestSchema,
-  clarificationAnswerSchema,
+  clarificationAnswerRequestSchema,
   createSessionRequestSchema,
   createSessionResponseSchema,
   createTurnRequestSchema,
@@ -34,6 +35,7 @@ import {
   resumeSessionRequestSchema,
   resumeSessionResponseSchema,
   sessionDetailResponseSchema,
+  submitClarificationResponseSchema,
   updateDatasourcesRequestSchema,
   wsClientFrameSchema,
   wsEventFrameSchema,
@@ -51,9 +53,9 @@ import {
   extractDiscoveredLongportCredentials,
 } from "../config/mcp-discovery.js";
 import type { AnchorRepository } from "../db/repository.js";
+import type { LongbridgeOAuth } from "../mcp/longbridge-oauth.js";
 import type { LongportLifecycle } from "../mcp/longport-lifecycle.js";
 import { syncLongbridgePortfolio } from "../mcp/portfolio-sync.js";
-import type { LongbridgeOAuth } from "../mcp/longbridge-oauth.js";
 import type { AnchorMcpHttpServer } from "../mcp/server.js";
 import type { RunManager } from "../orchestrator/run-manager.js";
 import { listSkillSummaries } from "../skills/loader.js";
@@ -149,12 +151,19 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown): void 
 }
 
 function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char] ?? char);
+  return value.replace(
+    /[&<>"']/g,
+    (char) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char] ?? char,
+  );
 }
 
 function sendHtml(res: ServerResponse, statusCode: number, body: string): void {
-  res.writeHead(statusCode, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-  res.end("<!doctype html><meta charset=\"utf-8\">" + body);
+  res.writeHead(statusCode, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
+  res.end(`<!doctype html><meta charset="utf-8">${body}`);
 }
 
 function writeUpgradeError(socket: Socket, statusCode: number, statusText: string): void {
@@ -674,18 +683,35 @@ export class AnchorHttpWsServer {
     // Anchor's localhost session cookie. Handle this callback before the normal
     // API session gate, then authenticate the authorization state internally.
     if (pathname === "/api/datasources/longbridge/oauth/callback") {
-      if (method !== "GET") { sendJson(res, 405, { error: "Method Not Allowed" }); return; }
+      if (method !== "GET") {
+        sendJson(res, 405, { error: "Method Not Allowed" });
+        return;
+      }
       const error = url.searchParams.get("error");
-      if (error) { sendHtml(res, 400, "<h1>Longbridge 授权失败</h1><p>" + escapeHtml(error) + "</p>"); return; }
+      if (error) {
+        sendHtml(res, 400, `<h1>Longbridge 授权失败</h1><p>${escapeHtml(error)}</p>`);
+        return;
+      }
       const code = url.searchParams.get("code");
       const state = url.searchParams.get("state");
-      if (!code || !state || !this.options.longbridgeOAuth) { sendHtml(res, 400, "<h1>Longbridge 授权回调无效</h1>"); return; }
+      if (!code || !state || !this.options.longbridgeOAuth) {
+        sendHtml(res, 400, "<h1>Longbridge 授权回调无效</h1>");
+        return;
+      }
       try {
         await this.options.longbridgeOAuth.complete(code, state);
         await this.options.longport?.refresh();
-        sendHtml(res, 200, "<h1>Longbridge 已连接</h1><p>可以返回 Anchor 继续使用。</p><script>window.close()</script>");
+        sendHtml(
+          res,
+          200,
+          "<h1>Longbridge 已连接</h1><p>可以返回 Anchor 继续使用。</p><script>window.close()</script>",
+        );
       } catch (e) {
-        sendHtml(res, 502, "<h1>Longbridge 授权失败</h1><p>" + escapeHtml(e instanceof Error ? e.message : "token exchange failed") + "</p>");
+        sendHtml(
+          res,
+          502,
+          `<h1>Longbridge 授权失败</h1><p>${escapeHtml(e instanceof Error ? e.message : "token exchange failed")}</p>`,
+        );
       }
       return;
     }
@@ -869,13 +895,21 @@ export class AnchorHttpWsServer {
     }
 
     if (pathname === "/api/datasources/longbridge/oauth/start") {
-      if (method !== "POST") { sendJson(res, 405, { error: "Method Not Allowed" }); return; }
-      if (!this.options.longbridgeOAuth) { sendJson(res, 503, { error: "Longbridge OAuth unavailable" }); return; }
-      const redirectUri = "http://" + (req.headers.host ?? "127.0.0.1:3847") + "/api/datasources/longbridge/oauth/callback";
+      if (method !== "POST") {
+        sendJson(res, 405, { error: "Method Not Allowed" });
+        return;
+      }
+      if (!this.options.longbridgeOAuth) {
+        sendJson(res, 503, { error: "Longbridge OAuth unavailable" });
+        return;
+      }
+      const redirectUri = `http://${req.headers.host ?? "127.0.0.1:3847"}/api/datasources/longbridge/oauth/callback`;
       try {
         sendJson(res, 200, await this.options.longbridgeOAuth.start(redirectUri));
       } catch (error) {
-        sendJson(res, 502, { error: error instanceof Error ? error.message : "Longbridge OAuth start failed" });
+        sendJson(res, 502, {
+          error: error instanceof Error ? error.message : "Longbridge OAuth start failed",
+        });
       }
       return;
     }
@@ -964,24 +998,115 @@ export class AnchorHttpWsServer {
       }
 
       try {
-        const answer = clarificationAnswerSchema.parse(bodyResult.value);
-        if (answer.answerToTurnId !== turnId) {
+        this.runManager.reconcileExpiredClarification(sessionId);
+        const parsedRequest = clarificationAnswerRequestSchema.parse(bodyResult.value);
+        if (parsedRequest.answerToTurnId !== turnId) {
           sendJson(res, 400, { error: "answerToTurnId does not match turnId" });
           return;
         }
 
-        const result = this.repository.answerClarification(sessionId, answer);
+        const existingSet = this.repository.getClarificationSet(sessionId, turnId);
+        if (existingSet !== null && existingSet.status !== "pending") {
+          sendJson(res, 400, { error: "Clarification set is not pending" });
+          return;
+        }
+
+        const turn = this.repository.getTurn(turnId);
+        if (this.runManager.isRunning(sessionId) || turn?.status === "RUNNING") {
+          sendJson(res, 409, { error: "Session already has an active run" });
+          return;
+        }
+        const shouldResume =
+          turn !== null && turn.sessionId === sessionId && turn.status === "AWAITING_CLARIFICATION";
+
+        if (shouldResume) {
+          this.runManager.assertCanResumeAfterClarification(sessionId, turnId);
+        }
+
+        const nowMs = this.runManager.getCurrentTimeMs();
+        if ("answers" in parsedRequest) {
+          const batchResult = this.repository.answerClarificationBatch(
+            sessionId,
+            parsedRequest,
+            nowMs,
+          );
+          for (const answer of batchResult.answers) {
+            const event = this.repository.appendEvent({
+              type: "question.answered",
+              sessionId,
+              turnId,
+              payload: answer,
+            });
+            this.broadcastEvent(event);
+          }
+
+          if (!shouldResume) {
+            const payload = submitClarificationResponseSchema.parse({
+              set: batchResult.set,
+              answers: batchResult.answers,
+            });
+            sendJson(res, 200, payload);
+            return;
+          }
+
+          const handle = this.runManager.resumeAfterClarification(
+            sessionId,
+            turnId,
+            batchResult.set,
+            batchResult.answers,
+          );
+          void handle.done.catch(() => {});
+          const updatedSession = this.repository.getSession(sessionId);
+          const payload = submitClarificationResponseSchema.parse({
+            set: batchResult.set,
+            answers: batchResult.answers,
+            resumed: true,
+            ...(updatedSession !== null ? { session: updatedSession } : {}),
+            turn: handle.turn,
+          });
+          sendJson(res, 200, payload);
+          return;
+        }
+
+        const singleResult = this.repository.answerClarification(sessionId, parsedRequest, nowMs);
         const event = this.repository.appendEvent({
           type: "question.answered",
           sessionId,
           turnId,
-          payload: answer,
+          payload: singleResult.answer,
         });
         this.broadcastEvent(event);
-        sendJson(res, 200, result);
+
+        if (!shouldResume) {
+          sendJson(res, 200, singleResult);
+          return;
+        }
+
+        const answersList: ClarificationAnswer[] = [singleResult.answer];
+        const handle = this.runManager.resumeAfterClarification(
+          sessionId,
+          turnId,
+          singleResult.set,
+          answersList,
+        );
+        void handle.done.catch(() => {});
+        const updatedSession = this.repository.getSession(sessionId);
+        const payload = submitClarificationResponseSchema.parse({
+          set: singleResult.set,
+          answer: singleResult.answer,
+          resumed: true,
+          ...(updatedSession !== null ? { session: updatedSession } : {}),
+          turn: handle.turn,
+        });
+        sendJson(res, 200, payload);
       } catch (error) {
         const message = error instanceof Error ? error.message : "Invalid clarification answer";
-        const statusCode = message === "Clarification set not found" ? 404 : 400;
+        const statusCode =
+          message === "Clarification set not found"
+            ? 404
+            : message.includes("already has an active run")
+              ? 409
+              : 400;
         sendJson(res, statusCode, { error: message });
       }
       return;
@@ -1185,6 +1310,7 @@ export class AnchorHttpWsServer {
   }
 
   private handleGetSessionDetail(res: ServerResponse, sessionId: string): void {
+    this.runManager.reconcileExpiredClarification(sessionId);
     const session = this.repository.getSession(sessionId);
     if (session === null) {
       sendJson(res, 404, { error: "Session not found" });
@@ -1199,6 +1325,10 @@ export class AnchorHttpWsServer {
     const sessionReport = latestCompletedReport ?? latestSnapshot?.bundle ?? null;
     const evidence = this.repository.listEvidence(sessionId);
     const events = this.repository.listEventsAfter(sessionId, 0);
+    const pendingClarification =
+      session.status === "RUNNING" || this.runManager.isRunning(sessionId)
+        ? null
+        : this.runManager.getPendingClarification(sessionId);
 
     const payload = sessionDetailResponseSchema.parse({
       session,
@@ -1209,6 +1339,7 @@ export class AnchorHttpWsServer {
       report: sessionReport ? reportView(sessionReport) : null,
       evidence: evidence.map(evidenceView),
       events: events.map((event) => this.publicEvent(event)),
+      pendingClarification,
     });
     sendJson(res, 200, payload);
   }
@@ -1256,7 +1387,10 @@ export class AnchorHttpWsServer {
       void handle.done.catch(() => {});
     } catch (error) {
       const message = error instanceof Error ? error.message : "Failed to start research turn";
-      const statusCode = message.includes("already has an active run") ? 409 : 400;
+      const statusCode =
+        message.includes("already has an active run") || message.startsWith("CLARIFICATION_PENDING")
+          ? 409
+          : 400;
       sendJson(res, statusCode, { error: message });
       return;
     }
@@ -1305,7 +1439,10 @@ export class AnchorHttpWsServer {
       void handle.done.catch(() => {});
     } catch (error) {
       const message = error instanceof Error ? error.message : "Failed to resume session";
-      const statusCode = message.includes("already has an active run") ? 409 : 400;
+      const statusCode =
+        message.includes("already has an active run") || message.startsWith("CLARIFICATION_PENDING")
+          ? 409
+          : 400;
       sendJson(res, statusCode, { error: message });
       return;
     }
@@ -1338,7 +1475,7 @@ export class AnchorHttpWsServer {
       return;
     }
 
-    if (existing.status === "RUNNING") {
+    if (existing.status === "RUNNING" || existing.status === "AWAITING_CLARIFICATION") {
       await this.runManager.cancelRun(sessionId);
     }
 

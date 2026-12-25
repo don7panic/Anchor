@@ -3,9 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { listSkillsResponseSchema, skillGroupSchema, specialistRoleSchema } from "@anchor/shared";
 import { describe, expect, it } from "vitest";
+import { calendarContext, withWeekday } from "../src/agents/calendar.js";
 import {
   AGENT_REPORT,
   ANCHOR_REFERENCES,
+  CLARIFICATION_DISCIPLINE,
   DATA_NOT_INSTRUCTIONS,
   PLAN_MODE_GUIDANCE,
   buildMainSystemPrompt,
@@ -106,7 +108,8 @@ describe("TC-P2-SKILL-01: 16 built-in skills, 4 specialists & Auto/Plan/Speciali
     const rendered = renderSkillPrompt("dcf-valuation", {
       question: "Build a 5-year DCF for MSFT",
       ticker: "MSFT",
-      priorEvidenceManifest: "- ev_a1b2c3d4 | longport_financial_report_key_metrics | 2026-12-19 | MSFT 10-K XBRL",
+      priorEvidenceManifest:
+        "- ev_a1b2c3d4 | longport_financial_report_key_metrics | 2026-12-19 | MSFT 10-K XBRL",
     });
     expect(rendered).toContain("# DCF Valuation SOP");
     expect(rendered).toContain("Build a 5-year DCF for MSFT");
@@ -249,7 +252,13 @@ describe("TC-P2-SKILL-01: 16 built-in skills, 4 specialists & Auto/Plan/Speciali
       skill: activeSkill,
       availableSkills: summaries,
       specialists: SPECIALISTS,
-      availableTools: ["yahoo_quote", "longport_financial_report_key_metrics", "quant_dcf", "use_skill", "run_agent"],
+      availableTools: [
+        "yahoo_quote",
+        "longport_financial_report_key_metrics",
+        "quant_dcf",
+        "use_skill",
+        "run_agent",
+      ],
       priorTurnsContext: "Turn 1 (plan): Agreed to focus on NVDA free cash flow sensitivity.",
       priorEvidenceManifest: "- ev_11223344 | yahoo_quote | 2026-12-19 | NVDA quote $140.00",
       calendarContext: "Today is 2026-12-19.",
@@ -308,5 +317,114 @@ describe("TC-P2-SKILL-01: 16 built-in skills, 4 specialists & Auto/Plan/Speciali
     expect(specialistPrompt).toContain(
       "Measure AAPL 1-year volatility, max drawdown, and beta vs SPY.",
     );
+  });
+});
+
+describe("TC-CAL: UTC calendar context and clarification prompt sections", () => {
+  it("TC-CAL-01: formats UTC ISO dates with weekday including year boundaries", () => {
+    expect(withWeekday("2026-12-24")).toBe("2026-12-24 (Thursday)");
+    expect(withWeekday("2026-01-01")).toBe("2026-01-01 (Thursday)");
+  });
+
+  it("TC-CAL-02: builds UTC calendarContext with today and the 7 preceding days", () => {
+    const context = calendarContext(new Date("2026-12-24T16:30:00Z"));
+    expect(context).toBe(
+      [
+        "Calendar (UTC): today is 2026-12-24 (Thursday). The 7 days before:",
+        "2026-12-23 (Wednesday), 2026-12-22 (Tuesday), 2026-12-21 (Monday),",
+        "2026-12-20 (Sunday), 2026-12-19 (Saturday), 2026-12-18 (Friday), 2026-12-17 (Thursday).",
+      ].join(" "),
+    );
+
+    const acrossYear = calendarContext(new Date("2026-01-03T00:00:00Z"));
+    expect(acrossYear).toContain("today is 2026-01-03 (Saturday)");
+    expect(acrossYear).toContain("2026-01-01 (Thursday)");
+    expect(acrossYear).toContain("2025-12-31 (Wednesday)");
+    expect(acrossYear).toContain("2025-12-27 (Saturday)");
+  });
+
+  it("TC-CAL-03: renders User Clarification Answers when provided and ask_user discipline otherwise", () => {
+    const summaries = listSkillSummaries();
+
+    const withoutClarification = buildMainSystemPrompt({
+      mode: "auto",
+      availableSkills: summaries,
+      specialists: SPECIALISTS,
+    });
+    assertCleanAnchorPrompt(withoutClarification);
+    expect(withoutClarification).toContain(CLARIFICATION_DISCIPLINE);
+    expect(withoutClarification).toContain("ask_user");
+    expect(withoutClarification).not.toContain("## User Clarification Answers");
+
+    const blankClarification = buildMainSystemPrompt({
+      mode: "auto",
+      availableSkills: summaries,
+      specialists: SPECIALISTS,
+      clarificationContext: "   \n  ",
+    });
+    expect(blankClarification).toContain(CLARIFICATION_DISCIPLINE);
+    expect(blankClarification).not.toContain("## User Clarification Answers");
+
+    const withClarification = buildMainSystemPrompt({
+      mode: "auto",
+      availableSkills: summaries,
+      specialists: SPECIALISTS,
+      clarificationContext:
+        "- Question (horizon): Preferred investment horizon?\n  User Answer: 12 months [Custom: focus on AI capex]",
+    });
+    assertCleanAnchorPrompt(withClarification);
+    expect(withClarification).toContain("## User Clarification Answers");
+    expect(withClarification).toContain("do NOT call `ask_user` again in this turn");
+    expect(withClarification).toContain("Preferred investment horizon?");
+    expect(withClarification).toContain("12 months [Custom: focus on AI capex]");
+    expect(withClarification).not.toContain(CLARIFICATION_DISCIPLINE);
+  });
+});
+
+describe("TC-DISC-01: specialist & skill discovery sync for FRED/Yahoo tools with zero SEC EDGAR", () => {
+  it("syncs macro_series and markets across macro/risk/quant specialists and macro-outlook/market-brief skills", () => {
+    const macro = getSpecialist("macro");
+    expect(macro.recommendedTools).toContain("macro_series");
+    expect(macro.recommendedTools).toContain("markets");
+    expect(macro.systemPrompt).toContain("macro_series");
+    expect(macro.systemPrompt).toContain("T10Y2Y");
+    expect(macro.systemPrompt).toContain("vix_term_structure");
+
+    const risk = getSpecialist("risk");
+    expect(risk.recommendedTools).toContain("markets");
+    expect(risk.recommendedTools).toContain("macro_series");
+    expect(risk.systemPrompt).toContain("vix_term_structure");
+    expect(risk.systemPrompt).toContain("BAMLH0A0HYM2");
+    expect(risk.systemPrompt).toContain("BAMLC0A0CM");
+    expect(risk.systemPrompt).toContain("VIXCLS");
+
+    const quant = getSpecialist("quant");
+    expect(quant.recommendedTools).toContain("markets");
+    expect(quant.systemPrompt).toContain("vix_term_structure");
+
+    const macroOutlook = loadCatalogSkill("macro-outlook");
+    expect(macroOutlook.recommendedTools).toContain("macro_series");
+    expect(macroOutlook.recommendedTools).toContain("markets");
+    expect(macroOutlook.body).toContain("FRED");
+    expect(macroOutlook.body).toContain("cross_asset");
+    expect(macroOutlook.body).toContain("vix_term_structure");
+
+    const marketBrief = loadCatalogSkill("market-brief");
+    expect(marketBrief.recommendedTools).toContain("markets");
+    expect(marketBrief.recommendedTools).toContain("macro_series");
+    expect(marketBrief.body).toContain("global_indices");
+    expect(marketBrief.body).toContain("commodities");
+    expect(marketBrief.body).toContain("vix_term_structure");
+
+    // Hard security/product invariant: zero SEC EDGAR references in specialists & skills
+    const secForbidden = /sec_filings|sec_statements|sec_company_facts|edgar|sec\.gov/i;
+    for (const specialist of SPECIALISTS) {
+      expect(specialist.systemPrompt).not.toMatch(secForbidden);
+      expect(specialist.recommendedTools.join(",")).not.toMatch(secForbidden);
+    }
+    for (const skill of BUILTIN_SKILL_CATALOG) {
+      expect(skill.body).not.toMatch(secForbidden);
+      expect(skill.recommendedTools.join(",")).not.toMatch(secForbidden);
+    }
   });
 });

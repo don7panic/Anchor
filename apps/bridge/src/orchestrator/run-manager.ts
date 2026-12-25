@@ -1,4 +1,6 @@
 import {
+  type ClarificationAnswer,
+  type ClarificationSet,
   DEFAULT_RESEARCH_PREFERENCE,
   type EvidenceRecord,
   type ModelCatalog,
@@ -29,6 +31,7 @@ import {
   type AcpSessionRunnerOptions,
   DEFAULT_SHUTDOWN_GRACE_MS,
 } from "../acp/session-runner.js";
+import { calendarContext } from "../agents/calendar.js";
 import {
   type AttachedEvidenceItem,
   type MainPromptSkill,
@@ -53,7 +56,9 @@ export const DEFAULT_RUN_TIMEOUT_MS = 10 * 60 * 1000;
 export const DEFAULT_MAX_TOOL_CALLS = 45;
 export const MAX_PRIOR_EVIDENCE_MANIFEST_BYTES = 4096;
 export const MAX_PRIOR_TURNS_CONTEXT_BYTES = 8192;
+export const MAX_CLARIFICATION_CONTEXT_BYTES = 4096;
 export const MAX_APPROVED_PLAN_BYTES = 32 * 1024;
+export const CLARIFICATION_TERMINATE_GRACE_MS = 100;
 export const DEFAULT_SKILL_ID = "equity-full-analysis";
 export const DEFAULT_SPECIALIST_MAX_CONCURRENCY = 4;
 export const DEFAULT_SPECIALIST_TIMEOUT_MS = 4 * 60 * 1000;
@@ -193,7 +198,7 @@ export interface RunResult {
   turnId: string;
   mode: ResearchMode;
   agentId: string;
-  status: "COMPLETED" | "PAUSED_QUOTA" | "INTERRUPTED" | "FAILED";
+  status: "COMPLETED" | "AWAITING_CLARIFICATION" | "PAUSED_QUOTA" | "INTERRUPTED" | "FAILED";
   reportId?: string;
   bundle?: ReportBundle;
   errorCode?: NormalizedErrorCode;
@@ -213,7 +218,8 @@ export interface RunHandle {
 type AbortReason =
   | { kind: "cancelled"; message: string }
   | { kind: "timeout"; message: string }
-  | { kind: "max_tool_calls"; message: string };
+  | { kind: "max_tool_calls"; message: string }
+  | { kind: "clarification"; message: string; set: ClarificationSet };
 
 interface QueuedSpecialist {
   subRunId: string;
@@ -265,6 +271,7 @@ interface ActiveRun {
   extraEnv?: Record<string, string>;
   timer: ReturnType<typeof setTimeout>;
   terminalTimer: ReturnType<typeof setTimeout>;
+  clarificationTimer?: ReturnType<typeof setTimeout> | undefined;
   runnerTermination: Promise<void> | undefined;
   specialistTermination?: Promise<void>;
   terminalRecovery?: Promise<void>;
@@ -471,6 +478,38 @@ function buildApprovedPlanContext(plan: SessionTurn, executionPrompt: string): s
   ].join("\n");
 }
 
+function formatClarificationContext(
+  set: ClarificationSet,
+  answers: readonly ClarificationAnswer[],
+  maxBytes = MAX_CLARIFICATION_CONTEXT_BYTES,
+): string {
+  const answerByQuestionId = new Map(answers.map((item) => [item.questionId, item]));
+  const lines: string[] = [];
+  for (const question of set.questions) {
+    const answer = answerByQuestionId.get(question.id);
+    if (answer === undefined) {
+      continue;
+    }
+    const option =
+      answer.optionId !== undefined
+        ? question.options.find((opt) => opt.id === answer.optionId)
+        : undefined;
+    const answerParts: string[] = [];
+    if (option !== undefined) {
+      answerParts.push(sanitizeSingleLine(option.label, 200));
+    } else if (answer.optionId !== undefined) {
+      answerParts.push(answer.optionId);
+    }
+    if (answer.customText !== undefined) {
+      answerParts.push(`Custom: ${sanitizeSingleLine(answer.customText, 600)}`);
+    }
+    lines.push(
+      `- Question (${question.id}): ${sanitizeSingleLine(question.prompt, 400)}\n  User Answer: ${answerParts.join(" | ")}`,
+    );
+  }
+  return truncateUtf8(lines.join("\n"), maxBytes);
+}
+
 class IncompleteReportError extends Error {}
 
 export function requireReport(
@@ -625,6 +664,40 @@ export class RunManager {
   private currentTimeMs(): number {
     const parsed = Date.parse(this.now());
     return Number.isFinite(parsed) ? parsed : Date.now();
+  }
+
+  getCurrentTimeMs(): number {
+    return this.currentTimeMs();
+  }
+
+  getPendingClarification(sessionId: string): ClarificationSet | null {
+    return this.repository.getPendingClarification(sessionId, this.currentTimeMs());
+  }
+
+  reconcileExpiredClarification(sessionId: string): boolean {
+    const session = this.repository.getSession(sessionId);
+    if (session === null || session.status !== "AWAITING_CLARIFICATION") {
+      return false;
+    }
+    const awaitingTurn = this.repository
+      .listTurns(sessionId)
+      .reverse()
+      .find((turn) => turn.status === "AWAITING_CLARIFICATION");
+    const reconciled = this.repository.reconcileExpiredClarification(
+      sessionId,
+      this.currentTimeMs(),
+    );
+    if (reconciled) {
+      this.emitEvent({
+        type: "session.state",
+        sessionId,
+        ...(awaitingTurn !== undefined ? { turnId: awaitingTurn.id } : {}),
+        status: "INTERRUPTED",
+        agentId: session.preferredAgent,
+        reason: "澄清问题已过期，研究已中断",
+      });
+    }
+    return reconciled;
   }
 
   private readCatalogCache(cacheKey: string, nowMs: number): ModelCatalog | undefined {
@@ -888,6 +961,40 @@ export class RunManager {
     // and recorded a failed tool.called event; research continues so the report can disclose the gap.
   }
 
+  /** Hook for `AnchorMcpHttpServerOptions.onClarificationAsked`. */
+  handleClarificationAsked(set: ClarificationSet): void {
+    const active = this.activeRuns.get(set.sessionId);
+    if (active === undefined || active.turnId !== set.turnId) {
+      return;
+    }
+    if (!this.claimTerminal(active)) {
+      return;
+    }
+
+    active.abortReason = {
+      kind: "clarification",
+      message: "等待用户澄清研究需求",
+      set,
+    };
+    clearTimeout(active.timer);
+    clearTimeout(active.terminalTimer);
+    this.flushPendingDelta(active);
+
+    // Do NOT unregister the MCP run or emit events synchronously here:
+    // allow the MCP `ask_user` HTTP 200 response to flush cleanly, then terminate runner/specialists.
+    const graceTimer = setTimeout(() => {
+      active.clarificationTimer = undefined;
+      void this.terminateAllSpecialists(
+        active,
+        active.abortReason?.message ?? "等待用户澄清研究需求",
+        "RUN_EXPIRED",
+      );
+      void this.terminateRunner(active);
+    }, CLARIFICATION_TERMINATE_GRACE_MS);
+    graceTimer.unref?.();
+    active.clarificationTimer = graceTimer;
+  }
+
   /**
    * Starts a research run for a session (Phase 1 compatible).
    * Automatically creates or binds a `session_turns` record when `turnId` is omitted.
@@ -923,9 +1030,13 @@ export class RunManager {
    * Rejects concurrent main turns on the same session before persisting a turn record.
    */
   startTurn(sessionId: string, input: StartTurnOptions): RunHandle {
+    this.reconcileExpiredClarification(sessionId);
     const session = this.repository.getSession(sessionId);
     if (session === null) {
       throw new Error(`Session "${sessionId}" not found`);
+    }
+    if (session.status === "AWAITING_CLARIFICATION") {
+      throw new Error("CLARIFICATION_PENDING: Session is awaiting clarification");
     }
 
     const mode: ResearchMode = input.mode ?? "auto";
@@ -981,9 +1092,13 @@ export class RunManager {
   }
 
   resumeRun(sessionId: string, options: ResumeRunOptions = {}): RunHandle {
+    this.reconcileExpiredClarification(sessionId);
     const session = this.repository.getSession(sessionId);
     if (session === null) {
       throw new Error(`Session "${sessionId}" not found`);
+    }
+    if (session.status === "AWAITING_CLARIFICATION") {
+      throw new Error("CLARIFICATION_PENDING: Session is awaiting clarification");
     }
 
     const savedConfig = this.sessionConfigs.get(sessionId);
@@ -1025,6 +1140,116 @@ export class RunManager {
       maxToolCalls: options.maxToolCalls ?? this.defaultMaxToolCalls,
       ...(options.extraEnv !== undefined ? { extraEnv: options.extraEnv } : {}),
     });
+  }
+
+  /**
+   * Pre-validates that a clarification answer can safely resume the turn BEFORE consuming the set.
+   */
+  assertCanResumeAfterClarification(sessionId: string, turnId: string): void {
+    if (this.activeRuns.has(sessionId)) {
+      throw new Error(`Session "${sessionId}" already has an active run`);
+    }
+    const session = this.repository.getSession(sessionId);
+    if (session === null) {
+      throw new Error(`Session "${sessionId}" not found`);
+    }
+    if (session.status !== "AWAITING_CLARIFICATION") {
+      throw new Error(`Session "${sessionId}" is not awaiting clarification`);
+    }
+    const turn = this.repository.getTurn(turnId);
+    if (turn === null || turn.sessionId !== sessionId || turn.status !== "AWAITING_CLARIFICATION") {
+      throw new Error(`Turn "${turnId}" is not awaiting clarification`);
+    }
+
+    const profile = this.resolveProfiles().find((item) => item.id === turn.agentId);
+    if (profile === undefined) {
+      throw new Error(`Unknown AI engine profile "${turn.agentId}"`);
+    }
+    this.assertEngineEnabled(turn.agentId);
+
+    const codexAcpCommand =
+      profile.id === "codex" && profile.command === "codex-acp"
+        ? resolveCodexAcpExecutable()
+        : undefined;
+    if (profile.id === "codex" && profile.command === "codex-acp" && !codexAcpCommand) {
+      throw new Error("Codex ACP adapter is unavailable");
+    }
+    if (codexAcpCommand && !resolveCodexExecutable()) {
+      throw new Error("Codex executable is unavailable");
+    }
+  }
+
+  /**
+   * Resumes the same turn after the user submits clarification answers, preserving
+   * `approvedPlanTurnId` and `requestedConfig`, injecting `clarificationContext`, and
+   * disabling `ask_user` to prevent clarification loops.
+   */
+  resumeAfterClarification(
+    sessionId: string,
+    turnId: string,
+    set: ClarificationSet,
+    answers: readonly ClarificationAnswer[],
+  ): RunHandle {
+    const session = this.repository.getSession(sessionId);
+    if (session === null) {
+      throw new Error(`Session "${sessionId}" not found`);
+    }
+    const turn = this.repository.getTurn(turnId);
+    if (turn === null || turn.sessionId !== sessionId) {
+      throw new Error(`Turn "${turnId}" not found`);
+    }
+
+    const clarificationContext = formatClarificationContext(set, answers);
+    const savedConfig = this.sessionConfigs.get(sessionId);
+    const skillId = turn.skillId ?? savedConfig?.skillId ?? this.defaultSkillId;
+
+    try {
+      const approvedPlan =
+        turn.approvedPlanTurnId === null || turn.approvedPlanTurnId === undefined
+          ? undefined
+          : this.resolveApprovedPlan(sessionId, turn.approvedPlanTurnId, false);
+
+      return this.launchTurn({
+        sessionId,
+        sessionTitle: session.title,
+        ticker: session.ticker ?? undefined,
+        agentId: turn.agentId,
+        mode: turn.mode,
+        prompt: turn.prompt,
+        selection: modelSelectionSchema.parse(turn.requestedConfig ?? {}),
+        turnId: turn.id,
+        ...(skillId !== undefined ? { skillId } : {}),
+        ...(approvedPlan !== undefined ? { approvedPlan } : {}),
+        clarificationContext,
+        allowClarification: false,
+        runTimeoutMs: this.defaultRunTimeoutMs,
+        maxToolCalls: this.defaultMaxToolCalls,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "澄清后续跑启动失败";
+      this.repository.updateTurnStatus(turn.id, "FAILED", {
+        completedAt: this.now(),
+      });
+      this.repository.updateSessionStatus(sessionId, "FAILED");
+      this.emitEvent({
+        type: "session.state",
+        sessionId,
+        turnId: turn.id,
+        status: "FAILED",
+        agentId: turn.agentId,
+        reason: message,
+      });
+      this.emitEvent({
+        type: "run.failed",
+        sessionId,
+        turnId: turn.id,
+        errorCode: "LOCAL_RUNTIME_ERROR",
+        message,
+        guidance: "请检查 AI 引擎配置或稍后重试继续研究。",
+        recoverable: true,
+      });
+      throw error;
+    }
   }
 
   /**
@@ -1136,6 +1361,7 @@ export class RunManager {
       const specialistPrompt = buildSpecialistPrompt({
         specialist,
         brief: request.brief,
+        calendarContext: calendarContext(new Date(this.currentTimeMs())),
         ...(attachedEvidence.length > 0 ? { attachedEvidence } : {}),
       });
 
@@ -1412,20 +1638,52 @@ export class RunManager {
   async cancelRun(sessionId: string): Promise<boolean> {
     const active = this.activeRuns.get(sessionId);
     if (active === undefined) {
+      const session = this.repository.getSession(sessionId);
+      if (session !== null && session.status === "AWAITING_CLARIFICATION") {
+        this.repository.cancelPendingClarification(sessionId);
+        const awaitingTurns = this.repository
+          .listTurns(sessionId)
+          .filter((turn) => turn.status === "AWAITING_CLARIFICATION");
+        const latestAwaitingTurn = awaitingTurns.at(-1);
+        for (const turn of awaitingTurns) {
+          this.repository.updateTurnStatus(turn.id, "INTERRUPTED", {
+            completedAt: this.now(),
+          });
+        }
+        this.repository.updateSessionStatus(sessionId, "INTERRUPTED");
+        this.emitEvent({
+          type: "session.state",
+          sessionId,
+          ...(latestAwaitingTurn !== undefined ? { turnId: latestAwaitingTurn.id } : {}),
+          status: "INTERRUPTED",
+          agentId: session.preferredAgent,
+          reason: "研究任务已被用户取消",
+        });
+        return true;
+      }
       return false;
     }
-    if (!this.claimTerminal(active)) {
+    const isClarificationGrace = active.abortReason?.kind === "clarification";
+    if (!isClarificationGrace && !this.claimTerminal(active)) {
       return false;
     }
 
-    if (active.abortReason === undefined) {
+    if (active.abortReason === undefined || isClarificationGrace) {
       active.abortReason = {
         kind: "cancelled",
         message: "研究任务已被用户取消",
       };
     }
+    if (isClarificationGrace) {
+      this.repository.cancelPendingClarification(sessionId);
+    }
 
     clearTimeout(active.timer);
+    clearTimeout(active.terminalTimer);
+    if (active.clarificationTimer !== undefined) {
+      clearTimeout(active.clarificationTimer);
+      active.clarificationTimer = undefined;
+    }
     this.flushPendingDelta(active);
     this.mcpServer.cancelRun(active.runId);
     await Promise.allSettled([
@@ -1674,6 +1932,8 @@ export class RunManager {
     maxToolCalls: number;
     extraEnv?: Record<string, string>;
     approvedPlan?: SessionTurn;
+    clarificationContext?: string;
+    allowClarification?: boolean;
   }): RunHandle {
     if (this.activeRuns.has(params.sessionId)) {
       throw new Error(`Session "${params.sessionId}" already has an active run`);
@@ -1786,14 +2046,19 @@ export class RunManager {
       MAX_PRIOR_EVIDENCE_MANIFEST_BYTES,
     );
 
+    const currentCalendarContext = calendarContext(new Date(this.currentTimeMs()));
     const systemPrompt = buildMainSystemPrompt({
       mode: params.mode,
       ...(selectedSkill !== undefined ? { skill: selectedSkill } : {}),
       availableSkills: listSkillSummaries(this.options.skillsDir),
       specialists: SPECIALISTS,
+      calendarContext: currentCalendarContext,
       ...(priorTurnsContext.length > 0 ? { priorTurnsContext } : {}),
       ...(priorEvidenceManifest.length > 0 ? { priorEvidenceManifest } : {}),
       ...(approvedPlanContext !== undefined ? { approvedPlanContext } : {}),
+      ...(params.clarificationContext !== undefined && params.clarificationContext.length > 0
+        ? { clarificationContext: params.clarificationContext }
+        : {}),
     });
 
     const tickerLine =
@@ -1812,6 +2077,7 @@ export class RunManager {
       maxToolCalls: resolveMcpToolCallLimit(params.maxToolCalls),
       sharedBudget,
       allowDelegation: params.mode !== "plan",
+      allowClarification: params.allowClarification ?? true,
       turnId: turn.id,
       generation,
     });
@@ -1960,6 +2226,7 @@ export class RunManager {
     sessionTitle: string,
     profiles: readonly LocalAgentProfile[],
   ): Promise<RunResult> {
+    let outcome: RunResult | undefined;
     try {
       const terminalResult = active.terminalRecoveryStarted.then(async () => {
         await active.terminalRecovery;
@@ -1991,133 +2258,167 @@ export class RunManager {
       this.flushPendingDelta(active);
 
       if (active.abortReason !== undefined) {
-        return this.finalizeAbortedRun(active, active.abortReason);
+        if (active.abortReason.kind !== "clarification") {
+          outcome = this.finalizeAbortedRun(active, active.abortReason);
+        }
+      } else {
+        const frozenEvidence = this.repository.listEvidence(active.sessionId);
+        requireReport(result, frozenEvidence, active.mode === "plan");
+        const auditResult = citationsOf(result.finalMessage, frozenEvidence);
+        const bundle: ReportBundle = {
+          schemaVersion: WORKBENCH_SCHEMA_VERSION,
+          sessionId: active.sessionId,
+          title: sessionTitle,
+          markdown: result.finalMessage,
+          frozenEvidence,
+          audit: {
+            validCitations: auditResult.validCitations,
+            missingCitations: auditResult.missingCitations,
+            unusedEvidenceIds: auditResult.unusedEvidenceIds,
+          },
+          generatedAt: this.now(),
+        };
+
+        if (active.mode === "auto") {
+          bundle.researchOverview = validatedOverview(result.researchOverview, bundle);
+          bundle.marketSnapshots = frozenMarketSnapshots(bundle);
+        }
+        const snapshot = this.repository.saveReportSnapshot(active.sessionId, bundle);
+        this.repository.updateTurnStatus(active.turnId, "COMPLETED", {
+          reportSnapshotId: snapshot.id,
+          completedAt: this.now(),
+        });
+        this.repository.updateSessionStatus(active.sessionId, "COMPLETED");
+        this.emitEvent({
+          type: "session.state",
+          sessionId: active.sessionId,
+          turnId: active.turnId,
+          status: "COMPLETED",
+          agentId: active.agentId,
+        });
+        this.emitEvent({
+          type: "run.completed",
+          sessionId: active.sessionId,
+          turnId: active.turnId,
+          reportId: snapshot.id,
+          bundle: snapshot.bundle,
+          evidenceCount: frozenEvidence.length,
+        });
+
+        outcome = {
+          sessionId: active.sessionId,
+          runId: active.runId,
+          turnId: active.turnId,
+          mode: active.mode,
+          agentId: active.agentId,
+          status: "COMPLETED",
+          reportId: snapshot.id,
+          bundle: snapshot.bundle,
+        };
       }
-
-      const frozenEvidence = this.repository.listEvidence(active.sessionId);
-      requireReport(result, frozenEvidence, active.mode === "plan");
-      const auditResult = citationsOf(result.finalMessage, frozenEvidence);
-      const bundle: ReportBundle = {
-        schemaVersion: WORKBENCH_SCHEMA_VERSION,
-        sessionId: active.sessionId,
-        title: sessionTitle,
-        markdown: result.finalMessage,
-        frozenEvidence,
-        audit: {
-          validCitations: auditResult.validCitations,
-          missingCitations: auditResult.missingCitations,
-          unusedEvidenceIds: auditResult.unusedEvidenceIds,
-        },
-        generatedAt: this.now(),
-      };
-
-      if (active.mode === "auto") {
-        bundle.researchOverview = validatedOverview(result.researchOverview, bundle);
-        bundle.marketSnapshots = frozenMarketSnapshots(bundle);
-      }
-      const snapshot = this.repository.saveReportSnapshot(active.sessionId, bundle);
-      this.repository.updateTurnStatus(active.turnId, "COMPLETED", {
-        reportSnapshotId: snapshot.id,
-        completedAt: this.now(),
-      });
-      this.repository.updateSessionStatus(active.sessionId, "COMPLETED");
-      this.emitEvent({
-        type: "session.state",
-        sessionId: active.sessionId,
-        turnId: active.turnId,
-        status: "COMPLETED",
-        agentId: active.agentId,
-      });
-      this.emitEvent({
-        type: "run.completed",
-        sessionId: active.sessionId,
-        turnId: active.turnId,
-        reportId: snapshot.id,
-        bundle: snapshot.bundle,
-        evidenceCount: frozenEvidence.length,
-      });
-
-      return {
-        sessionId: active.sessionId,
-        runId: active.runId,
-        turnId: active.turnId,
-        mode: active.mode,
-        agentId: active.agentId,
-        status: "COMPLETED",
-        reportId: snapshot.id,
-        bundle: snapshot.bundle,
-      };
     } catch (error) {
       if (active.abortReason !== undefined) {
-        return this.finalizeAbortedRun(active, active.abortReason);
+        if (active.abortReason.kind !== "clarification") {
+          outcome = this.finalizeAbortedRun(active, active.abortReason);
+        }
+      } else {
+        const rawErrorText =
+          error instanceof AcpRunnerError
+            ? `${error.message}\n${error.stderr}`.trim()
+            : error instanceof Error
+              ? error.message
+              : String(error);
+
+        const errorCode = classifyAgentError(active.agentId, rawErrorText, { profiles });
+        const nextStatus = errorCode === "ENGINE_QUOTA_OR_AUTH" ? "PAUSED_QUOTA" : "FAILED";
+        const copy =
+          error instanceof IncompleteReportError
+            ? { message: error.message, guidance: "已采集证据保留，可继续研究。" }
+            : userFacingFailureCopy(errorCode);
+
+        this.repository.updateTurnStatus(active.turnId, nextStatus, {
+          completedAt: this.now(),
+        });
+        this.repository.updateSessionStatus(active.sessionId, nextStatus);
+        this.emitEvent({
+          type: "session.state",
+          sessionId: active.sessionId,
+          turnId: active.turnId,
+          status: nextStatus,
+          agentId: active.agentId,
+          reason: copy.message,
+        });
+        this.emitEvent({
+          type: "run.failed",
+          sessionId: active.sessionId,
+          turnId: active.turnId,
+          errorCode,
+          message: copy.message,
+          guidance: copy.guidance,
+          recoverable: true,
+        });
+
+        outcome = {
+          sessionId: active.sessionId,
+          runId: active.runId,
+          turnId: active.turnId,
+          mode: active.mode,
+          agentId: active.agentId,
+          status: nextStatus,
+          errorCode,
+          errorMessage: copy.message,
+        };
       }
-
-      const rawErrorText =
-        error instanceof AcpRunnerError
-          ? `${error.message}\n${error.stderr}`.trim()
-          : error instanceof Error
-            ? error.message
-            : String(error);
-
-      const errorCode = classifyAgentError(active.agentId, rawErrorText, { profiles });
-      const nextStatus = errorCode === "ENGINE_QUOTA_OR_AUTH" ? "PAUSED_QUOTA" : "FAILED";
-      const copy =
-        error instanceof IncompleteReportError
-          ? { message: error.message, guidance: "已采集证据保留，可继续研究。" }
-          : userFacingFailureCopy(errorCode);
-
-      this.repository.updateTurnStatus(active.turnId, nextStatus, {
-        completedAt: this.now(),
-      });
-      this.repository.updateSessionStatus(active.sessionId, nextStatus);
-      this.emitEvent({
-        type: "session.state",
-        sessionId: active.sessionId,
-        turnId: active.turnId,
-        status: nextStatus,
-        agentId: active.agentId,
-        reason: copy.message,
-      });
-      this.emitEvent({
-        type: "run.failed",
-        sessionId: active.sessionId,
-        turnId: active.turnId,
-        errorCode,
-        message: copy.message,
-        guidance: copy.guidance,
-        recoverable: true,
-      });
-
-      return {
-        sessionId: active.sessionId,
-        runId: active.runId,
-        turnId: active.turnId,
-        mode: active.mode,
-        agentId: active.agentId,
-        status: nextStatus,
-        errorCode,
-        errorMessage: copy.message,
-      };
     } finally {
       if (active.terminalState !== "finished") {
         active.terminalState = "finished";
         clearTimeout(active.timer);
         clearTimeout(active.terminalTimer);
+        if (active.clarificationTimer !== undefined) {
+          clearTimeout(active.clarificationTimer);
+          active.clarificationTimer = undefined;
+        }
         this.flushPendingDelta(active);
         await this.terminateAllSpecialists(
           active,
           active.abortReason?.message ?? "主研究任务已结束，子专家任务已终止",
         );
         this.mcpServer.unregisterRun(active.runId);
-        if (this.activeRunsByRunId.get(active.runId)?.generation === active.generation) {
-          this.activeRunsByRunId.delete(active.runId);
+        try {
+          await this.terminateRunner(active);
+        } finally {
+          if (this.activeRunsByRunId.get(active.runId)?.generation === active.generation) {
+            this.activeRunsByRunId.delete(active.runId);
+          }
+          if (this.activeRuns.get(active.sessionId)?.generation === active.generation) {
+            this.activeRuns.delete(active.sessionId);
+          }
         }
-        if (this.activeRuns.get(active.sessionId)?.generation === active.generation) {
-          this.activeRuns.delete(active.sessionId);
+        if (outcome === undefined && active.abortReason !== undefined) {
+          const finalReason = active.abortReason;
+          outcome = this.finalizeAbortedRun(active, finalReason);
+          if (finalReason.kind === "clarification") {
+            this.emitEvent({
+              type: "question.asked",
+              sessionId: active.sessionId,
+              turnId: active.turnId,
+              payload: finalReason.set,
+            });
+            this.emitEvent({
+              type: "session.state",
+              sessionId: active.sessionId,
+              turnId: active.turnId,
+              status: "AWAITING_CLARIFICATION",
+              agentId: active.agentId,
+            });
+          }
         }
-        await this.terminateRunner(active);
       }
     }
+    if (outcome === undefined) {
+      throw new Error(`Run ${active.runId} terminated without a result`);
+    }
+    return outcome;
   }
 
   private terminalPrompt(renderedPrompt: string, active: ActiveRun): string {
@@ -2130,6 +2431,20 @@ export class RunManager {
 
   private finalizeAbortedRun(active: ActiveRun, reason: AbortReason): RunResult {
     this.flushPendingDelta(active);
+    if (reason.kind === "clarification") {
+      this.repository.updateTurnStatus(active.turnId, "AWAITING_CLARIFICATION", {
+        completedAt: null,
+      });
+      this.repository.updateSessionStatus(active.sessionId, "AWAITING_CLARIFICATION");
+      return {
+        sessionId: active.sessionId,
+        runId: active.runId,
+        turnId: active.turnId,
+        mode: active.mode,
+        agentId: active.agentId,
+        status: "AWAITING_CLARIFICATION",
+      };
+    }
     if (reason.kind === "cancelled") {
       this.repository.updateTurnStatus(active.turnId, "INTERRUPTED", {
         completedAt: this.now(),

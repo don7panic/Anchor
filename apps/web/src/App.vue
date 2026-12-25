@@ -51,6 +51,7 @@ import {
 } from "@anchor/shared";
 import type {
   CitationSource,
+  ClarificationAnswerRequest,
   CreateSessionRequest,
   CreateTurnRequest,
   EvidenceRecord,
@@ -501,6 +502,8 @@ const followupSkillId = ref<string | null>(null);
 const followupMode = ref<ResearchMode>("auto");
 const turnError = ref<string | null>(null);
 const submittingTurn = ref(false);
+const submittingClarification = ref(false);
+const clarificationError = ref<string | null>(null);
 
 const lastCreatedPrompt = ref("");
 const lastCreatedMode = ref<ResearchMode>("auto");
@@ -609,6 +612,7 @@ const processEvidenceCount = computed(() => {
 
 function toTurnStatus(status: SessionStatus): SessionTurnStatus {
   switch (status) {
+    case "AWAITING_CLARIFICATION":
     case "COMPLETED":
     case "PAUSED_QUOTA":
     case "INTERRUPTED":
@@ -655,7 +659,12 @@ const latestCompletedTurn = computed(() =>
 
 const suggestedFollowups = computed<string[]>(() => {
   const turn = latestCompletedTurn.value;
-  if (!turn?.report || bridge.sessionStatus.value === "RUNNING" || turn.mode === "plan") {
+  if (
+    !turn?.report ||
+    bridge.sessionStatus.value === "RUNNING" ||
+    bridge.sessionStatus.value === "AWAITING_CLARIFICATION" ||
+    turn.mode === "plan"
+  ) {
     return [];
   }
   const hasDataGap = turn.report.frozenEvidence.some((ev) => ev.kind === "data_gap");
@@ -1071,6 +1080,8 @@ function sessionStatusLabel(status: SessionStatus): string {
   switch (status) {
     case "RUNNING":
       return "研究中";
+    case "AWAITING_CLARIFICATION":
+      return "等待澄清";
     case "PAUSED_QUOTA":
       return "限流暂停";
     case "INTERRUPTED":
@@ -1160,6 +1171,7 @@ function goHome(syncRoute = true): void {
   bridge.clearCurrentSession();
   formError.value = null;
   turnError.value = null;
+  clarificationError.value = null;
   processDrawerOpen.value = false;
   processDrawerTurnId.value = null;
   reopenProcessOnCitationClose.value = false;
@@ -1235,6 +1247,7 @@ const canReevaluate = computed(
   () =>
     displayTurns.value.some((turn) => turn.mode === "auto" && turn.report) &&
     bridge.sessionStatus.value !== "RUNNING" &&
+    bridge.sessionStatus.value !== "AWAITING_CLARIFICATION" &&
     !submittingTurn.value,
 );
 
@@ -1247,6 +1260,7 @@ async function selectSession(id: string, syncRoute = true): Promise<void> {
   citationDrawerOpen.value = false;
   selectedCitation.value = null;
   turnError.value = null;
+  clarificationError.value = null;
   followupPrompt.value = "";
   followupSkillId.value = null;
   followupMode.value = "auto";
@@ -1336,6 +1350,28 @@ async function handleCreateTurn(payload: ChatComposerSubmitPayload): Promise<voi
       turnError.value = err instanceof Error ? err.message : "提交追问失败";
   } finally {
     submittingTurn.value = false;
+  }
+}
+
+async function handleSubmitClarification(payload: {
+  turnId: string;
+  answer: ClarificationAnswerRequest;
+}): Promise<void> {
+  const intent = navigationIntent;
+  const session = bridge.activeSession.value;
+  if (!session || submittingClarification.value) {
+    return;
+  }
+  clarificationError.value = null;
+  submittingClarification.value = true;
+  try {
+    await bridge.submitClarification(session.id, payload.turnId, payload.answer);
+  } catch (err) {
+    if (intent === navigationIntent) {
+      clarificationError.value = err instanceof Error ? err.message : "提交澄清回答失败";
+    }
+  } finally {
+    submittingClarification.value = false;
   }
 }
 
@@ -2027,7 +2063,7 @@ onUnmounted(() => {
                 class="rounded-full text-[11px] font-normal"
                 :class="
                   bridge.sessionStatus.value !== 'RUNNING' && bridge.wsStatus.value === 'connected'
-                    ? 'border-transparent bg-transparent px-1 text-muted-foreground/80'
+                    ? 'border-transparent bg-transparent px-1 text-muted-foreground'
                     : ''
                 "
               >
@@ -2158,11 +2194,14 @@ onUnmounted(() => {
               :process-evidence-count="processEvidenceCount"
               :is-latest-turn="idx === displayTurns.length - 1"
               :is-session-running="bridge.sessionStatus.value === 'RUNNING'"
+              :clarification-submitting="submittingClarification"
+              :clarification-error="clarificationError"
               @select-citation="openCitationFromSource"
               @select-unused-evidence="openCitationFromEvidence"
               @select-evidence="openEvidenceById"
               @open-process="openProcessDrawer"
               @execute-plan="handleExecutePlan"
+              @submit-clarification="handleSubmitClarification"
             />
           </div>
         </div>
@@ -2203,13 +2242,18 @@ onUnmounted(() => {
               :agent-options="agentOptions"
               :config-label="hasActiveCatalog ? modelConfigLabel(catalog, modelId, effortId) : undefined"
               :is-running="bridge.sessionStatus.value === 'RUNNING'"
+              :disabled="bridge.sessionStatus.value === 'AWAITING_CLARIFICATION'"
               :submitting="submittingTurn"
               :cancelling="cancellingSession"
               :compact="true"
               :error="turnError"
               popover-placement="top"
               submit-label="发送"
-              placeholder="继续追问，或输入 / 选研究模板"
+              :placeholder="
+                bridge.sessionStatus.value === 'AWAITING_CLARIFICATION'
+                  ? '请先回答上方的澄清问题'
+                  : '继续追问，或输入 / 选研究模板'
+              "
               :submit-disabled="!selectionReady"
               :engine-preparing="catalogBusy"
               @submit="handleCreateTurn"

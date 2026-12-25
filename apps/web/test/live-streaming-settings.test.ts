@@ -168,6 +168,7 @@ describe("Live streaming markdown & zero-spinner agy settings", () => {
       const wrapper = mount(ConversationTurn, {
         props: {
           turn: makeTurn({ status, report: null }),
+          isLatestTurn: true,
           stream: makeStream({
             rawTrace:
               '## 中断前分析\n已完成收入拆解。<img src=x onerror="alert(1)"><script>bad()</script>',
@@ -187,6 +188,25 @@ describe("Live streaming markdown & zero-spinner agy settings", () => {
       expect(wrapper.find('[data-testid="turn-live-stream"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="turn-live-skeleton"]').exists()).toBe(false);
     }
+
+    // Historical failed turns stay collapsed until manually expanded, then reveal preserved partial Markdown.
+    const collapsed = mount(ConversationTurn, {
+      props: {
+        turn: makeTurn({ status: "FAILED", report: null }),
+        isLatestTurn: false,
+        stream: makeStream({
+          rawTrace:
+            "## 中断前分析\n已完成收入拆解与盈利能力分析，正在等待补充现金流验证与同业对比。",
+        }),
+        events: makeToolEvents(),
+      },
+    });
+    mountedWrappers.push(collapsed);
+    await nextTick();
+    expect(collapsed.find('[data-testid="turn-partial-stream"]').exists()).toBe(false);
+    await collapsed.get('[data-testid="turn-user-bubble-1"] button').trigger("click");
+    await nextTick();
+    expect(collapsed.find('[data-testid="turn-partial-stream"]').exists()).toBe(true);
   });
 
   it("passes forceRefresh in probeCatalog only when explicitly true", async () => {

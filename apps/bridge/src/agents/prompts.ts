@@ -48,6 +48,14 @@ export const PLAN_MODE_GUIDANCE = [
   "- If the user asks to adjust an earlier plan (e.g., add a peer, change the horizon, focus on valuation), output the revised plan cleanly and wait for user confirmation before running full research.",
 ].join("\n");
 
+/** Concise discipline for invoking `ask_user` when no clarification answers exist yet. */
+export const CLARIFICATION_DISCIPLINE = [
+  "## Clarification Discipline (`ask_user`)",
+  "- Only call `ask_user` once when the target instrument, metric basis, or time horizon has severe ambiguity that cannot be resolved with a reasonable default.",
+  "- Keep clarification concise: ask 1–3 structured questions with 2–4 concrete options each.",
+  "- If the user's request is already clear and actionable, proceed directly with research without asking questions.",
+].join("\n");
+
 export interface AttachedEvidenceItem {
   evidenceId: string;
   kind?: string | undefined;
@@ -74,6 +82,7 @@ export interface BuildMainSystemPromptOptions {
   priorEvidenceManifest?: string | undefined;
   calendarContext?: string | undefined;
   approvedPlanContext?: string | undefined;
+  clarificationContext?: string | undefined;
 }
 
 export interface BuildSpecialistPromptOptions {
@@ -200,6 +209,18 @@ export function buildMainSystemPrompt(options: BuildMainSystemPromptOptions): st
     sections.push(
       `## Approved Research Plan (Information Only)\n${options.approvedPlanContext.trim()}`,
     );
+  }
+
+  if (options.clarificationContext && options.clarificationContext.trim().length > 0) {
+    sections.push(
+      [
+        "## User Clarification Answers",
+        "The user answered your clarification questions for this turn. Incorporate these explicit constraints directly into your research and do NOT call `ask_user` again in this turn:",
+        options.clarificationContext.trim(),
+      ].join("\n"),
+    );
+  } else {
+    sections.push(CLARIFICATION_DISCIPLINE);
   }
 
   return [

@@ -7,6 +7,7 @@ export const WORKBENCH_SCHEMA_VERSION = 1 as const;
 export const sessionStatusSchema = z.enum([
   "IDLE",
   "RUNNING",
+  "AWAITING_CLARIFICATION",
   "PAUSED_QUOTA",
   "INTERRUPTED",
   "COMPLETED",

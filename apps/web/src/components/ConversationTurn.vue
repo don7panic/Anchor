@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ClarificationCard from "@/components/ClarificationCard.vue";
 import DeepResearchProgress from "@/components/DeepResearchProgress.vue";
 import ReportReader from "@/components/ReportReader.vue";
 import ResearchMarkdown from "@/components/ResearchMarkdown.vue";
@@ -6,6 +7,7 @@ import Badge from "@/components/ui/Badge.vue";
 import Button from "@/components/ui/Button.vue";
 import {
   type SpecialistActivityState,
+  type TurnClarificationState,
   type TurnStreamState,
   extractLiveStreamingMarkdown,
   isFinalizingOverview,
@@ -16,6 +18,7 @@ import { sanitizeDisplayText } from "@/utils/export-report";
 import { modelConfigLabel } from "@/utils/model-label";
 import {
   type CitationSource,
+  type ClarificationAnswerRequest,
   type EvidenceRecord,
   type ModelCatalog,
   type SessionTurn,
@@ -44,6 +47,8 @@ interface Props {
   processEvidenceCount?: number | null;
   isLatestTurn?: boolean;
   isSessionRunning?: boolean;
+  clarificationSubmitting?: boolean;
+  clarificationError?: string | null;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -54,6 +59,8 @@ const props = withDefaults(defineProps<Props>(), {
   processEvidenceCount: null,
   isLatestTurn: false,
   isSessionRunning: false,
+  clarificationSubmitting: false,
+  clarificationError: null,
 });
 
 const emit = defineEmits<{
@@ -62,6 +69,7 @@ const emit = defineEmits<{
   selectEvidence: [evidenceId: string, specialist?: SpecialistActivityState];
   openProcess: [turnId: string];
   executePlan: [turn: SessionTurn];
+  submitClarification: [payload: { turnId: string; answer: ClarificationAnswerRequest }];
 }>();
 
 const progress = computed(() => turnProgress(props.turn, props.events, props.sessionTurns));
@@ -83,6 +91,32 @@ const showExecutePlanBar = computed(
 
 const bridge = useBridgeClient();
 const sessionEvidence = computed(() => props.evidence ?? bridge.evidence.value);
+
+const activeClarification = computed<TurnClarificationState | null>(() => {
+  const streamClarification = props.stream?.clarification;
+  if (streamClarification) {
+    if (
+      streamClarification.status === "answered" ||
+      props.turn.status === "AWAITING_CLARIFICATION"
+    ) {
+      return streamClarification;
+    }
+    return null;
+  }
+  const pending = bridge.pendingClarification.value;
+  if (
+    props.turn.status === "AWAITING_CLARIFICATION" &&
+    pending &&
+    pending.turnId === props.turn.id
+  ) {
+    return {
+      set: pending,
+      answers: [],
+      status: "pending",
+    };
+  }
+  return null;
+});
 
 const liveStreamingMarkdown = computed(() => extractLiveStreamingMarkdown(props.stream?.rawTrace));
 
@@ -228,6 +262,14 @@ function handleSpecialistViewEvidence(
       :session-turns="sessionTurns"
       :stream="stream"
       @select-evidence="handleSpecialistViewEvidence"
+    />
+
+    <ClarificationCard
+      v-if="activeClarification"
+      :clarification="activeClarification"
+      :submitting="clarificationSubmitting"
+      :error="clarificationError"
+      @submit="emit('submitClarification', { turnId: turn.id, answer: $event })"
     />
 
     <div v-if="!turn.report && (turn.status === 'FAILED' || turn.status === 'PAUSED_QUOTA' || turn.status === 'INTERRUPTED')" class="flex justify-end print:hidden">

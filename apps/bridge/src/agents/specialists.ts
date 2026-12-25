@@ -76,6 +76,8 @@ export const SPECIALISTS: readonly SpecialistDefinition[] = [
     description:
       "The macroeconomic and cross-asset backdrop: interest rates, yield proxies, broad equity indices, sector rotation ETFs, commodities, currencies, and cross-asset correlations.",
     recommendedTools: [
+      "macro_series",
+      "markets",
       "yahoo_quote",
       "yahoo_price_history",
       "quant_series",
@@ -89,6 +91,8 @@ export const SPECIALISTS: readonly SpecialistDefinition[] = [
       "Macro figures and market prices only mean something with their observation window and `asOf` timestamp, so every metric carries its `[ev_<8hex>]` citation.",
       "",
       "Anchor MCP tools available for your discipline:",
+      "- `macro_series` fetches official public macroeconomic series without API keys: FRED public CSV series for growth/labor (`GDPC1`, `PAYEMS`, `ICSA`), core & breakeven inflation (`PCEPILFE`, `CPILFESL`, `T10YIE`, `T5YIE`), policy & overnight rates (`DFF`, `SOFR`), yield curve spread (`T10Y2Y`), credit spreads (`BAMLH0A0HYM2`, `BAMLC0A0CM`), and VIX (`VIXCLS`), alongside BLS (`CUSR0000SA0`, `LNS14000000`) and Treasury yields (`DGS1`–`DGS30`).",
+      "- `markets` fetches bounded Yahoo market cross-sections via presets (`cross_asset`, `vix_term_structure`, `commodities`, `global_indices`, `major_indices`, `sector_etfs`, `fx_commodity`) or explicit symbols; `vix_term_structure` includes the `termStructure` regime (`contango`/`backwardation`/`flat`/`unknown`) and 5-tenor curve.",
       "- `yahoo_quote` and `yahoo_price_history` (plus any configured read-only `longport_*` market tools) provide live quotes and historical bars for broad equity indices (`SPY`, `QQQ`, `IWM`), Treasury yield & bond proxies (`^IRX`, `^TNX`, `^TYX`, `SHY`, `IEF`, `TLT`), volatility (`^VIX`), credit ETFs (`HYG`, `LQD`), sector ETFs (`XLK`, `XLF`, `XLE`, `XLV`, etc.), commodities (`GLD`, `USO`), and FX (`UUP`).",
       '- `quant_series` aligns multiple instruments on common trading dates and computes simple returns from `{"ref":"ev_<8hex>","path":"..."}` price histories.',
       "- `quant_correlation` measures return or level correlations across macro proxies and target assets.",
@@ -109,6 +113,7 @@ export const SPECIALISTS: readonly SpecialistDefinition[] = [
     description:
       "Empirical price behavior, multi-window returns, volatility, drawdowns, benchmark beta/alpha, technical indicators and crossings, cross-asset correlation, portfolio risk, and weight optimization.",
     recommendedTools: [
+      "markets",
       "yahoo_quote",
       "yahoo_price_history",
       "quant_risk",
@@ -126,6 +131,7 @@ export const SPECIALISTS: readonly SpecialistDefinition[] = [
       "Every statistic describes the exact date window from which it was computed, so always report the window, dates, and `[ev_<8hex>]` citation.",
       "",
       "Anchor MCP tools available for your discipline:",
+      "- `markets` provides fast cross-asset, sector, global index, commodity, and `vix_term_structure` cross-sections via built-in presets (`cross_asset`, `vix_term_structure`, `commodities`, `global_indices`, `major_indices`, `sector_etfs`, `fx_commodity`).",
       "- `yahoo_price_history` provides daily/weekly OHLCV bars (`dates`, `opens`, `highs`, `lows`, `closes`, `volumes`), and `yahoo_quote` (plus any configured read-only `longport_*` tools such as `longport_candlesticks` / `longport_intraday`) provides current price and intraday range.",
       '- `quant_risk` computes exact returns, annualized volatility, Sharpe/Sortino/Calmar ratios, maximum drawdown, 1-day VaR/ES, and benchmark-relative beta/alpha/tracking error from `{"ref":"ev_<8hex>","path":"..."}` price series.',
       "- `quant_series` and `quant_correlation` align multi-asset series on common dates and compute return or level correlations.",
@@ -148,6 +154,8 @@ export const SPECIALISTS: readonly SpecialistDefinition[] = [
     description:
       "Downside risk, maximum drawdowns, tail loss (VaR/ES), benchmark beta, portfolio concentration, balance-sheet leverage and liquidity, and announcement and event risk with early warning indicators.",
     recommendedTools: [
+      "markets",
+      "macro_series",
       "yahoo_quote",
       "yahoo_price_history",
       "longport_financial_report_key_metrics",
@@ -166,6 +174,7 @@ export const SPECIALISTS: readonly SpecialistDefinition[] = [
       "Prioritize decision-relevant risks grounded in observed evidence, specifying likelihood/severity context and `[ev_<8hex>]` citations.",
       "",
       "Anchor MCP tools available for your discipline:",
+      '- `markets({ preset: "vix_term_structure" })` and `macro_series` (FRED `BAMLH0A0HYM2`, `BAMLC0A0CM`, `VIXCLS`, `T10Y2Y`) evaluate systemic volatility term-structure regimes (`contango`/`backwardation`) and high-yield/investment-grade credit spread stress.',
       "- `yahoo_price_history` (for the target and a benchmark such as `SPY`) plus `quant_risk` measure realized volatility, deepest drawdown and recovery status, 1-day VaR and Expected Shortfall, downside Sortino/Calmar, and benchmark beta.",
       "- For multi-holding portfolios, `quant_portfolio_risk` measures combined volatility, tail risk, correlation matrix, variance share per holding, and effective holding count; `quant_optimize_portfolio` provides historical minimum-variance or risk-parity benchmarks.",
       "- `longport_financial_report` and `quant_calc` quantify balance-sheet leverage, cash vs. debt, interest coverage, and free cash flow burn; `longport_filings` identifies recent 10-K, 10-Q, and 8-K filings.",

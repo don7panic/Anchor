@@ -21,6 +21,7 @@
 4. **单温会话 + SQLite 账本检查点**
    * Phase 1 每次研究使用 1 个温 ACP 会话，不引入多 Stage 状态机；SQLite `evidence_records` 即为天然细粒度检查点。
    * 数据库驱动锁定为 `better-sqlite3`，必须开启 `PRAGMA journal_mode = WAL`、`PRAGMA busy_timeout = 5000`、`PRAGMA foreign_keys = ON`。
+   * **SQLite v6 `AWAITING_CLARIFICATION` 澄清状态机**：`research_sessions.status` 与 `session_turns.status` 支持 `AWAITING_CLARIFICATION`，`clarification_sets` 表支持 `('created','pending','answered','cancelled')` 与 `answers_json` 持久化（v2–v5 无损迁移至 `user_version = 6` 后执行 `PRAGMA foreign_key_check`）。主研究调用 `ask_user` 后，先原子清理运行态并落库 `AWAITING_CLARIFICATION` 再广播 `question.asked` 与 `session.state`（跳过报告门禁与 `run.failed`）；Bridge 重启保留未过期澄清，过期或取消自动收敛为 `INTERRUPTED`；提交答案前预校验引擎可用性并阻断并发 `startTurn`/`resumeRun`（HTTP 409），续跑强制 `allowClarification: false` 并保留原 `approvedPlanTurnId` 与 `requestedConfig`。
 5. **前端双平面渲染与状态管理**
    * `apps/web` 技术栈锁定为 **Vue 3 (`<script setup lang="ts">`) + Vite + Tailwind CSS + shadcn-vue**，状态管理使用纯 Vue Composition API 单例 Composable（`ref`/`reactive`），**禁止引入 Pinia**。
    * UI 进度时间线、工具状态与 Citation Drawer 必须由 `WorkbenchEvent` 结构化状态面驱动，**严禁**通过正则解析原始 ACP 聊天文本推断进度。独立 MCP 调用 ID 用于实时/回放去重，旧事件无 ID 时不得冒称精确调用次数；本轮新增证据以全 session 首次记录及既往冻结快照去重，跨轮同 ID 幂等取数计为复用。
@@ -37,6 +38,10 @@
 10. **证券检索、新闻和公司行动**：研究 MCP 的 yahoo_find_instrument、yahoo_news、yahoo_corporate_actions 复用 Yahoo 4.0.6 search/chart，自动落库并保持 12 KB 预览与同 session 引用。搜索最多12标的，新闻最多20条、仅有界标题/发布者/供应商真实发布时间/相关标的和原始公开 Yahoo 文章链接（HTTPS、已知文章路径、无账号信息/端口/查询/片段），不得自动访问文章 URL；新闻原始 providerPublishTime 在 SDK Date 转换前严格校验完整 UTC 日期时间或合法 epoch seconds（含 raw 数值），非法自然日和仅日期等精度不足的值置 null 并标记 publication_time_unknown；全文、历史分页和情绪/影响结构化数据明确缺口。公司行动 UTC 起始含/结束不含、最多3660天、每类100项，真实事件时间及交易所日期独立，分红使用 chart 币种及 Yahoo 报告金额，支付日/原宣告金额未知；events.splits 为供应商价格调整事件（可能包含分拆等），保留 splits/splitRatio 路径及实际正比例，逐项 actionType=unverified，并标明 splitsBasis 与 adjustment_action_type_unverified 缺口。名称优先有效全名、其次有效简称，交易所显示名称无效回退代码；未知币种/非字符串或无效时区保留 null，覆盖未知，空结果或请求失败自动 data_gap。RP-01 adjusted 收益不重复计入分红。采集时间独立，asOfBasis 明示观测或采集口径。REST/WS/冻结重新验证白名单，同步重算新闻缺口、观测时间和公开 asOf，普通公司行动预览每类最多30项，旧记录兼容；上游错误只返回安全诊断。
 
 9. **Yahoo 可比估值与持仓**：yahoo_comps 仅接受 3–8 个用户明确指定 peers，规范化后去重并排除目标（仍需至少 3 个）；最多 9 个独立 profile 请求，共享 15 秒截止。核验股权标的身份、已知一致报价/summaryDetail/financialData 币种；仅比较固定 provider 字段，拒绝非正/极端倍数及已知非正分母，不混用 forwardPE 来源。逐指标独立有效样本数、中位数、最小/最大、目标溢折价百分比和排除原因，财期及估值方法未知明示，零样本返回 null；目标不可用写 gap，有效目标与部分失败并存。yahoo_ownership 固定 price、institutionOwnership、fundOwnership、majorHoldersBreakdown、insiderTransactions，各列表最多 30 条，核验标的、行身份、日期、数值与单位；报告日期、内部人交易日期与采集/报价时点分离，汇总日期未知、持仓价值币种未知及非完整 13F/Form 4 历史均为缺口。自由文本（组织、内部人及交易描述）仅 MCP 原始证据可读；公开投影重验标的、来源、有限值及固定字段。
+11. **免费宏观数据源（FRED 公共 CSV）与 Yahoo 市场视图安全投影**：
+   * `macro_series` 在 BLS 与 Treasury 之外扩展 13 个免 Key 白名单 FRED 序列（`GDPC1`、`PAYEMS`、`ICSA`、`PCEPILFE`、`CPILFESL`、`T10YIE`、`T5YIE`、`DFF`、`SOFR`、`T10Y2Y`、`BAMLH0A0HYM2`、`BAMLC0A0CM`、`VIXCLS`），固定请求 `https://fred.stlouisfed.org/graph/fredgraph.csv?id=<ID>`、`redirect: "error"`、15 秒超时与 10 MiB 响应上限，过滤 `"."`/非有限值并按输出窗口记录 `missingPeriods`。本地磁盘 TTL 缓存目录为 `ANCHOR_MARKET_DATA_DIR/macro`（缺省 `~/.anchor/market-data/macro`，`NODE_ENV === "test"` 默认禁用），采用 `.tmp` + `rename` 原子写入（TTL：daily 6h / weekly 24h / monthly & quarterly 72h），损坏 JSON 降级为实时拉取。
+   * `markets` 预设扩展至 7 组（新增 `vix_term_structure`、`cross_asset`、`commodities`、`global_indices`），其中 `vix_term_structure` 基于 `^VIX` 与 `^VIX3M` 计算 `termStructure`（`contango`/`backwardation`/`flat`/`unknown` 及 5 点曲线）。
+   * 出 Bridge 的 `evidence-view.ts` 对 `macro:series` 核验 `seriesId` 对应的 `source`/`frequency`/`unit`、合法 UTC 日期与精确 FRED CSV URL；对 `yahoo:markets` 执行 `yahooMarketsView` 严格白名单投影（`sampleScope.kind` 限 `user_symbols`/7 组预设/`yahoo_screener:<safe>`、`rows` 上限 50、固定 `https://finance.yahoo.com/markets/` 及 `termStructure` 4 态校验），剔除所有未知自由文本。
 
 ---
 

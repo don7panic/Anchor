@@ -1320,4 +1320,94 @@ describe("AnchorHttpWsServer security & integration (TC-SEC-02, TC-SEC-04)", () 
     expect(response.body).not.toContain("stack");
     expect(bridge.repository.getClarificationSet(session.id, set.turnId)?.status).toBe("pending");
   });
+
+  it("GET /api/sessions/:id includes pendingClarification and POST .../answer supports batch answers on standalone IDLE fixtures without auto-resuming", async () => {
+    bridge = await startAnchorBridge({ port: 0, dbPath, credentialsPath, webDistDir });
+    const validHost = `127.0.0.1:${bridge.port}`;
+    const validOrigin = `http://${validHost}`;
+    const bootstrapRes = await rawHttpRequest({
+      port: bridge.port,
+      path: `/auth/bootstrap?token=${bridge.bootstrapToken}`,
+      headers: { Host: validHost },
+    });
+    const cookieHeader = extractCookiePair(bootstrapRes.headers["set-cookie"]);
+    const session = bridge.repository.createSession({
+      id: "clarification-batch-http-session",
+      title: "Clarification Batch HTTP",
+      preferredAgent: "codex",
+    });
+    const set = bridge.repository.createClarificationSet({
+      sessionId: session.id,
+      turnId: "clarification-batch-turn",
+      questions: [
+        {
+          id: "scope",
+          prompt: "Which scope?",
+          options: [
+            { id: "us", label: "US", custom: false },
+            { id: "global", label: "Global", custom: false },
+          ],
+          allowCustom: false,
+        },
+        {
+          id: "horizon",
+          prompt: "Which horizon?",
+          options: [
+            { id: "short", label: "Short", custom: false },
+            { id: "long", label: "Long", custom: false },
+          ],
+          allowCustom: false,
+        },
+      ],
+      createdAt: new Date(Date.now() - 60_000).toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+
+    const detailBefore = await rawHttpRequest({
+      port: bridge.port,
+      method: "GET",
+      path: `/api/sessions/${session.id}`,
+      headers: { Host: validHost, Cookie: cookieHeader },
+    });
+    expect(detailBefore.statusCode).toBe(200);
+    expect(JSON.parse(detailBefore.body).pendingClarification).toEqual(set);
+
+    const answerRes = await rawHttpRequest({
+      port: bridge.port,
+      method: "POST",
+      path: `/api/sessions/${session.id}/clarifications/${set.turnId}/answer`,
+      headers: {
+        Host: validHost,
+        Origin: validOrigin,
+        Cookie: cookieHeader,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        answerToTurnId: set.turnId,
+        answers: [
+          { questionId: "scope", optionId: "global" },
+          { questionId: "horizon", optionId: "long" },
+        ],
+      }),
+    });
+    expect(answerRes.statusCode).toBe(200);
+    const answerBody = JSON.parse(answerRes.body) as {
+      set: unknown;
+      answers: unknown[];
+      resumed?: boolean;
+    };
+    expect(answerBody.set).toEqual(set);
+    expect(answerBody.answers).toHaveLength(2);
+    expect(answerBody.resumed).toBeUndefined();
+    expect(bridge.runManager.isRunning(session.id)).toBe(false);
+
+    const detailAfter = await rawHttpRequest({
+      port: bridge.port,
+      method: "GET",
+      path: `/api/sessions/${session.id}`,
+      headers: { Host: validHost, Cookie: cookieHeader },
+    });
+    expect(detailAfter.statusCode).toBe(200);
+    expect(JSON.parse(detailAfter.body).pendingClarification).toBeNull();
+  });
 });

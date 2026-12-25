@@ -31,7 +31,7 @@ function makeEvidence(overrides: Partial<EvidenceRecord>): EvidenceRecord {
     kind: "data",
     source: "Longbridge",
     title: "AAPL FY2025 10-K",
-    url: "https://mcp.longbridge.cn/mcp",
+    url: "https://www.longbridge.cn/quote/AAPL.US",
     asOf: "2026-12-19T09:00:00Z",
     summary: "Annual revenue grew to $400B with strong services margin.",
     rawPayload: { revenue: 400_000_000_000 },
@@ -225,7 +225,8 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
     const drawer = document.body.querySelector('[data-testid="citation-drawer"]');
     expect(drawer?.textContent).toContain("ev_33333333");
     expect(drawer?.textContent).toContain("专家报告");
-    expect(drawer?.textContent).toContain("specialist:risk");
+    expect(drawer?.textContent).toContain("风险评估专家");
+    expect(drawer?.textContent).not.toContain("specialist:risk");
   });
 
   it("TC-WEB-02: renders clickable [1] citation badge, opens CitationDrawer, shows dangling alert and unused evidence", async () => {
@@ -235,7 +236,7 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
       title: "Apple 10-K Revenue Note",
       asOf: "2026-12-19T08:30:00Z",
       summary: "Services segment grew 14% YoY.",
-      url: "https://mcp.longbridge.cn/mcp",
+      url: "https://www.longbridge.cn/quote/AAPL.US",
     });
     const unusedEv = makeEvidence({
       evidenceId: "ev_22222222",
@@ -297,9 +298,7 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
 
     const safeLink = drawer?.querySelector<HTMLAnchorElement>('[data-testid="citation-safe-link"]');
     expect(safeLink).not.toBeNull();
-    expect(safeLink?.getAttribute("href")).toBe(
-      "https://mcp.longbridge.cn/mcp",
-    );
+    expect(safeLink?.getAttribute("href")).toBe("https://www.longbridge.cn/quote/AAPL.US");
     expect(safeLink?.getAttribute("rel")).toBe("noopener noreferrer");
 
     // User-facing copy must not leak ACP/MCP protocol terminology
@@ -510,7 +509,6 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
       ],
       datasources: {
         yahoo: true,
-        longport: { configured: false, configured: false },
         longport: { configured: false },
       },
     };
@@ -523,7 +521,13 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
     await nextTick();
     const onboardingEl = document.body.querySelector('[data-testid="onboarding-wizard"]');
     expect(onboardingEl).not.toBeNull();
-    expect(onboardingEl?.querySelector('[data-testid="onboarding-sec-ua-hint"]')).not.toBeNull();
+    expect(onboardingEl?.querySelector('[data-testid="onboarding-sec-ua-hint"]')).toBeNull();
+    expect(
+      onboardingEl?.querySelector('[data-testid="onboarding-ds-yahoo"]')?.textContent,
+    ).toContain("就绪");
+    expect(
+      onboardingEl?.querySelector('[data-testid="onboarding-ds-longport"]')?.textContent,
+    ).toContain("可选");
     expect(
       onboardingEl?.querySelector('[data-testid="onboarding-agent-status-agy"]')?.textContent,
     ).toBe("就绪");
@@ -531,7 +535,6 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
 
     const dsConfig: DatasourceConfig = {
       yahoo: { enabled: true },
-      longport: { configured: true, configured: true, masked: "****" },
       longport: {
         enabled: true,
         configured: true,
@@ -579,7 +582,6 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
             ],
             datasources: {
               yahoo: true,
-              longport: { configured: false, configured: false },
               longport: { configured: false },
             },
           }),
@@ -590,7 +592,6 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
         return new Response(
           JSON.stringify({
             yahoo: { enabled: true },
-            longport: { configured: false, configured: false, masked: "" },
             longport: { enabled: false, configured: false, masked: "" },
           }),
           { status: 200 },
