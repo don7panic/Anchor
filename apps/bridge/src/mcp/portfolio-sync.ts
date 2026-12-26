@@ -141,6 +141,25 @@ export function parseLongbridgePositions(payload: unknown): PortfolioPosition[] 
   return parsed.sort((a, b) => (b.marketValue ?? 0) - (a.marketValue ?? 0));
 }
 
+function toLongbridgeSymbol(symbol: string, market?: string): string {
+  const upper = symbol.trim().toUpperCase();
+  if (upper.includes(".")) return upper;
+  const m = market?.trim().toUpperCase();
+  if (m === "HK" || m === "SH" || m === "SZ" || m === "SG" || m === "US") {
+    return `${upper}.${m}`;
+  }
+  return `${upper}.US`;
+}
+
+function extractQuoteRows(payload: unknown): Record<string, unknown>[] {
+  if (Array.isArray(payload)) return payload.filter(isRecord);
+  if (!isRecord(payload)) return [];
+  if (Array.isArray(payload.items)) return payload.items.filter(isRecord);
+  if (Array.isArray(payload.list)) return payload.list.filter(isRecord);
+  if (Array.isArray(payload.data)) return payload.data.filter(isRecord);
+  return [];
+}
+
 export async function syncLongbridgePortfolio(
   longport?: LongportLifecycle,
 ): Promise<PortfolioSnapshot> {
@@ -180,6 +199,52 @@ export async function syncLongbridgePortfolio(
   try {
     const posRes = await longport.activeProxy.callReadonlyDirect("stock_positions", {});
     const positions = parseLongbridgePositions(extractPayload(posRes));
+
+    // Enrich positions with live last_done quotes from Longbridge when stock_positions omits live prices
+    if (positions.length > 0 && hasTool("quote")) {
+      try {
+        const quoteSymbols = positions.map((p) => toLongbridgeSymbol(p.symbol, p.market));
+        const quoteRes = await longport.activeProxy.callReadonlyDirect("quote", {
+          symbols: quoteSymbols,
+        });
+        const quoteRows = extractQuoteRows(extractPayload(quoteRes));
+        const priceBySymbol = new Map<string, number>();
+        for (const row of quoteRows) {
+          const sym = toStr(row.symbol);
+          const price = toNum(row.last_done) ?? toNum(row.lastPrice) ?? toNum(row.price);
+          if (sym && price !== null && price > 0) {
+            priceBySymbol.set(normalizeSymbol(sym), price);
+          }
+        }
+        if (priceBySymbol.size > 0) {
+          for (const p of positions) {
+            const livePrice = priceBySymbol.get(p.symbol);
+            if (livePrice === undefined) continue;
+            p.lastPrice = livePrice;
+            p.marketValue = p.quantity * livePrice;
+            if (p.costPrice !== null && p.costPrice !== undefined && p.costPrice > 0) {
+              const costBasis = p.quantity * p.costPrice;
+              p.pnl = p.marketValue - costBasis;
+              p.pnlPct = (p.pnl / costBasis) * 100;
+            }
+          }
+          const updatedTotalMv = positions.reduce(
+            (sum, p) => sum + Math.max(0, p.marketValue ?? 0),
+            0,
+          );
+          if (updatedTotalMv > 0) {
+            for (const p of positions) {
+              if (p.marketValue !== null && p.marketValue !== undefined) {
+                p.weightPct = (Math.max(0, p.marketValue) / updatedTotalMv) * 100;
+              }
+            }
+          }
+          positions.sort((a, b) => (b.marketValue ?? 0) - (a.marketValue ?? 0));
+        }
+      } catch {
+        // Live quote enrichment is best-effort; keep cost-basis fallback if quote fails
+      }
+    }
     let cashBalance: number | null = null;
     let currency: string | null = positions[0]?.currency ?? "USD";
 
