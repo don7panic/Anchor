@@ -1850,7 +1850,7 @@ onUnmounted(() => {
             </div>
             <div
               data-testid="home-market-pulse"
-              class="flex items-center gap-2 overflow-x-auto pb-0.5"
+              class="no-scrollbar flex items-center gap-2 overflow-x-auto pb-0.5"
             >
               <button
                 v-for="item in homePulseItems"
