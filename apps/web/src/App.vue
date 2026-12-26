@@ -2038,7 +2038,7 @@ onUnmounted(() => {
       <div
         v-else
         :data-testid="isReportView ? 'report-view' : 'researching-view'"
-        class="flex min-h-0 flex-1 flex-col"
+        class="relative flex min-h-0 flex-1 flex-col"
       >
         <header
           data-testid="conversation-header"
@@ -2118,7 +2118,7 @@ onUnmounted(() => {
         <div
           ref="conversationScrollRef"
           data-testid="conversation-stream"
-          class="min-w-0 flex-1 overflow-y-auto px-4 pb-12 pt-5 sm:px-8"
+          class="min-w-0 flex-1 overflow-y-auto px-4 pb-28 pt-5 sm:px-8"
           @scroll.passive="handleConversationScroll"
         >
           <div class="mx-auto max-w-3xl space-y-6">
@@ -2258,9 +2258,9 @@ onUnmounted(() => {
 
         <div
           data-testid="followup-composer-dock"
-          class="relative z-20 shrink-0 border-t border-border/60 bg-background px-4 pb-3.5 pt-2.5 sm:px-8 print:hidden"
+          class="pointer-events-none absolute inset-x-0 bottom-0 z-20 px-4 pb-5 pt-2 sm:px-8 print:hidden"
         >
-          <div class="mx-auto max-w-3xl">
+          <div class="pointer-events-auto mx-auto max-w-3xl">
             <ChatComposer ref="followupComposerRef"
               v-model="followupPrompt"
               v-model:skill-id="followupSkillId"

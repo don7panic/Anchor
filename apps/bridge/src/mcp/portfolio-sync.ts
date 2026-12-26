@@ -143,7 +143,8 @@ export async function syncLongbridgePortfolio(
   }
 
   const tools = longport.status.tools;
-  const hasPositionsTool = tools.includes("stock_positions");
+  const hasTool = (name: string) => tools.includes(name) || tools.includes(`longport_${name}`);
+  const hasPositionsTool = hasTool("stock_positions");
   if (!hasPositionsTool) {
     return {
       ...base,
@@ -160,7 +161,7 @@ export async function syncLongbridgePortfolio(
     let cashBalance: number | null = null;
     let currency: string | null = positions[0]?.currency ?? "USD";
 
-    if (tools.includes("account_balance")) {
+    if (hasTool("account_balance")) {
       try {
         const balRes = await longport.activeProxy.callReadonlyDirect("account_balance", {});
         const balPayload = extractPayload(balRes);
