@@ -364,9 +364,14 @@ onBeforeUnmount(() => removeCustomComponents(customId));
 .research-markdown :deep([class*="col-resizer"]) {
   display: none !important;
 }
-.research-markdown :deep(table) {
+.research-markdown :deep(table),
+.research-markdown :deep(.table-node) {
   font-variant-numeric: tabular-nums;
   width: 100%;
+  margin: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
   border-collapse: collapse;
   font-size: 12.5px;
   line-height: 1.5;
