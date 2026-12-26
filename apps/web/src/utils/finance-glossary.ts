@@ -98,10 +98,112 @@ const METRIC_GLOSSARY: Record<string, MetricHelp> = {
     summary:
       "公司用于购买厂房、服务器、芯片等长期资产的投入；经营现金流减去资本开支即为自由现金流。",
   },
+  远期市盈率: {
+    title: "远期市盈率 (Forward P/E)",
+    summary: "当前股价除以分析师预测的未来 12 个月每股收益，反映市场对未来盈利增长的定价。",
+  },
+  市净率: {
+    title: "市净率 (P/B)",
+    summary: "股价除以每股净资产，常用于评估银行、周期股或重资产公司的估值贵贱。",
+  },
+  市销率: {
+    title: "市销率 (P/S)",
+    summary: "总市值除以营业收入，常用于评估尚未稳定盈利的高成长科技公司。",
+  },
+  "EV/EBITDA": {
+    title: "企业价值倍数 (EV/EBITDA)",
+    summary: "把公司市值加上净债务后除以息税折旧摊销前利润，便于跨公司比较不受资本结构影响。",
+  },
+  ROE: {
+    title: "净资产收益率 (ROE)",
+    summary: "净利润除以股东权益，衡量公司用股东的钱赚钱的效率。",
+    anchor: "参考：长期稳定在 15% 以上通常代表具备较强护城河。",
+  },
+  ROIC: {
+    title: "投入资本回报率 (ROIC)",
+    summary: "衡量公司用全部投入资金（股权+债权）创造税后营业利润的效率，高于 WACC 才算创造价值。",
+  },
+  Beta: {
+    title: "贝塔系数 (Beta)",
+    summary: "衡量个股相对大盘（如标普 500）的波动弹性：1 表示同步，>1 表示比大盘涨跌更猛。",
+  },
+  Alpha: {
+    title: "阿尔法 (Alpha)",
+    summary: "扣除市场整体波动后，标的或组合额外跑赢基准的超额收益。",
+  },
+  索提诺比率: {
+    title: "索提诺比率 (Sortino Ratio)",
+    summary: "夏普比率的改进版，只惩罚“下跌波动”而不惩罚上涨波动，更能反映真实下行性价比。",
+  },
+  卡玛比率: {
+    title: "卡玛比率 (Calmar Ratio)",
+    summary: "年化收益率除以最大回撤，衡量“每承受 1% 最大浮亏能换来多少年化回报”。",
+  },
+  RSI: {
+    title: "相对强弱指标 (RSI)",
+    summary: "衡量近期涨跌动能的 0~100 指标：通常 >70 偏超买（短期涨太急），<30 偏超卖。",
+  },
+  MACD: {
+    title: "指数平滑异同移动平均线 (MACD)",
+    summary: "通过快慢均线差值判断趋势强弱与拐点，金叉偏多、死叉偏弱。",
+  },
+  布林带: {
+    title: "布林带 (Bollinger Bands)",
+    summary: "由均线及上下两倍标准差构成的通道，价格触及上轨偏热、触及下轨偏冷。",
+  },
+  自由现金流: {
+    title: "自由现金流 (FCF)",
+    summary: "经营现金流减去资本开支后真正可自由分配（分红、回购、还债）的现金。",
+  },
+  毛利率: {
+    title: "毛利率 (Gross Margin)",
+    summary: "（营收 - 营业成本）/ 营收，直接反映产品定价权与竞争壁垒。",
+  },
+  净利率: {
+    title: "净利率 (Net Margin)",
+    summary: "净利润占营业收入的比例，衡量最终落袋为安的赚钱能力。",
+  },
+  股息率: {
+    title: "股息率 (Dividend Yield)",
+    summary: "每年每股分红除以当前股价，类似“买股票吃利息”的年化现金回报率。",
+  },
+  净债务: {
+    title: "净债务 (Net Debt)",
+    summary: "有息负债减去现金及等价物；为正说明负债多于现金，为负则说明公司持有净现金。",
+  },
+  信用利差: {
+    title: "信用利差 (Credit Spread)",
+    summary: "企业债收益率高出同期限国债的部分，利差走阔说明市场对违约风险的担忧升温。",
+  },
+  "2s10s 利差": {
+    title: "美债 10 年与 2 年期利差 (2s10s)",
+    summary: "10 年期减 2 年期国债收益率；长期倒挂（为负）历史上常被视为经济衰退预警信号。",
+  },
+  VIX: {
+    title: "波动率指数 / 恐慌指数 (VIX)",
+    summary: "反映市场对标普 500 未来 30 天波动的预期，数值飙升通常对应市场恐慌抛售。",
+    anchor: "参考：<15 偏平静，20~30 波动放大，>30 往往处于明显恐慌期。",
+  },
+  核心PCE: {
+    title: "核心 PCE 通胀",
+    summary: "剔除食品和能源后的个人消费支出物价指数，是美联储最看重的官方通胀指标（目标 2%）。",
+  },
 };
 
 export function lookupMetricHelp(label: string): MetricHelp | undefined {
-  return METRIC_GLOSSARY[label.trim()];
+  const trimmed = label.trim();
+  if (METRIC_GLOSSARY[trimmed]) return METRIC_GLOSSARY[trimmed];
+  const upper = trimmed.toUpperCase();
+  for (const [key, help] of Object.entries(METRIC_GLOSSARY)) {
+    if (key.toUpperCase() === upper) return help;
+  }
+  if (/^RSI(?:_\d+)?$/i.test(trimmed)) return METRIC_GLOSSARY.RSI;
+  if (/PE|市盈率/i.test(trimmed)) return METRIC_GLOSSARY["市盈率 (TTM)"];
+  if (/PB|市净率/i.test(trimmed)) return METRIC_GLOSSARY.市净率;
+  if (/PS|市销率/i.test(trimmed)) return METRIC_GLOSSARY.市销率;
+  if (/WACC|加权.*资本成本/i.test(trimmed)) return METRIC_GLOSSARY.加权资本成本;
+  if (/FCF|自由现金流/i.test(trimmed)) return METRIC_GLOSSARY.自由现金流;
+  return undefined;
 }
 
 const PAYLOAD_FIELD_LABELS: Record<string, string> = {

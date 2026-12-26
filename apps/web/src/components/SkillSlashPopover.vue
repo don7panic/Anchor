@@ -212,8 +212,7 @@ const SKILL_ZH: Record<string, { name: string; description: string }> = {
   },
   "filing-review": {
     name: "官方财报深读",
-    description:
-      "深度拆解 company announcements and financial reports 公告，核查关键财务变化、负债结构与风险披露。",
+    description: "深度拆解上市公司公告与财务报告，核查关键财务变化、负债结构与风险披露。",
   },
   "full-analysis": {
     name: "多专家全面深度研究",

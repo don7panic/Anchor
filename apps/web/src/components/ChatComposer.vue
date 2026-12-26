@@ -6,17 +6,7 @@ import Button from "@/components/ui/Button.vue";
 import { Input } from "@/components/ui/input";
 import { matchSymbolAliases } from "@/utils/symbol-aliases";
 import type { ResearchMode, SkillSummary } from "@anchor/shared";
-import {
-  ArrowUp,
-  ChevronDown,
-  Hash,
-  ListChecks,
-  Slash,
-  Sparkles,
-  Square,
-  X,
-  Zap,
-} from "lucide-vue-next";
+import { ArrowUp, ChevronDown, Hash, ListChecks, Sparkles, Square, X } from "lucide-vue-next";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 export interface EngineOption {
@@ -139,7 +129,9 @@ const textareaRef = ref<HTMLTextAreaElement | null>(null);
 const popoverRef = ref<SlashPopoverExposed | null>(null);
 const settingsContainerRef = ref<HTMLElement | null>(null);
 const settingsOpen = ref(false);
+const isMultiline = ref(false);
 const MAX_TEXTAREA_HEIGHT_PX = 180;
+const SINGLE_LINE_HEIGHT_THRESHOLD_PX = 44;
 
 function handleOutsidePointerDown(event: PointerEvent): void {
   if (!settingsOpen.value) return;
@@ -160,19 +152,29 @@ function syncTextareaHeight(): void {
   if (!el) {
     return;
   }
-  el.style.height = "auto";
-  if (!el.value) {
+  const value = el.value;
+  if (!props.compact || !value) {
+    isMultiline.value = false;
+  }
+  if (!value) {
     el.style.height = "";
     el.style.overflowY = "hidden";
     return;
   }
+  if (props.compact && value.includes("\n")) {
+    isMultiline.value = true;
+  }
+  el.style.height = "auto";
   const scrollHeight = el.scrollHeight;
   if (scrollHeight <= 0) {
     el.style.height = "";
     el.style.overflowY = "hidden";
     return;
   }
-  const minHeight = props.compact ? 40 : 88;
+  if (props.compact && !isMultiline.value && scrollHeight > SINGLE_LINE_HEIGHT_THRESHOLD_PX) {
+    isMultiline.value = true;
+  }
+  const minHeight = props.compact ? (isMultiline.value ? 48 : 32) : 48;
   const nextHeight = Math.min(Math.max(scrollHeight, minHeight), MAX_TEXTAREA_HEIGHT_PX);
   el.style.height = `${nextHeight}px`;
   el.style.overflowY = scrollHeight > MAX_TEXTAREA_HEIGHT_PX ? "auto" : "hidden";
@@ -201,6 +203,7 @@ const slashOpen = ref(false);
 const slashQuery = ref("");
 const slashRange = ref<{ start: number; end: number } | null>(null);
 const localError = ref<string | null>(null);
+const plainLanguageMode = ref(false);
 const tickerFocused = ref(false);
 const tickerSuggestions = computed(() =>
   props.showTickerInput && tickerFocused.value && props.ticker.trim().length > 0
@@ -237,16 +240,47 @@ const activeSkillSummary = computed(() => {
     return null;
   }
   const matched = props.skills.find((item) => item.id === props.skillId);
-  if (matched) {
-    return matched;
-  }
+  const zhLabel = SKILL_LABELS[props.skillId] ?? matched?.name ?? props.skillId;
   return {
     id: props.skillId,
-    name: SKILL_LABELS[props.skillId] ?? props.skillId,
+    name: zhLabel,
   };
 });
 
 const displayedError = computed(() => props.error ?? localError.value);
+
+const isCompactPill = computed(
+  () =>
+    props.compact &&
+    !isMultiline.value &&
+    !activeSkillSummary.value &&
+    props.mode !== "plan" &&
+    !displayedError.value,
+);
+
+const isOnlySlashTrigger = computed(() => {
+  const trimmed = props.modelValue.trim();
+  return trimmed === "/" || (slashOpen.value && /^\/[^\s/]*$/.test(trimmed));
+});
+
+const hasEffectivePrompt = computed(() => {
+  const trimmed = props.modelValue.trim();
+  if (trimmed.length > 0 && !isOnlySlashTrigger.value) {
+    return true;
+  }
+  return Boolean(props.skillId && props.ticker.trim().length > 0);
+});
+
+const effectivePlaceholder = computed(() => {
+  if (activeSkillSummary.value) {
+    const tickerHint = props.ticker.trim().toUpperCase();
+    if (tickerHint) {
+      return `已选「${activeSkillSummary.value.name} · ${tickerHint}」，可直接开始研究或补充重点问题`;
+    }
+    return `已选「${activeSkillSummary.value.name}」，请输入标的或补充研究要求`;
+  }
+  return props.placeholder;
+});
 
 const canSubmit = computed(
   () =>
@@ -254,21 +288,12 @@ const canSubmit = computed(
     !props.submitting &&
     !props.disabled &&
     !props.submitDisabled &&
-    props.modelValue.trim().length > 0,
+    hasEffectivePrompt.value,
 );
 const displayConfigSummary = computed(() => {
   if (props.enginePreparing) return "引擎准备中…";
   const label = props.configLabel ?? props.agentId;
   return label;
-});
-const toolbarWrapClass = computed(() => {
-  if (props.showTickerInput) {
-    return "flex-wrap lg:flex-nowrap";
-  }
-  if (props.isRunning) {
-    return "flex-wrap min-[520px]:flex-nowrap md:flex-wrap lg:flex-nowrap";
-  }
-  return "flex-wrap min-[440px]:flex-nowrap";
 });
 
 function formatEngineShortName(opt: EngineOption): string {
@@ -354,6 +379,11 @@ function clearSelectedSkill(): void {
   textareaRef.value?.focus();
 }
 
+function clearPlanMode(): void {
+  emit("update:mode", "auto");
+  textareaRef.value?.focus();
+}
+
 function handleHiddenSkillChange(event: Event): void {
   const value = (event.target as HTMLSelectElement).value;
   emit("update:skillId", value.length > 0 ? value : null);
@@ -395,13 +425,26 @@ function handleSubmit(): void {
   if (props.isRunning || props.submitting || props.disabled || props.submitDisabled) {
     return;
   }
-  const trimmedPrompt = props.modelValue.trim();
+  const trimmedTicker = props.ticker.trim().toUpperCase();
+  let trimmedPrompt = props.modelValue.trim();
+  if (isOnlySlashTrigger.value) {
+    trimmedPrompt = "";
+  }
   if (!trimmedPrompt) {
-    localError.value = "请输入研究问题。";
-    return;
+    if (activeSkillSummary.value && trimmedTicker.length > 0) {
+      trimmedPrompt = `请按「${activeSkillSummary.value.name}」对 ${trimmedTicker} 进行研究分析。`;
+    } else {
+      localError.value = activeSkillSummary.value
+        ? "请输入标的代号或补充研究问题。"
+        : "请输入研究问题。";
+      return;
+    }
   }
 
-  const trimmedTicker = props.ticker.trim().toUpperCase();
+  if (plainLanguageMode.value && !trimmedPrompt.includes("大白话")) {
+    trimmedPrompt = `${trimmedPrompt}\n\n（请用普通投资者能直接听懂的大白话总结核心结论和关键风险，遇到专业金融术语请用括号附一句话通俗解释，避免使用“净现金为负”等双重否定表述。）`;
+  }
+
   emit("submit", {
     prompt: trimmedPrompt,
     mode: props.mode,
@@ -425,8 +468,8 @@ defineExpose({
     <div
       :class="
         popoverPlacement === 'bottom'
-          ? 'absolute left-0 right-0 top-full z-30 mt-2'
-          : 'absolute bottom-full left-0 right-0 z-30 mb-2'
+          ? 'absolute left-0 right-0 top-full z-50 mt-2'
+          : 'absolute bottom-full left-0 right-0 z-50 mb-2'
       "
     >
       <SkillSlashPopover
@@ -441,7 +484,8 @@ defineExpose({
 
     <form
       data-testid="new-research-form"
-      class="rounded-2xl border border-border/75 bg-card shadow-[0_4px_24px_-8px_rgba(15,23,42,0.08),0_1px_3px_rgba(15,23,42,0.03)] transition-all focus-within:border-primary/45 focus-within:shadow-[0_8px_30px_-8px_rgba(17,116,109,0.16),0_1px_3px_rgba(15,23,42,0.04)] focus-within:ring-2 focus-within:ring-primary/10"
+      class="border border-border/55 bg-card shadow-[0_6px_28px_-6px_rgba(15,23,42,0.08),0_2px_6px_rgba(15,23,42,0.04)] transition-[border-radius,box-shadow,border-color] duration-200 focus-within:border-primary/40 focus-within:shadow-[0_8px_32px_-6px_rgba(17,116,109,0.14),0_2px_8px_rgba(15,23,42,0.05)] focus-within:ring-2 focus-within:ring-primary/10 dark:border-border/65 dark:shadow-[0_8px_32px_-8px_rgba(0,0,0,0.42)]"
+      :class="isCompactPill ? 'min-h-[52px] rounded-full' : 'rounded-[24px]'"
       @submit.prevent="handleSubmit"
     >
       <Alert
@@ -449,47 +493,7 @@ defineExpose({
         variant="destructive"
         data-testid="research-form-error"
         :description="displayedError"
-        class="m-3 mb-0 rounded-xl"
-      />
-
-      <div
-        v-if="activeSkillSummary"
-        class="flex flex-wrap items-center gap-2 px-4 pt-3"
-      >
-        <Badge
-          variant="secondary"
-          data-testid="selected-skill-chip"
-          class="gap-1.5 rounded-full border border-primary/20 bg-primary/10 px-2.5 py-0.5 text-xs font-medium text-primary"
-        >
-          <Sparkles class="h-3 w-3" />
-          <code class="font-mono text-[11px]">/{{ activeSkillSummary.id }}</code>
-          <span v-if="activeSkillSummary.name !== activeSkillSummary.id" class="text-foreground/80">
-            · {{ activeSkillSummary.name }}
-          </span>
-          <button
-            type="button"
-            data-testid="clear-skill-btn"
-            aria-label="移除研究技能"
-            class="ml-0.5 rounded-full p-0.5 text-muted-foreground transition-colors hover:bg-primary/15 hover:text-foreground"
-            @click="clearSelectedSkill"
-          >
-            <X class="h-3 w-3" />
-          </button>
-        </Badge>
-      </div>
-
-      <textarea
-        ref="textareaRef"
-        :value="modelValue"
-        data-testid="research-prompt-input"
-        aria-label="研究问题"
-        :rows="compact ? 1 : popoverPlacement === 'top' ? 2 : 3"
-        :disabled="disabled"
-        :placeholder="placeholder"
-        class="max-h-[180px] w-full resize-none overflow-y-auto rounded-t-2xl border-0 bg-transparent px-4 text-[15px] leading-relaxed text-foreground placeholder:text-muted-foreground focus:outline-none disabled:opacity-60"
-        :class="compact ? 'min-h-[42px] pb-1.5 pt-3' : 'min-h-[88px] pb-2 pt-3.5'"
-        @input="handleTextareaInput"
-        @keydown="handleKeydown"
+        class="mx-4 mt-3 rounded-2xl"
       />
 
       <select
@@ -507,105 +511,210 @@ defineExpose({
       </select>
 
       <div
-        class="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1"
-        :class="toolbarWrapClass"
+        class="flex"
+        :class="
+          isCompactPill
+            ? 'min-h-[52px] items-center gap-1 px-2 py-2 sm:gap-1.5 sm:px-2.5'
+            : 'flex-col'
+        "
       >
+        <textarea
+          ref="textareaRef"
+          :value="modelValue"
+          data-testid="research-prompt-input"
+          aria-label="研究问题"
+          :rows="compact ? 1 : 2"
+          :disabled="disabled"
+          :placeholder="effectivePlaceholder"
+          class="max-h-[180px] resize-none overflow-y-auto border-0 bg-transparent text-[15px] text-foreground placeholder:text-muted-foreground focus:outline-none disabled:opacity-60"
+          :class="
+            isCompactPill
+              ? 'order-2 min-h-[36px] min-w-0 flex-1 px-1.5 py-1.5 leading-6'
+              : compact
+                ? 'order-1 min-h-[32px] w-full px-4 pt-2.5 pb-1 leading-6'
+                : 'order-1 min-h-[48px] w-full px-4 pt-2.5 pb-1 leading-relaxed'
+          "
+          @input="handleTextareaInput"
+          @keydown="handleKeydown"
+        />
+
         <div
-          class="flex min-w-0 items-center gap-1.5"
-          :class="toolbarWrapClass"
+          data-testid="composer-toolbar"
+          :class="
+            isCompactPill
+              ? 'contents'
+              : 'order-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 px-2.5 pb-2 pt-1'
+          "
         >
           <div
-            data-testid="mode-toggle-group"
-            role="group"
-            aria-label="研究执行模式"
-            class="inline-flex h-7 shrink-0 items-center rounded-lg border border-border/55 bg-muted/55 p-0.5"
+            data-testid="composer-toolbar-left"
+            :class="
+              isCompactPill
+                ? 'contents'
+                : 'flex min-w-0 flex-wrap items-center gap-1.5'
+            "
           >
             <button
               type="button"
-              data-testid="mode-toggle-auto"
-              :aria-pressed="mode === 'auto'"
-              class="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 text-[11px] font-medium transition-all"
-              :class="
-                mode === 'auto'
-                  ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.05)]'
-                  : 'text-muted-foreground hover:text-foreground'
-              "
-              @click="emit('update:mode', 'auto')"
+              data-testid="skill-slash-trigger"
+              title="选择研究模板 (/)"
+              aria-label="选择研究模板 (/)"
+              class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full font-mono text-xs font-semibold transition-colors"
+              :class="[
+                isCompactPill ? 'order-1' : '',
+                slashOpen
+                  ? 'bg-primary/15 text-primary'
+                  : 'text-muted-foreground hover:bg-muted/70 hover:text-foreground',
+              ]"
+              @click="toggleSlashTrigger"
             >
-              <Zap class="h-3 w-3 shrink-0" :class="mode === 'auto' ? 'text-primary' : 'opacity-70'" />
-              <span>自动分析</span>
+              <span aria-hidden="true">/</span>
             </button>
-            <button
-              type="button"
-              data-testid="mode-toggle-plan"
-              :aria-pressed="mode === 'plan'"
-              class="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 text-[11px] font-medium transition-all"
-              :class="
-                mode === 'plan'
-                  ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.05)]'
-                  : 'text-muted-foreground hover:text-foreground'
-              "
-              @click="emit('update:mode', 'plan')"
-            >
-              <ListChecks class="h-3 w-3 shrink-0" :class="mode === 'plan' ? 'text-primary' : 'opacity-70'" />
-              <span>先出计划</span>
-            </button>
-          </div>
 
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            data-testid="skill-slash-trigger"
-            class="h-7 shrink-0 gap-1 whitespace-nowrap rounded-lg px-2 text-[11px] font-medium text-muted-foreground hover:bg-muted/70 hover:text-foreground"
-            @click="toggleSlashTrigger"
-          >
-            <Slash class="h-3 w-3 shrink-0 opacity-75" />
-            <span>模板</span>
-          </Button>
-
-          <div v-if="showTickerInput" class="relative shrink-0">
-            <div class="flex h-7 items-center rounded-lg border border-border/60 bg-muted/35 px-2 transition-colors focus-within:border-primary/45 focus-within:bg-background focus-within:ring-2 focus-within:ring-primary/10">
-              <Hash class="mr-1 h-3 w-3 shrink-0 text-muted-foreground/75" />
-              <Input
-                :model-value="ticker"
-                data-testid="research-ticker-input"
-                aria-label="标的代号（可选）"
-                type="text"
-                placeholder="标的 / 中文名"
-                class="h-5 w-24 border-0 bg-transparent p-0 text-[11px] shadow-none placeholder:text-muted-foreground/70 focus-visible:ring-0 sm:w-28"
-                @focus="tickerFocused = true"
-                @blur="tickerFocused = false"
-                @update:model-value="emit('update:ticker', String($event))"
-              />
-            </div>
             <div
-              v-if="tickerSuggestions.length"
-              data-testid="ticker-autocomplete-list"
-              role="listbox"
-              aria-label="标的联想建议"
-              class="absolute left-0 top-full z-40 mt-1.5 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-border/80 bg-popover p-1.5 shadow-xl"
+              v-if="!isCompactPill"
+              data-testid="mode-toggle-group"
+              role="group"
+              aria-label="研究执行模式"
+              class="inline-flex shrink-0 items-center rounded-full border border-border/60 bg-muted/40 p-0.5 text-[11px]"
             >
               <button
-                v-for="item in tickerSuggestions"
-                :key="item.symbol"
                 type="button"
-                role="option"
-                :data-testid="'ticker-suggestion-' + item.symbol"
-                class="flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left text-xs transition-colors hover:bg-accent"
-                @mousedown.prevent="selectTickerSuggestion(item.symbol)"
+                data-testid="mode-toggle-auto"
+                title="直接研究：自动采集数据并生成完整报告"
+                :aria-pressed="mode === 'auto'"
+                class="rounded-full px-2 py-0.5 font-medium transition-all"
+                :class="
+                  mode === 'auto'
+                    ? 'bg-card text-foreground shadow-sm'
+                    : 'text-muted-foreground hover:text-foreground'
+                "
+                @click="emit('update:mode', 'auto')"
               >
-                <div class="flex min-w-0 flex-1 items-baseline gap-2">
-                  <span class="shrink-0 font-mono font-semibold text-foreground">{{ item.symbol }}</span>
-                  <span v-if="item.name" class="truncate text-muted-foreground">{{ item.name }}</span>
-                </div>
-                <span v-if="item.exchange" class="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">{{ item.exchange }}</span>
+                直接
+              </button>
+              <button
+                type="button"
+                data-testid="mode-toggle-plan"
+                title="先出计划：先生成研究框架，确认后再执行"
+                :aria-pressed="mode === 'plan'"
+                class="rounded-full px-2 py-0.5 font-medium transition-all"
+                :class="
+                  mode === 'plan'
+                    ? 'bg-card text-foreground shadow-sm'
+                    : 'text-muted-foreground hover:text-foreground'
+                "
+                @click="emit('update:mode', 'plan')"
+              >
+                先出计划
               </button>
             </div>
-          </div>
-        </div>
 
-        <div class="ml-auto flex min-w-0 shrink-0 items-center gap-1.5">
+            <Badge
+              v-if="!isCompactPill && activeSkillSummary"
+              variant="secondary"
+              data-testid="selected-skill-chip"
+              class="h-7 shrink-0 gap-1.5 rounded-full border border-primary/20 bg-primary/10 px-2.5 py-0 text-xs font-medium text-primary"
+            >
+              <Sparkles class="h-3 w-3 shrink-0" />
+              <span class="max-w-[120px] truncate font-medium text-foreground">{{ activeSkillSummary.name }}</span>
+              <code class="font-mono text-[10px] text-primary/80">/{{ activeSkillSummary.id }}</code>
+              <button
+                type="button"
+                data-testid="clear-skill-btn"
+                aria-label="移除研究技能"
+                class="ml-0.5 rounded-full p-0.5 text-muted-foreground transition-colors hover:bg-primary/15 hover:text-foreground"
+                @click="clearSelectedSkill"
+              >
+                <X class="h-3 w-3" />
+              </button>
+            </Badge>
+
+            <Badge
+              v-if="!isCompactPill && mode === 'plan'"
+              variant="secondary"
+              data-testid="active-plan-mode-chip"
+              class="h-7 shrink-0 gap-1 rounded-full border border-primary/25 bg-primary/10 px-2.5 py-0 text-xs font-medium text-primary"
+            >
+              <ListChecks class="h-3 w-3 shrink-0" />
+              <span>先出计划</span>
+              <button
+                type="button"
+                data-testid="clear-plan-mode-btn"
+                aria-label="切回直接研究"
+                class="ml-0.5 rounded-full p-0.5 text-primary transition-colors hover:bg-primary/15 hover:text-foreground"
+                @click="clearPlanMode"
+              >
+                <X class="h-3 w-3" />
+              </button>
+            </Badge>
+
+            <button
+              v-if="!isCompactPill"
+              type="button"
+              data-testid="plain-language-toggle"
+              :aria-pressed="plainLanguageMode"
+              title="开启后用通俗大白话解释专业术语与结论，适合新手阅读"
+              class="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition-colors"
+              :class="
+                plainLanguageMode
+                  ? 'border-primary/35 bg-primary/10 text-primary'
+                  : 'border-border/60 bg-muted/30 text-muted-foreground hover:bg-muted/60 hover:text-foreground'
+              "
+              @click="plainLanguageMode = !plainLanguageMode"
+            >
+              <span>大白话</span>
+            </button>
+
+            <div
+              v-if="showTickerInput"
+              class="relative shrink-0"
+              :class="isCompactPill ? 'order-3' : ''"
+            >
+              <div class="flex h-7 items-center rounded-full bg-muted/45 px-2.5 transition-colors hover:bg-muted/70 focus-within:bg-muted/70 focus-within:ring-2 focus-within:ring-primary/15">
+                <Hash class="mr-1 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                <Input
+                  :model-value="ticker"
+                  data-testid="research-ticker-input"
+                  aria-label="标的代号（可选）"
+                  type="text"
+                  placeholder="标的"
+                  class="h-5 w-16 border-0 bg-transparent p-0 text-xs shadow-none placeholder:text-muted-foreground focus-visible:ring-0 sm:w-20"
+                  @focus="tickerFocused = true"
+                  @blur="tickerFocused = false"
+                  @update:model-value="emit('update:ticker', String($event))"
+                />
+              </div>
+              <div
+                v-if="tickerSuggestions.length"
+                data-testid="ticker-autocomplete-list"
+                role="listbox"
+                aria-label="标的联想建议"
+                class="absolute left-0 top-full z-50 mt-1.5 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-border/80 bg-popover p-1.5 shadow-xl"
+              >
+                <button
+                  v-for="item in tickerSuggestions"
+                  :key="item.symbol"
+                  type="button"
+                  role="option"
+                  :data-testid="'ticker-suggestion-' + item.symbol"
+                  class="flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left text-xs transition-colors hover:bg-accent"
+                  @mousedown.prevent="selectTickerSuggestion(item.symbol)"
+                >
+                  <div class="flex min-w-0 flex-1 items-baseline gap-2">
+                    <span class="shrink-0 font-mono font-semibold text-foreground">{{ item.symbol }}</span>
+                    <span v-if="item.name" class="truncate text-muted-foreground">{{ item.name }}</span>
+                  </div>
+                  <span v-if="item.exchange" class="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">{{ item.exchange }}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div
+            class="ml-auto flex min-w-0 shrink-0 items-center gap-1 sm:gap-1.5"
+            :class="isCompactPill ? 'order-4' : ''"
+          >
           <div
             ref="settingsContainerRef"
             class="relative min-w-0"
@@ -613,11 +722,11 @@ defineExpose({
           >
             <button
               type="button"
-              class="flex h-7 max-w-full items-center gap-1.5 rounded-lg border px-2 text-[11px] font-medium transition-colors"
+              class="flex h-8 max-w-full items-center gap-1.5 rounded-full border border-transparent px-2.5 text-xs font-medium transition-colors"
               :class="
                 settingsOpen
-                  ? 'border-border/80 bg-muted/80 text-foreground'
-                  : 'border-transparent text-muted-foreground hover:border-border/55 hover:bg-muted/60 hover:text-foreground'
+                  ? 'bg-muted/80 text-foreground'
+                  : 'bg-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground'
               "
               :title="'当前配置：' + displayConfigSummary"
               :aria-expanded="settingsOpen"
@@ -633,18 +742,69 @@ defineExpose({
                       : 'bg-emerald-500'
                 "
               />
-              <span class="min-w-0 max-w-[120px] truncate sm:max-w-[175px]">{{ displayConfigSummary }}</span>
+              <span
+                class="min-w-0 truncate"
+                :class="isCompactPill ? 'max-w-[78px] sm:max-w-[130px] md:max-w-[160px]' : 'max-w-[115px] sm:max-w-[145px]'"
+              >{{ displayConfigSummary }}</span>
               <ChevronDown
-                class="h-3 w-3 shrink-0 opacity-60 transition-transform"
+                class="h-3.5 w-3.5 shrink-0 opacity-70 transition-transform"
                 :class="settingsOpen ? 'rotate-180' : ''"
               />
             </button>
 
             <div
               v-show="settingsOpen"
-              class="absolute right-0 z-50 w-[min(332px,calc(100vw-2rem))] space-y-3 rounded-2xl border border-border bg-popover p-3.5 text-popover-foreground shadow-[0_16px_48px_-12px_rgba(15,23,42,0.22),0_2px_6px_rgba(15,23,42,0.06)]"
+              class="absolute right-0 z-50 max-h-[min(420px,62vh)] w-[min(332px,calc(100vw-2rem))] space-y-3 overflow-y-auto rounded-2xl border border-border bg-popover p-3.5 text-popover-foreground shadow-[0_16px_48px_-12px_rgba(15,23,42,0.22),0_2px_6px_rgba(15,23,42,0.06)]"
               :class="popoverPlacement === 'bottom' ? 'top-full mt-2' : 'bottom-full mb-2'"
             >
+              <div v-if="isCompactPill" class="space-y-1.5">
+                <div class="flex items-center justify-between">
+                  <span class="text-[11px] font-medium text-muted-foreground">执行模式</span>
+                  <span class="text-[11px] text-muted-foreground">
+                    {{ mode === "plan" ? "先审批方案再执行" : "直接采集分析并出报告" }}
+                  </span>
+                </div>
+                <div
+                  data-testid="mode-toggle-group"
+                  role="group"
+                  aria-label="研究执行模式"
+                  class="grid grid-cols-2 gap-1 rounded-xl border border-border/60 bg-muted/35 p-0.5"
+                >
+                  <button
+                    type="button"
+                    data-testid="mode-toggle-auto"
+                    title="直接研究：自动采集数据并生成完整报告"
+                    :aria-pressed="mode === 'auto'"
+                    class="flex flex-col items-start gap-0.5 rounded-lg px-2.5 py-1.5 text-left transition-all"
+                    :class="
+                      mode === 'auto'
+                        ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.05)] ring-1 ring-border/70'
+                        : 'text-muted-foreground hover:text-foreground'
+                    "
+                    @click="emit('update:mode', 'auto')"
+                  >
+                    <span class="text-xs font-medium leading-tight">直接研究</span>
+                    <span class="text-[11px] leading-tight text-muted-foreground">自动分析出报告</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="mode-toggle-plan"
+                    title="先出计划：先生成研究框架，确认后再执行"
+                    :aria-pressed="mode === 'plan'"
+                    class="flex flex-col items-start gap-0.5 rounded-lg px-2.5 py-1.5 text-left transition-all"
+                    :class="
+                      mode === 'plan'
+                        ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.05)] ring-1 ring-border/70'
+                        : 'text-muted-foreground hover:text-foreground'
+                    "
+                    @click="emit('update:mode', 'plan')"
+                  >
+                    <span class="text-xs font-medium leading-tight">先出计划</span>
+                    <span class="text-[11px] leading-tight text-muted-foreground">先定框架再执行</span>
+                  </button>
+                </div>
+              </div>
+
               <div class="space-y-1.5">
                 <div class="flex items-center justify-between">
                   <span class="text-[11px] font-medium text-muted-foreground">AI 引擎</span>
@@ -652,7 +812,7 @@ defineExpose({
                     data-testid="research-agent-select"
                     aria-label="AI 引擎"
                     tabindex="0"
-                    class="text-[10px] font-medium text-muted-foreground/80 outline-none"
+                    class="text-[10px] font-medium text-muted-foreground outline-none"
                     @keydown.arrow-down.prevent="settingsOpen = true"
                   >
                     {{ activeEngineOption ? formatEngineShortName(activeEngineOption) : agentId }}
@@ -698,12 +858,14 @@ defineExpose({
             size="sm"
             variant="destructive"
             data-testid="cancel-session-btn"
+            :aria-label="cancelling ? '正在停止' : '停止'"
             :disabled="cancelling"
-            class="h-8 shrink-0 gap-1.5 whitespace-nowrap rounded-xl px-3 text-xs"
+            class="h-8 shrink-0 gap-1.5 whitespace-nowrap rounded-full text-xs"
+            :class="compact ? 'w-8 px-0' : 'px-3'"
             @click="emit('cancel')"
           >
-            <Square class="h-3 w-3 shrink-0" />
-            <span>{{ cancelling ? "正在停止..." : "停止" }}</span>
+            <Square class="h-3.5 w-3.5 shrink-0" />
+            <span :class="compact ? 'sr-only' : ''">{{ cancelling ? "正在停止..." : "停止" }}</span>
           </Button>
 
           <button
@@ -711,17 +873,18 @@ defineExpose({
             data-testid="start-research-btn"
             :aria-label="submitting ? '正在启动' : submitLabel"
             :disabled="isRunning || submitting || disabled || submitDisabled || !canSubmit"
-            class="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl text-xs font-medium transition-all"
+            class="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full text-xs font-medium transition-all"
             :class="[
               compact ? 'w-8 px-0' : 'px-3.5',
               canSubmit
                 ? 'bg-primary text-primary-foreground shadow-sm hover:bg-primary/90 active:scale-[0.98]'
-                : 'cursor-not-allowed bg-muted text-muted-foreground/50',
+                : 'cursor-not-allowed bg-muted text-muted-foreground',
             ]"
           >
             <span v-if="!compact">{{ submitting ? "正在启动..." : submitLabel }}</span>
             <ArrowUp class="h-4 w-4 shrink-0" />
           </button>
+          </div>
         </div>
       </div>
     </form>

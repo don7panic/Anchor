@@ -8,7 +8,6 @@ import type { SpecialistRole, SpecialistStatus } from "@anchor/shared";
 import {
   BarChart3,
   Building2,
-  CheckCircle2,
   Clock,
   FileText,
   Globe,
@@ -143,19 +142,22 @@ const formattedDuration = computed<string | null>(() => {
           </span>
         </div>
 
+        <span
+          v-if="specialist.status === 'completed'"
+          data-testid="specialist-status-badge"
+          class="inline-flex items-center gap-1 text-[11px] text-muted-foreground"
+        >
+          <span class="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+          <span>{{ statusLabel }}</span>
+        </span>
         <Badge
+          v-else
           :variant="statusVariant"
           data-testid="specialist-status-badge"
           class="gap-1 px-1.5 py-0 text-[10px]"
-          :class="
-            specialist.status === 'completed'
-              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-              : ''
-          "
         >
           <Clock v-if="specialist.status === 'queued'" class="h-2.5 w-2.5" />
           <Loader2 v-else-if="specialist.status === 'running'" class="h-2.5 w-2.5 animate-spin" />
-          <CheckCircle2 v-else-if="specialist.status === 'completed'" class="h-2.5 w-2.5" />
           <XCircle v-else class="h-2.5 w-2.5" />
           <span>{{ statusLabel }}</span>
         </Badge>
@@ -171,8 +173,16 @@ const formattedDuration = computed<string | null>(() => {
     </div>
 
     <div class="flex flex-wrap items-center justify-between gap-2 border-t pt-2">
-      <span class="font-mono text-[10px] text-muted-foreground">
-        {{ formattedDuration ? `耗时 ${formattedDuration}` : statusLabel }}
+      <span class="font-mono text-[10px] text-muted-foreground tabular-nums">
+        {{
+          formattedDuration
+            ? `耗时 ${formattedDuration}`
+            : specialist.status === "running"
+              ? "正在采集与分析…"
+              : specialist.status === "queued"
+                ? "等待调度…"
+                : statusLabel
+        }}
       </span>
 
       <Button

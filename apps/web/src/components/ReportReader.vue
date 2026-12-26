@@ -2,6 +2,7 @@
 import AnalystsOverview from "@/components/AnalystsOverview.vue";
 import BullBearDebate from "@/components/BullBearDebate.vue";
 import ExecutiveVerdictCard from "@/components/ExecutiveVerdictCard.vue";
+import QuantSummaryPanel from "@/components/QuantSummaryPanel.vue";
 import ReportReferences, {
   localizeEvidenceTitle,
   localizeSourceName,
@@ -252,7 +253,7 @@ function humanAgentName(agentId: string): string {
             class="inline-flex items-center gap-1.5 text-xs text-muted-foreground"
           >
             <CheckCircle2 class="h-3.5 w-3.5 text-emerald-600/80" />
-            <span>{{ audit.sources.length }} 条引用已匹配（非事实认证）</span>
+            <span>{{ audit.sources.length }} 条引用已匹配</span>
           </span>
 
           <button
@@ -360,7 +361,7 @@ function humanAgentName(agentId: string): string {
           >
             · {{ audit.sources.length }} 条已核验来源 ↗
           </button>
-          <span v-else>· 0 条来源</span>
+          <span v-else-if="!plan">· 0 条来源</span>
           <span v-if="processEvidenceCount !== null" class="sr-only">本轮新增 {{ processEvidenceCount }} 条 · 冻结账本 {{ bundle.frozenEvidence.length }} 条</span>
         </p>
       </header>
@@ -413,6 +414,7 @@ function humanAgentName(agentId: string): string {
 
       <ExecutiveVerdictCard v-if="view.structured" id="section-verdict" :verdict="view.verdict" :sources="view.sources" @select-citation="handleSourceClick" />
       <TickerHeader v-if="!plan && (view.structured || view.markets.length)" id="section-market" :markets="view.markets" :single-symbol="view.singleSymbol" :requested-ticker="view.requestedTicker" :sources="view.sources" @select-citation="handleSourceClick" />
+      <QuantSummaryPanel v-if="!plan" :evidence="bundle.frozenEvidence" :sources="view.sources" @select-citation="handleSourceClick" />
       <AnalystsOverview v-if="view.structured" id="section-analysts" :dimensions="view.dimensions" :specialists="view.specialists" :sources="view.sources" @select-citation="handleSourceClick" @open-report="openReport" />
       <BullBearDebate v-if="view.structured" id="section-debate" :debate="view.debate" :sources="view.sources" @select-citation="handleSourceClick" />
       <RiskExecutionPanel v-if="view.structured" id="section-risk" :risk="view.riskExecution" :risk-calculations="view.riskCalculations" :sources="view.sources" @select-citation="handleSourceClick" />
@@ -429,6 +431,7 @@ function humanAgentName(agentId: string): string {
         />
       </div>
       <section
+        v-if="!plan || audit.sources.length > 0"
         id="section-sources"
         ref="sourcesSectionRef"
         data-testid="cited-sources-section"
@@ -443,6 +446,7 @@ function humanAgentName(agentId: string): string {
       </section>
 
       <section
+        v-if="!plan || unusedRecords.length > 0"
         data-testid="unused-evidence-section"
         class="space-y-3 border-t pt-6"
       >

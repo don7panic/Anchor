@@ -171,14 +171,39 @@ export function frozenMarketSnapshots(bundle: ReportBundle): MarketSnapshot[] {
   if (!bundle.sessionId || bundle.audit.missingCitations.length) return [];
   const audit = citationsOf(bundle.markdown, bundle.frozenEvidence);
   if (audit.missingCitations.length) return [];
+  const validSet = new Set(
+    bundle.audit.validCitations.filter((id) => audit.validCitations.includes(id)),
+  );
+  // Collect price history evidence IDs transitively consumed by cited quant compute records.
+  const transitiveHistoryIds = new Set<string>();
+  for (const record of bundle.frozenEvidence) {
+    if (
+      record.sessionId !== bundle.sessionId ||
+      record.kind !== "compute" ||
+      !validSet.has(record.evidenceId)
+    ) {
+      continue;
+    }
+    const payload = record.rawPayload as Record<string, unknown> | null | undefined;
+    if (Array.isArray(payload?.inputEvidenceIds)) {
+      for (const id of payload.inputEvidenceIds) {
+        if (typeof id === "string") transitiveHistoryIds.add(id);
+      }
+    }
+    if (typeof payload?.riskPriceHistoryEvidenceId === "string") {
+      transitiveHistoryIds.add(payload.riskPriceHistoryEvidenceId);
+    }
+  }
   return bundle.frozenEvidence
     .flatMap((record) => {
-      if (
-        record.sessionId !== bundle.sessionId ||
-        !bundle.audit.validCitations.includes(record.evidenceId) ||
-        !audit.validCitations.includes(record.evidenceId)
-      )
-        return [];
+      if (record.sessionId !== bundle.sessionId) return [];
+      const directlyCited = validSet.has(record.evidenceId);
+      const transitivelyCitedHistory =
+        !directlyCited &&
+        record.kind === "data" &&
+        record.source === "yahoo:price_history" &&
+        transitiveHistoryIds.has(record.evidenceId);
+      if (!directlyCited && !transitivelyCitedHistory) return [];
       const snapshot = marketEvidenceSnapshot(record);
       return snapshot ? [snapshot] : [];
     })

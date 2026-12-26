@@ -26,6 +26,7 @@ import ChatComposer, {
 import CitationDrawer, { type CitationDisplayItem } from "@/components/CitationDrawer.vue";
 import ConversationTurn from "@/components/ConversationTurn.vue";
 import ModelSelector from "@/components/ModelSelector.vue";
+import OnboardingWizard from "@/components/OnboardingWizard.vue";
 import RawTraceDrawer from "@/components/RawTraceDrawer.vue";
 import SidebarNav from "@/components/SidebarNav.vue";
 import StageTimeline from "@/components/StageTimeline.vue";
@@ -216,6 +217,7 @@ const datasourceError = ref<string | null>(null);
 const preflightError = ref<string | null>(null);
 
 const citationDrawerOpen = ref(false);
+const onboardingOpen = ref(false);
 const selectedCitation = ref<CitationDisplayItem | null>(null);
 
 interface HomeComposerExposed {
@@ -419,7 +421,7 @@ async function refreshCatalogForInternal(
     } else if (
       choices(state.catalog.effort).filter((o) => o.value === state.effortId).length !== 1
     ) {
-      if (target === "agy") {
+      if (target === "agy" || explicit) {
         state.effortId = state.catalog.effort.currentValue;
       } else {
         state.error = "所选推理强度不可用，请重新选择";
@@ -1843,7 +1845,7 @@ onUnmounted(() => {
                 class="text-primary/90 transition-colors hover:text-primary hover:underline"
                 @click="openSettingsTab('mcp')"
               >
-                {{ bridge.portfolio.value?.connected ? "管理连接器 →" : "连接 Longbridge 同步个人持仓 →" }}
+                {{ bridge.portfolio.value?.connected ? "管理数据源 →" : "连接 Longbridge 同步个人持仓 →" }}
               </button>
             </div>
             <div
@@ -2116,10 +2118,10 @@ onUnmounted(() => {
         <div
           ref="conversationScrollRef"
           data-testid="conversation-stream"
-          class="min-w-0 flex-1 overflow-y-auto px-4 pb-10 pt-5 sm:px-8"
+          class="min-w-0 flex-1 overflow-y-auto px-4 pb-12 pt-5 sm:px-8"
           @scroll.passive="handleConversationScroll"
         >
-          <div class="mx-auto max-w-4xl space-y-6">
+          <div class="mx-auto max-w-3xl space-y-6">
             <Alert
               v-if="bridge.connectionError.value"
               variant="destructive"
@@ -2147,10 +2149,18 @@ onUnmounted(() => {
             >
               <div class="space-y-0.5">
                 <p class="text-xs font-semibold text-foreground">
-                  当前研究已暂停或中断，本地已核验证据已完整保留
+                  {{
+                    bridge.activeSession.value?.status === "PAUSED_QUOTA"
+                      ? "当前引擎额度受限已暂停，本地证据已完整保留"
+                      : "研究在生成阶段中断，已收集的证据与草稿已完整保留"
+                  }}
                 </p>
                 <p class="text-xs text-muted-foreground">
-                  可切换另一 AI 引擎从当前断点继续完成研究，无需重复拉取已有数据。
+                  {{
+                    bridge.runError.value?.message
+                      ? `原因：${bridge.runError.value.message}`
+                      : "可使用当前配置重试，或切换另一 AI 引擎从断点继续完成研究。"
+                  }}
                 </p>
               </div>
 
@@ -2169,7 +2179,11 @@ onUnmounted(() => {
                   @click="handleResumeSession(resumeAgentId)"
                 >
                   <ArrowRightLeft class="h-3.5 w-3.5" />
-                  {{ resumeAgentId === bridge.activeSession.value?.preferredAgent ? '重新运行研究' : `切换至 ${resumeAgentId} 从断点继续` }}
+                  {{
+                    resumeAgentId === bridge.activeSession.value?.preferredAgent
+                      ? "重新运行研究"
+                      : `切换至 ${agentOptions.find((a) => a.id === resumeAgentId)?.label ?? resumeAgentId} 从断点继续`
+                  }}
                 </Button>
                 <Button
                   v-if="agentOptions.filter(a => a.available).length > 1"
@@ -2203,36 +2217,50 @@ onUnmounted(() => {
               @execute-plan="handleExecutePlan"
               @submit-clarification="handleSubmitClarification"
             />
-          </div>
-        </div>
 
-        <div
-          data-testid="followup-composer-dock"
-          class="relative z-20 shrink-0 bg-background px-4 pb-3 pt-2.5 shadow-[0_-12px_24px_-8px_hsl(var(--background))] sm:px-8 print:hidden"
-        >
-          <div class="mx-auto max-w-4xl">
-            <div
+            <section
               v-if="suggestedFollowups.length || canReevaluate"
-              class="mb-2 flex items-center justify-between gap-2"
+              class="mt-6 rounded-2xl border border-border/60 bg-muted/20 p-4 print:hidden"
             >
+              <div class="mb-2.5 flex items-center justify-between gap-2">
+                <span class="text-xs font-semibold text-muted-foreground">延伸追问建议</span>
+                <Button
+                  v-if="canReevaluate"
+                  variant="ghost"
+                  size="sm"
+                  class="h-7 shrink-0 gap-1 rounded-full px-2.5 text-xs text-muted-foreground hover:text-foreground"
+                  data-testid="reevaluate-btn"
+                  @click="prepareReevaluation"
+                >
+                  <RefreshCw class="size-3" />
+                  重新评估
+                </Button>
+              </div>
               <div
                 v-if="suggestedFollowups.length"
                 data-testid="suggested-followups"
-                class="no-scrollbar flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto"
+                class="flex flex-wrap gap-2"
               >
                 <button
-                  v-for="(chip, idx) in suggestedFollowups.slice(0, 2)"
+                  v-for="(chip, idx) in suggestedFollowups.slice(0, 3)"
                   :key="idx"
                   type="button"
                   :data-testid="'suggested-followup-' + idx"
-                  class="max-w-[280px] shrink-0 truncate rounded-full border border-border/55 bg-card/85 px-3 py-1 text-[11px] text-muted-foreground shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition-all hover:border-primary/35 hover:bg-card hover:text-foreground"
+                  class="rounded-xl border border-border/70 bg-card px-3 py-2 text-left text-xs leading-snug text-foreground/90 shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition-all hover:border-primary/40 hover:bg-primary/[0.04] hover:text-foreground"
                   @click="applySuggestedFollowup(chip)"
                 >
                   {{ chip }}
                 </button>
               </div>
-              <Button v-if="canReevaluate" variant="ghost" size="sm" class="h-6 shrink-0 gap-1 rounded-full px-2 text-[11px] text-muted-foreground hover:text-foreground" data-testid="reevaluate-btn" @click="prepareReevaluation"><RefreshCw class="size-3" />重新评估</Button>
-            </div>
+            </section>
+          </div>
+        </div>
+
+        <div
+          data-testid="followup-composer-dock"
+          class="relative z-20 shrink-0 border-t border-border/60 bg-background px-4 pb-3.5 pt-2.5 sm:px-8 print:hidden"
+        >
+          <div class="mx-auto max-w-3xl">
             <ChatComposer ref="followupComposerRef"
               v-model="followupPrompt"
               v-model:skill-id="followupSkillId"
@@ -2252,7 +2280,7 @@ onUnmounted(() => {
               :placeholder="
                 bridge.sessionStatus.value === 'AWAITING_CLARIFICATION'
                   ? '请先回答上方的澄清问题'
-                  : '继续追问，或输入 / 选研究模板'
+                  : '继续追问，或输入 / 选模板'
               "
               :submit-disabled="!selectionReady"
               :engine-preparing="catalogBusy"
@@ -2316,6 +2344,18 @@ onUnmounted(() => {
     <CitationDrawer
       v-model:open="citationDrawerOpen"
       :citation="selectedCitation"
+    />
+
+    <OnboardingWizard
+      v-model:open="onboardingOpen"
+      :preflight="bridge.preflight.value"
+      :loading="bridge.isLoading.value"
+      :error="preflightError"
+      :connection-error="bridge.connectionError.value"
+      @refresh="retryConnection"
+      @toggle-engine="(id, enabled) => toggleEngine(id, enabled)"
+      @open-datasource-settings="onboardingOpen = false; openSettingsTab('mcp')"
+      @continue-to-workbench="onboardingOpen = false"
     />
   </div>
 

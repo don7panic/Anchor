@@ -113,10 +113,40 @@ export function researchReportView(
       .filter((record) => record.sessionId === bundle.sessionId && byId.has(record.evidenceId))
       .map((record) => [record.evidenceId, record]),
   );
+  const requestedTicker = sanitizeDisplayText(options.ticker?.trim().toUpperCase() ?? "");
+  const frozenDataById = new Map(
+    bundle.frozenEvidence
+      .filter((record) => record.sessionId === bundle.sessionId && record.kind === "data")
+      .map((record) => [record.evidenceId, record]),
+  );
+  const derivedInputIds = new Set<string>();
+  for (const record of records.values()) {
+    const payload = record.rawPayload as Record<string, unknown> | null | undefined;
+    if (Array.isArray(payload?.inputEvidenceIds)) {
+      for (const id of payload.inputEvidenceIds) {
+        if (typeof id === "string") derivedInputIds.add(id);
+      }
+    }
+    if (typeof payload?.riskPriceHistoryEvidenceId === "string") {
+      derivedInputIds.add(payload.riskPriceHistoryEvidenceId);
+    }
+  }
+  const citedMarketSymbols = new Set<string>(
+    (bundle.marketSnapshots ?? [])
+      .filter((snapshot) => byId.get(snapshot.evidenceId)?.kind === "data")
+      .map((snapshot) => snapshot.symbol),
+  );
+  if (requestedTicker) citedMarketSymbols.add(requestedTicker);
+
   const snapshots = valid
-    ? (bundle.marketSnapshots ?? []).filter(
-        (snapshot) => byId.get(snapshot.evidenceId)?.kind === "data",
-      )
+    ? (bundle.marketSnapshots ?? []).filter((snapshot) => {
+        if (byId.get(snapshot.evidenceId)?.kind === "data") return true;
+        // Allow same-session frozen Yahoo price history even if the report only cited derived quant metrics.
+        if (snapshot.kind !== "history") return false;
+        const frozenRecord = frozenDataById.get(snapshot.evidenceId);
+        if (!frozenRecord || frozenRecord.source !== "yahoo:price_history") return false;
+        return citedMarketSymbols.has(snapshot.symbol) || derivedInputIds.has(snapshot.evidenceId);
+      })
     : [];
   const supports = (ids: readonly string[]) =>
     ids.every((id) => byId.has(id)) && ids.some((id) => byId.get(id)?.kind !== "data_gap");
@@ -245,7 +275,6 @@ export function researchReportView(
       metrics: (analysis?.metrics ?? []).map((metric) => metricView(metric, records, snapshots)),
     };
   });
-  const requestedTicker = sanitizeDisplayText(options.ticker?.trim().toUpperCase() ?? "");
   const grouped = new Map<string, MarketGroup>();
   if (valid) {
     for (const snapshot of snapshots) {

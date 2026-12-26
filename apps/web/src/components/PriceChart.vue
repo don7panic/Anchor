@@ -23,6 +23,7 @@ const props = withDefaults(
     points: readonly PricePoint[];
     asOf?: string | null;
     currency?: string | null;
+    symbol?: string | null;
     initialPeriod?: PricePeriod;
     period?: PricePeriod;
     compact?: boolean;
@@ -30,6 +31,25 @@ const props = withDefaults(
   }>(),
   { initialPeriod: "3M" },
 );
+
+const isYield = computed(() =>
+  Boolean(props.symbol && /^\^(?:TNX|IRX|TYX|FVX)$/i.test(props.symbol)),
+);
+const isIndex = computed(() =>
+  Boolean(
+    props.symbol && /^\^(?:VIX|VIX3M|VIX6M|VIX9D|GSPC|IXIC|DJI|RUT|HSI|N225)/i.test(props.symbol),
+  ),
+);
+function formatDisplayPrice(value: number | null | undefined): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  if (isYield.value) return `${value.toFixed(2)}%`;
+  if (isIndex.value) return value.toFixed(2);
+  return formatPrice(value, props.currency);
+}
+function formatAxisTick(price: number, precision: number): string {
+  if (isYield.value) return `${price.toFixed(2)}%`;
+  return price.toFixed(precision > 2 ? 2 : precision);
+}
 const emit = defineEmits<{ "update:period": [period: PricePeriod] }>();
 const localPeriod = ref<PricePeriod>(props.initialPeriod);
 const selectedPeriod = computed(() => props.period ?? localPeriod.value);
@@ -92,8 +112,22 @@ function applyTheme() {
       attributionLogo: false,
     },
     grid: { vertLines: { color: "transparent" }, horzLines: { color: border } },
-    rightPriceScale: { borderColor: "transparent" },
-    timeScale: { borderColor: border },
+    rightPriceScale: { borderColor: "transparent", scaleMargins: { top: 0.1, bottom: 0.08 } },
+    timeScale: {
+      borderColor: border,
+      rightOffset: 2,
+      fixRightEdge: true,
+      tickMarkFormatter: (time: unknown) => {
+        if (typeof time === "string") return time.slice(2, 7).replace("-", "/");
+        if (time && typeof time === "object" && "year" in time && "month" in time) {
+          const t = time as { year: number; month: number; day?: number };
+          const yy = String(t.year).slice(-2);
+          const mm = String(t.month).padStart(2, "0");
+          return `${yy}/${mm}`;
+        }
+        return "";
+      },
+    },
     crosshair: {
       mode: CrosshairMode.Normal,
       vertLine: { color: dark ? "#4b5563" : "#cbd5e1", style: 3 },
@@ -116,14 +150,19 @@ function updateData() {
   series?.applyOptions({
     priceFormat: {
       type: "custom",
-      formatter: (price: number) =>
-        props.rail ? price.toFixed(precision > 2 ? 2 : 0) : formatPrice(price, props.currency),
+      formatter: (price: number) => formatAxisTick(price, precision),
       minMove: 10 ** -precision,
     },
   });
   series?.setData(visible.value.points.map((point) => ({ time: point.date, value: point.close })));
   applyTheme();
-  chart?.timeScale().fitContent();
+  const count = visible.value.points.length;
+  if (count > 1) {
+    const padLeft = Math.max(2, Math.round(count * 0.04));
+    chart?.timeScale().setVisibleLogicalRange({ from: -padLeft, to: count + 1 });
+  } else {
+    chart?.timeScale().fitContent();
+  }
 }
 function onCrosshair(event: MouseEventParams) {
   const time = event.time;
@@ -145,7 +184,7 @@ onMounted(() => {
     autoSize: true,
     height: props.rail ? 148 : props.compact ? 196 : 240,
     layout: { attributionLogo: false },
-    localization: { priceFormatter: (price: number) => formatPrice(price, props.currency) },
+    localization: { priceFormatter: (price: number) => formatDisplayPrice(price) },
   });
   series = chart.addSeries(AreaSeries, {
     lineWidth: 2,
@@ -162,7 +201,7 @@ watch(
   () => props.currency,
   () =>
     chart?.applyOptions({
-      localization: { priceFormatter: (price: number) => formatPrice(price, props.currency) },
+      localization: { priceFormatter: (price: number) => formatDisplayPrice(price) },
     }),
 );
 onBeforeUnmount(() => {
@@ -181,7 +220,7 @@ onBeforeUnmount(() => {
           <div class="flex items-baseline gap-1.5 whitespace-nowrap">
             <template v-if="hovered">
               <span class="font-mono text-[11px] text-muted-foreground tabular-nums">{{ hovered.date.slice(5) }}</span>
-              <span class="font-mono text-xs font-semibold text-foreground tabular-nums" data-testid="price-chart-value">{{ formatPrice(hovered.close, currency) }}</span>
+              <span class="font-mono text-xs font-semibold text-foreground tabular-nums" data-testid="price-chart-value">{{ formatDisplayPrice(hovered.close) }}</span>
             </template>
             <template v-else>
               <span class="text-[11px] text-muted-foreground">{{ selectedPeriod }} 区间</span>
@@ -193,14 +232,14 @@ onBeforeUnmount(() => {
               >
                 {{ formatPercent(periodReturnPct) }}
               </span>
-              <span class="sr-only" data-testid="price-chart-value">{{ formatPrice(display?.close, currency) }}</span>
+              <span class="sr-only" data-testid="price-chart-value">{{ formatDisplayPrice(display?.close) }}</span>
             </template>
           </div>
         </template>
         <template v-else>
           <p class="text-[11px] text-muted-foreground">{{ display?.date ?? '历史收盘价' }}</p>
           <div class="flex items-baseline gap-2">
-            <p class="font-semibold tabular-nums" :class="compact ? 'text-sm' : 'text-xl'" data-testid="price-chart-value">{{ formatPrice(display?.close, currency) }}</p>
+            <p class="font-semibold tabular-nums" :class="compact ? 'text-sm' : 'text-xl'" data-testid="price-chart-value">{{ formatDisplayPrice(display?.close) }}</p>
             <span
               v-if="periodReturnPct !== null && !hovered"
               data-testid="price-chart-period-return"

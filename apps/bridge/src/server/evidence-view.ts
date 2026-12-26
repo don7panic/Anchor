@@ -149,6 +149,8 @@ const computeFields = [
   "shortfall_95_1d_pct",
   "sharpe",
   "correlation",
+  "labels",
+  "matrix",
   "wacc_pct",
   "cost_of_equity_pct",
   "after_tax_cost_of_debt_pct",

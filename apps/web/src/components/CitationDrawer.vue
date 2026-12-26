@@ -339,15 +339,19 @@ const kindLabel = computed(() => {
         <Badge v-if="citationNumber !== null" data-testid="citation-number-badge">
           [{{ citationNumber }}]
         </Badge>
-        <Badge variant="outline" data-testid="citation-evidence-id" class="font-mono">
-          {{ activeCitation.evidenceId }}
-        </Badge>
         <Badge variant="secondary" data-testid="citation-kind-badge">
           {{ kindLabel }}
         </Badge>
+        <span
+          data-testid="citation-evidence-id"
+          class="ml-auto font-mono text-[10px] text-muted-foreground/70"
+          :class="isAgentReport ? 'sr-only' : ''"
+        >
+          {{ activeCitation.evidenceId }}
+        </span>
       </div>
 
-      <dl class="space-y-3 rounded-md border bg-muted/30 p-3.5 text-sm">
+      <dl class="space-y-3 rounded-lg border bg-muted/25 p-3.5 text-sm">
         <div class="space-y-0.5">
           <dt class="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
             <Database class="h-3.5 w-3.5" />
@@ -363,9 +367,13 @@ const kindLabel = computed(() => {
             <CalendarClock class="h-3.5 w-3.5" />
             <span>数据截止时间</span>
           </dt>
-          <dd data-testid="citation-as-of" class="font-mono text-xs text-foreground">
+          <dd
+            data-testid="citation-as-of"
+            class="font-mono text-xs text-foreground tabular-nums"
+            :title="activeCitation.asOf ? sanitizeDisplayText(activeCitation.asOf) : undefined"
+          >
             <span>{{ safeAsOf || "未记录" }}</span>
-            <span v-if="activeCitation.asOf && safeAsOf !== activeCitation.asOf" class="ml-1.5 text-[10px] text-muted-foreground">({{ sanitizeDisplayText(activeCitation.asOf) }})</span>
+            <span v-if="activeCitation.asOf && safeAsOf !== activeCitation.asOf" class="sr-only"> ({{ sanitizeDisplayText(activeCitation.asOf) }})</span>
           </dd>
         </div>
       </dl>
@@ -396,7 +404,7 @@ const kindLabel = computed(() => {
       </div>
 
       <template v-else>
-        <div v-if="safeSummary && !/^Fetched\s+\w+\s+response\s*\(\d+\s*bytes\)/i.test(safeSummary)" class="space-y-1.5">
+        <div v-if="safeSummary && !/^Fetched\s+\S+\s+(?:data|response)\s*\(\d+\s*bytes\)/i.test(safeSummary)" class="space-y-1.5">
           <h4 class="text-xs font-medium uppercase tracking-wide text-muted-foreground">数据摘要</h4>
           <p
             data-testid="citation-summary"
@@ -417,7 +425,7 @@ const kindLabel = computed(() => {
         </details>
       </template>
 
-      <div class="space-y-1.5" data-testid="citation-url-section">
+      <div v-if="!isAgentReport" class="space-y-1.5" data-testid="citation-url-section">
         <h4 class="text-xs font-medium uppercase tracking-wide text-muted-foreground">原文链接</h4>
         <a
           v-if="safeUrl !== null"

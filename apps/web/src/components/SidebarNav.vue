@@ -63,6 +63,7 @@ const emit = defineEmits<{
 }>();
 
 const confirmingDeleteId = ref<string | null>(null);
+const historyQuery = ref("");
 
 function requestDelete(id: string): void {
   if (confirmingDeleteId.value === id) {
@@ -73,10 +74,18 @@ function requestDelete(id: string): void {
   confirmingDeleteId.value = id;
 }
 
+const filteredSessions = computed(() => {
+  const q = historyQuery.value.trim().toLowerCase();
+  if (!q) return props.sessions;
+  return props.sessions.filter(
+    (s) => s.title.toLowerCase().includes(q) || (s.ticker?.toLowerCase().includes(q) ?? false),
+  );
+});
+
 const grouped = computed(() => {
   const groups = new Map<string, ResearchSession[]>();
   const now = dayjs();
-  for (const item of [...props.sessions].sort(
+  for (const item of [...filteredSessions.value].sort(
     (a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt),
   )) {
     const date = dayjs(item.updatedAt);
@@ -245,9 +254,20 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
           </div>
         </div>
 
+        <div v-if="sessions.length > 0" class="mb-2 px-0.5">
+          <input
+            v-model="historyQuery"
+            type="search"
+            :data-testid="testId('history-filter-input')"
+            aria-label="筛选历史研究记录"
+            placeholder="筛选标题或标的…"
+            class="h-7 w-full rounded-md border border-border/70 bg-background px-2 text-[11px] text-foreground placeholder:text-muted-foreground/80 focus:border-primary/50 focus:outline-none"
+          />
+        </div>
+
         <div :data-testid="testId('session-list')" class="space-y-2.5">
           <p
-            v-if="sessions.length === 0"
+            v-if="filteredSessions.length === 0"
             :data-testid="testId('session-list-empty')"
             class="px-2 py-4 text-xs text-muted-foreground"
           >

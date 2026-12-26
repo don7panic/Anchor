@@ -264,8 +264,13 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
       "/portfolio-review",
     );
 
-    // Toggle Plan mode and select Codex engine
+    // Toggle Plan mode and select Codex engine via settings popover
+    const settingsBtn = wrapper.find('[data-testid="advanced-research-settings"] button');
+    await settingsBtn.trigger("click");
+    await nextTick();
     await wrapper.find('[data-testid="mode-toggle-plan"]').trigger("click");
+    await nextTick();
+    expect(wrapper.find('[data-testid="active-plan-mode-chip"]').exists()).toBe(true);
     await wrapper
       .find('[data-testid="research-agent-select"]')
       .trigger("keydown", { key: "ArrowDown" });
@@ -276,6 +281,7 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
     expect(codex).toBeDefined();
     await codex?.trigger("keydown", { key: "Enter" });
     await vi.waitFor(() => expect(wrapper.props("agentId")).toBe("codex"));
+    await settingsBtn.trigger("click");
     await nextTick();
 
     const agentSelectText = wrapper.find('[data-testid="research-agent-select"]').text();
@@ -1094,7 +1100,12 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
     await wrapper.find('[data-testid="skill-option-full-analysis"]').trigger("mousedown");
     await nextTick();
 
+    const homeSettingsBtn = wrapper.find('[data-testid="advanced-research-settings"] button');
+    await homeSettingsBtn.trigger("click");
+    await nextTick();
     await wrapper.find('[data-testid="mode-toggle-plan"]').trigger("click");
+    await homeSettingsBtn.trigger("click");
+    await nextTick();
     await homeInput.setValue("制定 AAPL 深度分析计划");
     await wrapper.find('[data-testid="new-research-form"]').trigger("submit");
     await nextTick();
@@ -1655,5 +1666,104 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
     expect(client.turnStreams.value.turn_int_1?.clarification).toBeNull();
     expect(app.find('[data-testid="clarification-card"]').exists()).toBe(false);
     expect(app.find('[data-testid="clarification-submit-btn"]').exists()).toBe(false);
+  });
+
+  it("ChatComposer switches smoothly between Gemini single-line pill and rounded-[24px] card", async () => {
+    const wrapper = mount(ChatComposer, {
+      props: {
+        modelValue: "",
+        skillId: null,
+        mode: "auto" as ResearchMode,
+        agentId: "agy",
+        compact: true,
+        skills: ALL_16_SKILLS,
+        "onUpdate:modelValue": (val: string) => wrapper.setProps({ modelValue: val }),
+        "onUpdate:skillId": (val: string | null) => wrapper.setProps({ skillId: val }),
+        "onUpdate:mode": (val: ResearchMode) => wrapper.setProps({ mode: val }),
+      },
+    });
+    mountedWrappers.push(wrapper);
+    await nextTick();
+
+    const form = wrapper.find('[data-testid="new-research-form"]');
+    const trigger = wrapper.find('[data-testid="skill-slash-trigger"]');
+    const textarea = wrapper.find('[data-testid="research-prompt-input"]');
+    const settingsContainer = wrapper.find('[data-testid="advanced-research-settings"]');
+    const settingsBtn = settingsContainer.find("button");
+    const toolbarLeft = () => wrapper.find('[data-testid="composer-toolbar-left"]');
+
+    // Compact single-line pill without skill chip, plan mode chip, or error
+    expect(form.classes()).toContain("rounded-full");
+    expect(form.classes()).toContain("min-h-[52px]");
+    expect(trigger.attributes("title")).toBe("选择研究模板 (/)");
+    expect(wrapper.find('[data-testid="active-plan-mode-chip"]').exists()).toBe(false);
+    expect(settingsContainer.find('[data-testid="mode-toggle-group"]').exists()).toBe(true);
+
+    // Open settings popover to verify mode toggle labels and switch to plan mode
+    await settingsBtn.trigger("click");
+    await nextTick();
+    expect(settingsBtn.attributes("aria-expanded")).toBe("true");
+    expect(wrapper.find('[data-testid="mode-toggle-auto"]').text()).toContain("直接研究");
+    expect(wrapper.find('[data-testid="mode-toggle-plan"]').text()).toContain("先出计划");
+
+    await wrapper.find('[data-testid="mode-toggle-plan"]').trigger("click");
+    await settingsBtn.trigger("click");
+    await nextTick();
+    expect(settingsBtn.attributes("aria-expanded")).toBe("false");
+    const planChip = toolbarLeft().find('[data-testid="active-plan-mode-chip"]');
+    expect(planChip.exists()).toBe(true);
+    expect(planChip.text()).toContain("先出计划");
+    expect(planChip.classes()).toContain("h-7");
+    expect(toolbarLeft().find('[data-testid="skill-slash-trigger"]').exists()).toBe(true);
+    expect(form.classes()).toContain("rounded-[24px]");
+    expect(form.classes()).not.toContain("rounded-full");
+    expect(textarea.classes()).toContain("min-h-[32px]");
+
+    // Clicking active-plan-mode-chip close button returns to auto and compact pill
+    await wrapper.find('[data-testid="clear-plan-mode-btn"]').trigger("click");
+    await nextTick();
+    expect(wrapper.props("mode")).toBe("auto");
+    expect(wrapper.find('[data-testid="active-plan-mode-chip"]').exists()).toBe(false);
+    expect(form.classes()).toContain("rounded-full");
+
+    expect(wrapper.find('[data-testid="start-research-btn"]').classes()).toContain("h-8");
+    expect(wrapper.find('[data-testid="start-research-btn"]').classes()).toContain("w-8");
+    expect(wrapper.find('[data-testid="start-research-btn"]').classes()).toContain("rounded-full");
+
+    // Multiline input transitions compact pill to rounded-[24px] and back when cleared
+    await textarea.setValue("第一行\n第二行");
+    await nextTick();
+    expect(form.classes()).toContain("rounded-[24px]");
+    expect(form.classes()).not.toContain("rounded-full");
+
+    await textarea.setValue("");
+    await nextTick();
+    expect(form.classes()).toContain("rounded-full");
+
+    // Active skill chip stays inline in bottom toolbar and transitions compact pill to rounded-[24px]
+    await wrapper.setProps({ skillId: "dcf-valuation" });
+    await nextTick();
+    expect(form.classes()).toContain("rounded-[24px]");
+    const skillChip = toolbarLeft().find('[data-testid="selected-skill-chip"]');
+    expect(skillChip.exists()).toBe(true);
+    expect(skillChip.classes()).toContain("h-7");
+    await wrapper.find('[data-testid="clear-skill-btn"]').trigger("click");
+    await nextTick();
+    expect(form.classes()).toContain("rounded-full");
+
+    // Error transitions compact pill to rounded-[24px] and back when cleared
+    await wrapper.setProps({ error: "请输入有效问题" });
+    await nextTick();
+    expect(form.classes()).toContain("rounded-[24px]");
+    await wrapper.setProps({ error: null });
+    await nextTick();
+    expect(form.classes()).toContain("rounded-full");
+
+    // Non-compact home composer uses rounded-[24px] card with min-h-[48px] textarea
+    await wrapper.setProps({ compact: false, showTickerInput: true });
+    await nextTick();
+    expect(form.classes()).toContain("rounded-[24px]");
+    expect(textarea.classes()).toContain("min-h-[48px]");
+    expect(toolbarLeft().find('[data-testid="research-ticker-input"]').exists()).toBe(true);
   });
 });

@@ -2,7 +2,7 @@
 import type { MarketGroup } from "@/utils/adapters/research-report";
 import type { CitationSource } from "@anchor/shared";
 import { Briefcase, ListTree, Pin, PinOff } from "lucide-vue-next";
-import { ref } from "vue";
+import { computed, ref } from "vue";
 
 export interface TocItem {
   id: string;
@@ -38,6 +38,14 @@ const emit = defineEmits<{
 
 const hovered = ref(false);
 const pinned = ref(false);
+const isExpanded = computed(() => hovered.value || pinned.value);
+
+function togglePinned(): void {
+  pinned.value = !pinned.value;
+  if (!pinned.value) {
+    hovered.value = false;
+  }
+}
 
 function handleJump(item: TocItem): void {
   emit("jump", item);
@@ -50,38 +58,15 @@ function handleJump(item: TocItem): void {
   <aside
     v-if="(toc && toc.length > 0) || position"
     data-testid="research-context"
-    class="pointer-events-none fixed right-3 top-1/2 z-30 hidden -translate-y-1/2 md:block print:hidden"
-    @mouseenter="hovered = true"
+    class="fixed right-3 top-1/2 z-40 hidden -translate-y-1/2 md:flex md:items-center md:gap-2 print:hidden"
     @mouseleave="hovered = false"
   >
-    <!-- Collapsed Notion-style vertical tick-bar rail -->
-    <button
-      v-if="!hovered && !pinned"
-      type="button"
-      data-testid="outline-collapsed-trigger"
-      aria-label="展开目录大纲"
-      title="展开目录大纲"
-      class="pointer-events-auto flex flex-col items-end gap-1.5 rounded-full border border-border/60 bg-background/85 px-2 py-3 shadow-sm backdrop-blur transition-all hover:border-primary/40 hover:bg-card"
-      @click="pinned = true"
-    >
-      <span
-        v-for="(item, idx) in (toc ?? []).slice(0, 14)"
-        :key="item.id"
-        class="block h-[2px] rounded-full transition-all duration-150"
-        :class="[
-          (activeTocId ? item.id === activeTocId : idx === 0)
-            ? 'w-4 bg-primary'
-            : item.level >= 3
-              ? 'w-2 bg-muted-foreground/35'
-              : 'w-2.5 bg-muted-foreground/50',
-        ]"
-      />
-    </button>
-
     <!-- Expanded Floating Outline Popover -->
     <div
-      v-else
-      class="pointer-events-auto flex max-h-[70vh] w-60 flex-col overflow-hidden rounded-xl border border-border/80 bg-popover/95 text-popover-foreground shadow-xl backdrop-blur-md"
+      v-if="isExpanded"
+      data-testid="outline-popover"
+      class="flex max-h-[70vh] w-60 flex-col overflow-hidden rounded-xl border border-border/80 bg-popover/95 text-popover-foreground shadow-xl backdrop-blur-md"
+      @mouseenter="hovered = true"
     >
       <div class="flex items-center justify-between border-b border-border/60 px-3.5 py-2.5">
         <span class="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
@@ -90,10 +75,11 @@ function handleJump(item: TocItem): void {
         </span>
         <button
           type="button"
+          data-testid="outline-pin-toggle"
           :aria-label="pinned ? '取消固定目录' : '固定目录'"
           :title="pinned ? '取消固定目录' : '固定目录'"
           class="rounded p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-          @click="pinned = !pinned"
+          @click="togglePinned"
         >
           <PinOff v-if="pinned" class="h-3 w-3 text-primary" />
           <Pin v-else class="h-3 w-3" />
@@ -151,5 +137,31 @@ function handleJump(item: TocItem): void {
         </nav>
       </div>
     </div>
+
+    <!-- Always-mounted Notion-style vertical tick-bar rail (click toggles pinned cleanly) -->
+    <button
+      type="button"
+      data-testid="outline-collapsed-trigger"
+      :aria-label="pinned ? '收起目录大纲' : '展开目录大纲'"
+      :title="pinned ? '收起目录大纲' : '展开目录大纲'"
+      :aria-expanded="isExpanded"
+      class="flex flex-col items-end gap-1.5 rounded-full border border-border/60 bg-background/90 px-2 py-3 shadow-sm backdrop-blur transition-all hover:border-primary/40 hover:bg-card"
+      :class="pinned ? 'border-primary/50 bg-card' : ''"
+      @mouseenter="hovered = true"
+      @click="togglePinned"
+    >
+      <span
+        v-for="(item, idx) in (toc ?? []).slice(0, 14)"
+        :key="item.id"
+        class="block h-[2px] rounded-full transition-all duration-150"
+        :class="[
+          (activeTocId ? item.id === activeTocId : idx === 0)
+            ? 'w-4 bg-primary'
+            : item.level >= 3
+              ? 'w-2 bg-muted-foreground/35'
+              : 'w-2.5 bg-muted-foreground/50',
+        ]"
+      />
+    </button>
   </aside>
 </template>

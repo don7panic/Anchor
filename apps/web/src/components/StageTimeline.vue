@@ -92,6 +92,7 @@ const INTERNAL_TOOLS = new Set(["list_evidence", "get_evidence"]);
 const COLLAPSED_STEP_LIMIT = 6;
 
 const stepsExpanded = ref(false);
+const sourcesExpanded = ref(false);
 
 function toolDisplayLabel(toolName: string): string {
   if (TOOL_DISPLAY_LABELS[toolName]) {
@@ -451,43 +452,40 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
       class="flex flex-wrap items-center gap-1.5 border-b border-border/50 bg-muted/10 px-4 py-2.5"
     >
       <span class="mr-1 text-[11px] font-medium text-muted-foreground">来源</span>
-      <template v-if="!trace">
+      <template v-if="groupedEvidenceChips.length">
         <button
-          v-for="chip in groupedEvidenceChips"
+          v-for="chip in trace && !sourcesExpanded ? groupedEvidenceChips.slice(0, 8) : groupedEvidenceChips"
           :key="chip.key"
           type="button"
-          class="inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] transition-colors"
+          class="inline-flex max-w-[220px] items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] transition-colors"
           :class="
             chip.isGap
               ? 'border-amber-500/30 bg-amber-500/5 text-amber-700 hover:bg-amber-500/10 dark:text-amber-300'
               : 'border-border/70 bg-background text-foreground/85 hover:border-primary/40 hover:text-foreground'
           "
+          :title="chip.label"
           @click="emit('selectEvidence', chip.latestEvidenceId)"
         >
           <span
-            class="h-1.5 w-1.5 rounded-full"
+            class="h-1.5 w-1.5 shrink-0 rounded-full"
             :class="chip.isGap ? 'bg-amber-500' : 'bg-primary/75'"
           />
-          <span>{{ chip.label }}</span>
+          <span class="truncate">{{ chip.label }}</span>
           <span
             v-if="chip.count > 1"
-            class="font-mono text-[10px] text-muted-foreground tabular-nums"
+            class="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums"
           >
             ×{{ chip.count }}
           </span>
         </button>
-      </template>
-      <template v-else>
-        <template v-for="event in progress.evidence" :key="event.evidenceId">
-          <button
-            v-if="event.type === 'evidence.recorded'"
-            type="button"
-            class="max-w-full truncate rounded-md border border-border/70 bg-background px-2 py-0.5 text-left text-[11px] text-foreground/85 transition-colors hover:border-primary/40 hover:bg-muted/50"
-            @click="emit('selectEvidence', event.evidenceId)"
-          >
-            {{ event.title }} · <span class="font-mono text-muted-foreground">{{ event.source }}</span>
-          </button>
-        </template>
+        <button
+          v-if="trace && groupedEvidenceChips.length > 8"
+          type="button"
+          class="inline-flex items-center rounded-md border border-dashed border-border/70 px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+          @click="sourcesExpanded = !sourcesExpanded"
+        >
+          {{ sourcesExpanded ? "收起" : `展开其余 ${groupedEvidenceChips.length - 8} 类` }}
+        </button>
       </template>
     </div>
 
@@ -555,20 +553,23 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
               <Clock v-else class="h-3 w-3 text-muted-foreground" />
             </span>
 
-            <div class="flex min-w-0 flex-1 items-center gap-1.5">
+            <div class="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
               <span
-                class="truncate font-medium"
-                :class="item.status === 'failed' ? 'text-muted-foreground' : 'text-foreground/90'"
+                class="min-w-0 truncate font-medium"
+                :class="item.status === 'failed' ? 'text-destructive/90' : 'text-foreground/90'"
+                :title="toolDisplayLabel(item.toolName)"
               >
                 {{ toolDisplayLabel(item.toolName) }}
               </span>
               <code
                 v-if="trace"
-                class="hidden shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground sm:inline"
+                :title="item.toolName"
+                class="hidden max-w-[140px] shrink truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground sm:inline-block"
               >
                 {{ item.toolName }}
               </code>
               <span
+                v-if="item.status !== 'failed'"
                 data-testid="verified-tool-badge"
                 title="已验证只读工具"
                 class="inline-flex shrink-0 items-center text-emerald-600/75 dark:text-emerald-400/75"
@@ -576,12 +577,19 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
                 <ShieldCheck class="h-3 w-3" />
                 <span class="sr-only">已验证工具</span>
               </span>
+              <span
+                v-else
+                class="shrink-0 rounded bg-destructive/10 px-1.5 py-0.5 text-[10px] font-medium text-destructive"
+              >
+                失败
+              </span>
             </div>
 
-            <div class="flex shrink-0 items-center gap-2.5 text-[11px]">
+            <div class="flex shrink-0 items-center gap-2 text-[11px]">
               <span
                 v-if="trace && item.source"
-                class="hidden font-mono text-[10px] text-muted-foreground md:inline"
+                :title="item.source"
+                class="hidden max-w-[92px] truncate font-mono text-[10px] text-muted-foreground md:inline-block"
               >
                 {{ item.source }}
               </span>

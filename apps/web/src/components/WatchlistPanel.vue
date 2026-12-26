@@ -72,7 +72,7 @@ const emit = defineEmits<{
           <div class="min-w-0">
             <span class="block truncate font-mono text-xs font-semibold text-foreground">{{ item.symbol }}</span>
             <span v-if="item.quote" class="block truncate text-[10px] text-muted-foreground">
-              {{ item.source === 'frozen' ? '冻结报价' : '市场报价' }} · 截止 {{ formatDateTime(item.quote.asOf, 'YY/MM/DD HH:mm') }}
+              {{ item.source === 'frozen' ? '冻结报价' : '市场报价' }} · {{ formatDateTime(item.quote.asOf, 'MM/DD') }}
             </span>
           </div>
           <div v-if="item.quote" class="shrink-0 text-right tabular-nums">

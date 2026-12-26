@@ -527,11 +527,38 @@ export function isFinalizingOverview(rawTrace: string | undefined): boolean {
   return rawTrace.includes("</anchor-final>") || rawTrace.includes("<anchor-overview>");
 }
 
+const ENGLISH_NARRATION_RE =
+  /^(?:I['’]?(?:ll|m|ve|d)\b|I\s+(?:will|am|have|need|should|can|found|retrieved|fetched|got|now)\b|Let\s+me\b|Now\s+(?:I|let['’]?s)\b|First,\s+I\b|Next,\s+I\b|Okay,\s+|Retrying\b|Fetching\b|Calling\b|Checking\b|Pulling\b|Running\b|Waiting\b)/i;
+
+function stripLeadingEnglishNarration(text: string): string {
+  const blocks = text.split(/\n{2,}/);
+  let startIdx = 0;
+  while (startIdx < blocks.length) {
+    const block = (blocks[startIdx] ?? "").trim();
+    if (!block) {
+      startIdx++;
+      continue;
+    }
+    const hasCjk = /[\u4e00-\u9fff]/.test(block);
+    const hasHeading = /^#{1,6}\s/.test(block);
+    if (!hasCjk && !hasHeading && ENGLISH_NARRATION_RE.test(block)) {
+      startIdx++;
+      continue;
+    }
+    break;
+  }
+  return blocks.slice(startIdx).join("\n\n");
+}
+
 export function extractLiveStreamingMarkdown(rawTrace: string | undefined): string {
   if (!rawTrace) {
     return "";
   }
   let text = rawTrace;
+  const finalOpenIdx = text.indexOf("<anchor-final>");
+  if (finalOpenIdx !== -1) {
+    text = text.slice(finalOpenIdx + "<anchor-final>".length);
+  }
   const overviewIdx = text.indexOf("<anchor-overview>");
   if (overviewIdx !== -1) {
     text = text.slice(0, overviewIdx);
@@ -551,6 +578,7 @@ export function extractLiveStreamingMarkdown(rawTrace: string | undefined): stri
     /\[\s*(?:ev|ev_[0-9a-f]{0,8}(?:\s*[,;]\s*(?:e(?:v(?:_[0-9a-f]{0,8})?)?)?)*)\s*$/,
     "",
   );
+  text = stripLeadingEnglishNarration(text);
   return text.trim();
 }
 

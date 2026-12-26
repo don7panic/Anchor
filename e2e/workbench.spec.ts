@@ -543,12 +543,20 @@ test.describe("Anchor Workbench E2E", () => {
           page.getByTestId("export-markdown-btn"),
           page.getByTestId("open-process-drawer-btn"),
           page.getByTestId("session-list").locator('[data-testid^="session-item-"]').first(),
-          composer.getByTestId("mode-toggle-auto"),
-          composer.getByTestId("mode-toggle-plan"),
           page.getByTestId("report-body").locator("p").first(),
           badge1,
         ])
           await expectReadable(control);
+        const composerSettingsBtn = composer
+          .getByTestId("advanced-research-settings")
+          .locator("button")
+          .first();
+        await expectReadable(composerSettingsBtn);
+        await composerSettingsBtn.click();
+        await expectReadable(composer.getByTestId("mode-toggle-auto"));
+        await expectReadable(composer.getByTestId("mode-toggle-plan"));
+        await composerSettingsBtn.click();
+        await expect(composer.getByTestId("mode-toggle-auto")).toBeHidden();
         await expectReadable(composer.getByTestId("research-prompt-input"), true);
         await composer.getByTestId("research-prompt-input").fill("验证续问可读性");
         await settleTheme(page);
@@ -1603,14 +1611,20 @@ test.describe("Anchor Workbench E2E", () => {
       expect(homeText).not.toMatch(/\b(ACP|MCP|stdio|JSON-RPC|Streamable HTTP)\b/i);
 
       // 2. Switch to Plan mode, submit research question -> Turn 1 completes with plan + Execute Plan button
+      const homeSettingsBtn = page
+        .getByTestId("advanced-research-settings")
+        .locator("button")
+        .first();
+      await homeSettingsBtn.click();
       await page.getByTestId("mode-toggle-plan").click();
       await expect(page.getByTestId("mode-toggle-plan")).toHaveAttribute("aria-pressed", "true");
+      await page.getByRole("option", { name: /Antigravity/ }).click();
+      await homeSettingsBtn.click();
+      await expect(page.getByTestId("active-plan-mode-chip")).toBeVisible();
       await page
         .getByTestId("research-prompt-input")
         .fill("请制定 AAPL 深度基本面、量化指标与风险研究计划");
       await page.getByTestId("research-ticker-input").fill("AAPL");
-      await page.getByTestId("advanced-research-settings").locator("button").first().click();
-      await page.getByRole("option", { name: /Antigravity/ }).click();
       await page.getByTestId("start-research-btn").click();
 
       const turn1 = page.getByTestId("conversation-turn-1");
@@ -2367,7 +2381,13 @@ test.describe("AR07 R06 market navigation and follow-up", () => {
       await dock.getByTestId("reevaluate-btn").click();
       await expect(prompt).toBeFocused();
       await expect(prompt).toHaveValue(/重新评估此前研究结论.*估值有哪些主要变量/);
+      const dockSettingsBtn = dock
+        .getByTestId("advanced-research-settings")
+        .locator("button")
+        .first();
+      await dockSettingsBtn.click();
       await expect(dock.getByTestId("mode-toggle-auto")).toHaveAttribute("aria-pressed", "true");
+      await dockSettingsBtn.click();
       await dock.getByTestId("start-research-btn").click();
       const turn3 = page.getByTestId("conversation-turn-3");
       await expect(turn3).toHaveAttribute("data-turn-status", "COMPLETED");

@@ -88,39 +88,11 @@ export const QUANT_TOOL_DEFINITIONS: readonly QuantToolDefinition[] = [
   {
     name: "quant_dcf",
     description:
-      'Deterministic DCF (mode="dcf", default) or CAPM WACC (mode="wacc"). Evidence DCF takes whole Longbridge annual cash_flow and balance_sheet references plus period_end and tax_rate_pct; other direct inputs are explicit assumptions. Legacy numeric inputs support reference paths. Persisted as compute evidence.',
+      'Deterministic DCF (mode="dcf", default) or CAPM WACC (mode="wacc"). Accepts numeric inputs or {"ref":"ev_<8hex>","path":"..."} evidence references for base/flows, stages, discount_pct, terminal_growth_pct, net_debt, shares, market_cap, and sensitivity grid. Persisted as compute evidence.',
     inputSchema: {
       type: "object",
       properties: {
         mode: { type: "string", enum: ["dcf", "wacc"] },
-        cash_flow: {
-          description: 'Whole native annual Longbridge cash_flow evidence, {"ref":"ev_<8hex>"}.',
-        },
-        balance_sheet: {
-          description:
-            'Whole native annual Longbridge balance_sheet evidence, {"ref":"ev_<8hex>"}.',
-        },
-        period_end: { description: "Explicit matching fiscal year-end (YYYY-MM-DD)." },
-        interest_classification: {
-          enum: ["operating", "financing"],
-          description:
-            "Explicit assumption overriding automatic interest classification. Required when classification cannot be proved, unless base or flows are explicitly assumed.",
-        },
-        interest_paid: {
-          description:
-            "Explicit cash interest amount assumption, only with interest_classification.",
-        },
-        shares_as_of: {
-          description: "Observation date of assumed outstanding shares (YYYY-MM-DD).",
-        },
-        market_cap_as_of: {
-          description:
-            "Observation date for assumed market cap; native Yahoo marketCap reference supplies its own date.",
-        },
-        equity_value_as_of: {
-          description: "Observation date for assumed WACC equity market value.",
-        },
-        debt_value_as_of: { description: "Observation date for assumed WACC debt market value." },
         flows: { description: "Projected annual cash flows array or evidence reference." },
         base: { description: "Base cash flow number or evidence reference." },
         stages: { description: "Growth stages array [{ years, growth_pct }]." },
