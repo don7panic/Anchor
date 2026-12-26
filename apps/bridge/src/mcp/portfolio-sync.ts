@@ -48,11 +48,33 @@ function collectRawPositions(payload: unknown): Record<string, unknown>[] {
   if (Array.isArray(payload.positions)) {
     return payload.positions.filter(isRecord);
   }
+  if (Array.isArray(payload.stock_info)) {
+    return payload.stock_info.filter(isRecord);
+  }
+  if (Array.isArray(payload.items)) {
+    return collectRawPositions(payload.items);
+  }
+  if (Array.isArray(payload.list)) {
+    const out: Record<string, unknown>[] = [];
+    for (const entry of payload.list) {
+      if (!isRecord(entry)) continue;
+      if (Array.isArray(entry.stock_info)) {
+        out.push(...entry.stock_info.filter(isRecord));
+      } else if (Array.isArray(entry.positions)) {
+        out.push(...entry.positions.filter(isRecord));
+      } else if ("symbol" in entry || "ticker" in entry || "code" in entry) {
+        out.push(entry);
+      }
+    }
+    return out;
+  }
   if (Array.isArray(payload.channels)) {
     const out: Record<string, unknown>[] = [];
     for (const ch of payload.channels) {
       if (isRecord(ch) && Array.isArray(ch.positions)) {
         out.push(...ch.positions.filter(isRecord));
+      } else if (isRecord(ch) && Array.isArray(ch.stock_info)) {
+        out.push(...ch.stock_info.filter(isRecord));
       }
     }
     return out;
@@ -165,11 +187,30 @@ export async function syncLongbridgePortfolio(
       try {
         const balRes = await longport.activeProxy.callReadonlyDirect("account_balance", {});
         const balPayload = extractPayload(balRes);
-        const balObj = Array.isArray(balPayload) ? balPayload[0] : balPayload;
+        const balList = Array.isArray(balPayload)
+          ? balPayload
+          : isRecord(balPayload) && Array.isArray(balPayload.items)
+            ? balPayload.items
+            : isRecord(balPayload) && Array.isArray(balPayload.list)
+              ? balPayload.list
+              : [balPayload];
+        const balObj = balList[0];
         if (isRecord(balObj)) {
-          cashBalance =
-            toNum(balObj.total_cash) ?? toNum(balObj.cash) ?? toNum(balObj.available_cash);
-          currency = toStr(balObj.currency) ?? currency;
+          const matchedCash = Array.isArray(balObj.cash_infos)
+            ? balObj.cash_infos.find(
+                (info) => isRecord(info) && toStr(info.currency)?.toUpperCase() === currency,
+              )
+            : undefined;
+          if (isRecord(matchedCash)) {
+            cashBalance =
+              toNum(matchedCash.available_cash) ??
+              toNum(matchedCash.withdraw_cash) ??
+              toNum(matchedCash.total_cash);
+          } else {
+            cashBalance =
+              toNum(balObj.total_cash) ?? toNum(balObj.cash) ?? toNum(balObj.available_cash);
+            currency = toStr(balObj.currency) ?? currency;
+          }
         }
       } catch {
         // optional balance enrichment
