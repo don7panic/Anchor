@@ -213,7 +213,7 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
       </Button>
     </div>
 
-    <div class="min-h-0 flex-1 overflow-y-auto">
+    <div class="sidebar-scroll min-h-0 flex-1 overflow-y-auto">
       <WatchlistPanel
         :items="watchlist"
         :test-id-prefix="testIdPrefix"
