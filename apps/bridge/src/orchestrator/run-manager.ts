@@ -162,6 +162,7 @@ export interface StartRunOptions extends ModelSelection {
   prompt: string;
   agentId?: string;
   mode?: ResearchMode;
+  plainLanguage?: boolean;
   turnId?: string;
   skillId?: string;
   runTimeoutMs?: number;
@@ -172,6 +173,7 @@ export interface StartRunOptions extends ModelSelection {
 export interface StartTurnOptions extends ModelSelection {
   prompt: string;
   mode?: ResearchMode;
+  plainLanguage?: boolean;
   skillId?: string;
   agentId?: string;
   agentProfileId?: string;
@@ -185,6 +187,7 @@ export interface ResumeRunOptions extends ModelSelection {
   agentId?: string;
   prompt?: string;
   mode?: ResearchMode;
+  plainLanguage?: boolean;
   turnId?: string;
   skillId?: string;
   runTimeoutMs?: number;
@@ -286,6 +289,7 @@ interface SessionRunConfig {
   prompt: string;
   mode: ResearchMode;
   skillId?: string;
+  plainLanguage?: boolean;
 }
 
 function getAbortReason(active: ActiveRun): AbortReason | undefined {
@@ -1015,6 +1019,7 @@ export class RunManager {
       ticker: session.ticker ?? undefined,
       agentId,
       mode,
+      ...(options.plainLanguage !== undefined ? { plainLanguage: options.plainLanguage } : {}),
       prompt: options.prompt,
       selection: modelSelectionSchema.parse(options),
       ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
@@ -1053,6 +1058,7 @@ export class RunManager {
       ticker: session.ticker ?? undefined,
       agentId,
       mode,
+      ...(input.plainLanguage !== undefined ? { plainLanguage: input.plainLanguage } : {}),
       prompt: input.prompt,
       selection: modelSelectionSchema.parse(input),
       ...(skillId !== undefined ? { skillId } : {}),
@@ -1123,6 +1129,11 @@ export class RunManager {
       ticker: session.ticker ?? undefined,
       agentId,
       mode,
+      ...(options.plainLanguage !== undefined
+        ? { plainLanguage: options.plainLanguage }
+        : savedConfig?.plainLanguage !== undefined
+          ? { plainLanguage: savedConfig.plainLanguage }
+          : {}),
       prompt,
       selection: modelSelectionSchema.parse({
         ...(agentId === latestTurn?.agentId && options.modelId === undefined
@@ -1215,6 +1226,9 @@ export class RunManager {
         ticker: session.ticker ?? undefined,
         agentId: turn.agentId,
         mode: turn.mode,
+        ...(savedConfig?.plainLanguage !== undefined
+          ? { plainLanguage: savedConfig.plainLanguage }
+          : {}),
         prompt: turn.prompt,
         selection: modelSelectionSchema.parse(turn.requestedConfig ?? {}),
         turnId: turn.id,
@@ -1925,6 +1939,7 @@ export class RunManager {
     ticker?: string | undefined;
     agentId: string;
     mode: ResearchMode;
+    plainLanguage?: boolean;
     prompt: string;
     turnId?: string;
     skillId?: string;
@@ -2006,6 +2021,7 @@ export class RunManager {
           agentId: params.agentId,
           skillId: resolvedSkillId ?? null,
           approvedPlanTurnId: params.approvedPlan?.id ?? null,
+          ...(params.plainLanguage === true ? { plainLanguage: true } : {}),
           status: "RUNNING",
           createdAt: this.now(),
         });
@@ -2018,6 +2034,7 @@ export class RunManager {
         agentId: params.agentId,
         skillId: resolvedSkillId ?? null,
         approvedPlanTurnId: params.approvedPlan?.id ?? null,
+        ...(params.plainLanguage === true ? { plainLanguage: true } : {}),
         status: "RUNNING",
         createdAt: this.now(),
       });
@@ -2025,11 +2042,16 @@ export class RunManager {
 
     this.repository.setTurnConfig(turn.id, selection);
     const { actualConfig: _previousActual, ...unconfirmedTurn } = turn;
-    turn = { ...unconfirmedTurn, requestedConfig: selection };
+    turn = {
+      ...unconfirmedTurn,
+      requestedConfig: selection,
+      ...(params.plainLanguage === true ? { plainLanguage: true } : {}),
+    };
     this.sessionConfigs.set(params.sessionId, {
       prompt: params.prompt,
       mode: params.mode,
       ...(resolvedSkillId !== undefined ? { skillId: resolvedSkillId } : {}),
+      ...(params.plainLanguage !== undefined ? { plainLanguage: params.plainLanguage } : {}),
     });
 
     const priorTurns = this.repository
@@ -2049,6 +2071,7 @@ export class RunManager {
     const currentCalendarContext = calendarContext(new Date(this.currentTimeMs()));
     const systemPrompt = buildMainSystemPrompt({
       mode: params.mode,
+      ...(params.plainLanguage === true ? { plainLanguage: true } : {}),
       ...(selectedSkill !== undefined ? { skill: selectedSkill } : {}),
       availableSkills: listSkillSummaries(this.options.skillsDir),
       specialists: SPECIALISTS,

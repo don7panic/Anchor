@@ -27,8 +27,17 @@ export interface LongportCredentials {
   accessToken?: string;
 }
 
+export interface SecCredentials {
+  userAgent?: string;
+}
+
 export interface StoredCredentials {
   longport?: LongportCredentials;
+  sec?: SecCredentials;
+}
+
+export interface SecCredentialsInput {
+  userAgent?: string | undefined;
 }
 
 export interface LongportCredentialsInput {
@@ -44,6 +53,7 @@ export interface LongportCredentialsInput {
 
 export interface SaveCredentialsInput {
   longport?: LongportCredentialsInput | undefined;
+  sec?: SecCredentialsInput | undefined;
 }
 
 export function resolveCredentialsPath(explicitPath?: string): string {
@@ -148,6 +158,19 @@ function parseStoredCredentials(raw: unknown): StoredCredentials {
     }
 
     parsed.longport = longport;
+  }
+
+  const rawSec = raw.sec;
+  if (rawSec !== undefined) {
+    if (!isPlainObject(rawSec)) {
+      throw new Error('Invalid credentials field "credentials.sec": expected object');
+    }
+    const sec: SecCredentials = {};
+    const userAgent = readOptionalNonEmptyString(rawSec, "userAgent", "sec");
+    if (userAgent !== undefined) {
+      sec.userAgent = userAgent;
+    }
+    parsed.sec = sec;
   }
 
   return parsed;
@@ -276,6 +299,20 @@ export class CredentialsStore {
       next.longport = { ...existing.longport };
     }
 
+    if (input.sec !== undefined) {
+      const sec: SecCredentials = {};
+      const userAgent =
+        input.sec.userAgent !== undefined
+          ? normalizeRequiredInputString(input.sec.userAgent, "sec.userAgent")
+          : existing.sec?.userAgent;
+      if (userAgent !== undefined) {
+        sec.userAgent = userAgent;
+      }
+      next.sec = sec;
+    } else if (existing.sec !== undefined) {
+      next.sec = { ...existing.sec };
+    }
+
     this.writeAtomic(next);
     return next;
   }
@@ -299,6 +336,14 @@ export class CredentialsStore {
 
   isLongportConfigured(): boolean {
     return isLongportConfigured(this.read().longport);
+  }
+
+  getSecUserAgent(): string | undefined {
+    try {
+      return this.read().sec?.userAgent;
+    } catch {
+      return undefined;
+    }
   }
 
   getMaskedDatasourceConfig(): DatasourceConfig {

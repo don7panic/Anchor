@@ -1,8 +1,8 @@
-import type { ClarificationSet } from "@anchor/shared";
+import { type ClarificationSet, askUserRequestSchema } from "@anchor/shared";
 import { describe, expect, it, vi } from "vitest";
 import { AnchorRepository } from "../src/db/repository.js";
 import { ALL_MACRO_SERIES_IDS, MARKET_PRESET_NAMES } from "../src/mcp/providers/market-macro.js";
-import { AnchorMcpHttpServer } from "../src/mcp/server.js";
+import { AnchorMcpHttpServer, normalizeAskUserArgs } from "../src/mcp/server.js";
 
 async function rpc(server: AnchorMcpHttpServer, runId: string, method: string, params: object) {
   const id = 1;
@@ -186,6 +186,191 @@ describe("ask_user MCP tool", () => {
       });
       expect(denied.result.isError).toBe(true);
       expect(denied.payload?.code).toBe("TOOL_NOT_ALLOWED");
+    } finally {
+      await server.close();
+      repository.close();
+    }
+  });
+
+  it("normalizes common LLM ask_user argument shapes while preserving strict schema bounds", () => {
+    const normalized = normalizeAskUserArgs({
+      reason: "need ticker and horizon",
+      questions: [
+        {
+          question: "您希望分析哪只股票？",
+          type: "single",
+          options: ["AAPL", "NVDA", "其他标的"],
+        },
+        {
+          id: "Q2",
+          text: "您的投资周期偏好？",
+          options: [
+            { value: "短期（3个月内）", description: "侧重技术面与催化剂" },
+            { title: "中长期（1-3年）", description: "侧重基本面与估值" },
+            { text: "自定义周期", extraHint: "可手动输入" },
+          ],
+        },
+        {
+          id: "1",
+          title: "您的风险偏好？",
+          options: [
+            { id: "CONSERVATIVE", label: "稳健型", custom: false },
+            { id: "balanced", label: "平衡型" },
+            { label: "Other / Custom" },
+          ],
+          allowCustom: true,
+        },
+      ],
+    });
+
+    const parsed = askUserRequestSchema.safeParse(normalized);
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+
+    expect(parsed.data.questions).toEqual([
+      {
+        id: "q1",
+        prompt: "您希望分析哪只股票？",
+        options: [
+          { id: "opt_1", label: "AAPL", custom: false },
+          { id: "opt_2", label: "NVDA", custom: false },
+          { id: "opt_3", label: "其他标的", custom: true },
+        ],
+        allowCustom: false,
+      },
+      {
+        id: "q2",
+        prompt: "您的投资周期偏好？",
+        options: [
+          { id: "opt_1", label: "短期（3个月内）", custom: false },
+          { id: "opt_2", label: "中长期（1-3年）", custom: false },
+          { id: "opt_3", label: "自定义周期", custom: true },
+        ],
+        allowCustom: false,
+      },
+      {
+        id: "q3",
+        prompt: "您的风险偏好？",
+        options: [
+          { id: "conservative", label: "稳健型", custom: false },
+          { id: "balanced", label: "平衡型", custom: false },
+          { id: "opt_3", label: "Other / Custom", custom: true },
+        ],
+        allowCustom: true,
+      },
+    ]);
+
+    // Security & length/count bounds remain strictly enforced
+    expect(askUserRequestSchema.safeParse(normalizeAskUserArgs({ questions: [] })).success).toBe(
+      false,
+    );
+    expect(
+      askUserRequestSchema.safeParse(
+        normalizeAskUserArgs({
+          questions: [
+            { question: "Q1", options: ["A", "B"] },
+            { question: "Q2", options: ["A", "B"] },
+            { question: "Q3", options: ["A", "B"] },
+            { question: "Q4", options: ["A", "B"] },
+          ],
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      askUserRequestSchema.safeParse(
+        normalizeAskUserArgs({
+          questions: [{ question: "Q1", options: ["OnlyOne"] }],
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      askUserRequestSchema.safeParse(
+        normalizeAskUserArgs({
+          questions: [{ question: "Q1", options: ["A", "B", "C", "D", "E"] }],
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      askUserRequestSchema.safeParse(
+        normalizeAskUserArgs({
+          questions: [{ question: "   ", options: ["A", "B"] }],
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      askUserRequestSchema.safeParse(
+        normalizeAskUserArgs({
+          questions: [{ question: "a".repeat(1001), options: ["A", "B"] }],
+        }),
+      ).success,
+    ).toBe(false);
+    expect(
+      askUserRequestSchema.safeParse(
+        normalizeAskUserArgs({
+          questions: [{ question: "Q1", options: ["a".repeat(161), "B"] }],
+        }),
+      ).success,
+    ).toBe(false);
+  });
+
+  it("accepts normalized ask_user calls over MCP and returns field details + Chinese example on failure", async () => {
+    const repository = new AnchorRepository(":memory:");
+    const sessionId = repository.createSession({
+      title: "Ask Normalize",
+      preferredAgent: "codex",
+    }).id;
+    const observed: ClarificationSet[] = [];
+    const server = createServer(repository, (set) => observed.push(set));
+    await server.listen();
+    try {
+      const run = server.registerRun(sessionId, { turnId: "turn-norm" });
+
+      const invalid = await rpc(server, run, "tools/call", {
+        name: "ask_user",
+        arguments: {
+          questions: [{ question: "您希望分析哪只股票？", options: ["AAPL"] }],
+        },
+      });
+      expect(invalid.result.isError).toBe(true);
+      expect(invalid.payload?.code).toBe("INVALID_ARGUMENTS");
+      expect(String(invalid.payload?.error ?? "")).toContain("questions.0.options");
+      expect(String(invalid.payload?.error ?? "")).toContain("您希望分析哪只股票？");
+      expect(String(invalid.payload?.error ?? "")).toContain('"custom":true');
+
+      const success = await rpc(server, run, "tools/call", {
+        name: "ask_user",
+        arguments: {
+          questions: [
+            {
+              question: "您希望分析哪只股票？",
+              options: [
+                { label: "AAPL", description: "苹果公司" },
+                { value: "NVDA", description: "英伟达" },
+                "其他标的",
+              ],
+            },
+          ],
+        },
+      });
+      expect(success.result.isError).toBeUndefined();
+      expect(success.payload).toEqual({
+        status: "CLARIFICATION_REQUIRED",
+        turnId: "turn-norm",
+        questionCount: 1,
+      });
+      expect(observed).toHaveLength(1);
+      expect(observed[0]?.questions).toEqual([
+        {
+          id: "q1",
+          prompt: "您希望分析哪只股票？",
+          options: [
+            { id: "opt_1", label: "AAPL", custom: false },
+            { id: "opt_2", label: "NVDA", custom: false },
+            { id: "opt_3", label: "其他标的", custom: true },
+          ],
+          allowCustom: false,
+        },
+      ]);
     } finally {
       await server.close();
       repository.close();

@@ -220,6 +220,7 @@ export const createSessionRequestSchema = modelSelectionSchema.extend({
   agentId: z.string().min(1),
   skillId: z.string().min(1).optional(),
   mode: researchModeSchema.optional(),
+  plainLanguage: z.boolean().optional(),
 });
 export type CreateSessionRequest = z.infer<typeof createSessionRequestSchema>;
 
@@ -244,6 +245,7 @@ export const sessionTurnSchema = z.object({
   agentId: z.string().min(1),
   skillId: z.string().min(1).nullable(),
   approvedPlanTurnId: z.string().min(1).nullable().optional(),
+  plainLanguage: z.boolean().optional(),
   status: sessionTurnStatusSchema,
   report: reportBundleSchema.nullable(),
   createdAt: z.string().min(1),
@@ -263,6 +265,7 @@ export const createTurnRequestSchema = modelSelectionSchema.extend({
   agentId: z.string().min(1).optional(),
   skillId: z.string().min(1).optional(),
   approvedPlanTurnId: z.string().min(1).optional(),
+  plainLanguage: z.boolean().optional(),
 });
 export type CreateTurnRequest = z.infer<typeof createTurnRequestSchema>;
 

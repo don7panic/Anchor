@@ -416,15 +416,17 @@ describe("TC-DISC-01: specialist & skill discovery sync for FRED/Yahoo tools wit
     expect(marketBrief.body).toContain("commodities");
     expect(marketBrief.body).toContain("vix_term_structure");
 
-    // Hard security/product invariant: zero SEC EDGAR references in specialists & skills
-    const secForbidden = /sec_filings|sec_statements|sec_company_facts|edgar|sec\.gov/i;
+    // C11: equity specialist exposes free SEC EDGAR `sec_statements` fallback;
+    // legacy removed SEC tools (`sec_filings`, `sec_company_facts`) remain absent.
+    const legacySecForbidden = /sec_filings|sec_company_facts/i;
+    expect(getSpecialist("equity").recommendedTools).toContain("sec_statements");
     for (const specialist of SPECIALISTS) {
-      expect(specialist.systemPrompt).not.toMatch(secForbidden);
-      expect(specialist.recommendedTools.join(",")).not.toMatch(secForbidden);
+      expect(specialist.systemPrompt).not.toMatch(legacySecForbidden);
+      expect(specialist.recommendedTools.join(",")).not.toMatch(legacySecForbidden);
     }
     for (const skill of BUILTIN_SKILL_CATALOG) {
-      expect(skill.body).not.toMatch(secForbidden);
-      expect(skill.recommendedTools.join(",")).not.toMatch(secForbidden);
+      expect(skill.body).not.toMatch(legacySecForbidden);
+      expect(skill.recommendedTools.join(",")).not.toMatch(legacySecForbidden);
     }
   });
 });

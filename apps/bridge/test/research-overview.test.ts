@@ -180,12 +180,12 @@ describe("AR-08 overview prompt collections", () => {
       { ...rsi, asOf: "2026-12-18" },
       { ...rsi, evidenceId: "ev_deadbeef" },
     ]) {
-      expect(
-        validatedOverview(
-          { ...candidate, analyses: [{ ...candidate.analyses[0], metrics: [invalid] }] },
-          source,
-        ),
-      ).toBeUndefined();
+      const pruned = validatedOverview(
+        { ...candidate, analyses: [{ ...candidate.analyses[0], metrics: [invalid] }] },
+        source,
+      );
+      expect(pruned?.analyses?.[0]?.metrics).toBeUndefined();
+      expect(pruned?.verdict).toEqual(candidate.verdict);
     }
     for (const invalidRecord of [
       { ...rsiRecord, source: "quant:series" },
@@ -208,14 +208,17 @@ describe("AR-08 overview prompt collections", () => {
           record.evidenceId === rsiRecord.evidenceId ? invalidRecord : record,
         ),
       };
-      expect(validatedOverview(candidate, altered)).toBeUndefined();
+      const pruned = validatedOverview(candidate, altered);
+      expect(
+        pruned?.analyses?.[0]?.metrics?.some((metric) => metric.label === "rsi_14"),
+      ).toBeFalsy();
     }
-    expect(
-      validatedOverview(candidate, {
-        ...source,
-        markdown: source.markdown.replace("[ev_eeee4444]", ""),
-      }),
-    ).toBeUndefined();
+    const missingRsiCitation = validatedOverview(candidate, {
+      ...source,
+      markdown: source.markdown.replace("[ev_eeee4444]", ""),
+    });
+    expect(missingRsiCitation?.analyses).toBeUndefined();
+    expect(missingRsiCitation?.verdict).toEqual(candidate.verdict);
   });
 
   it("teaches Auto mode the required arrays with a schema-valid minimal JSON example", () => {
@@ -259,23 +262,28 @@ describe("AR-08 overview prompt collections", () => {
       { text: `${final}<anchor-overview>${JSON.stringify(candidate)}</anchor-overview>` },
     ];
     expect(validatedOverview(extractResearchOverview(chunks), source)).toEqual(candidate);
-    const invalid = [
-      { ...candidate, riskExecution: { rules: [claim] } },
-      { ...candidate, debate: { bearCase: [claim] } },
-      { ...candidate, debate: { bullCase: [] } },
-      { ...candidate, riskExecution: { ...candidate.riskExecution, riskMetricRefs: [] } },
-      {
-        ...candidate,
-        riskExecution: { scenarios: [], rules: [{ ...claim, evidenceIds: [] }] },
-      },
-    ];
-    for (const metadata of invalid) {
-      const chunks = [
-        { text: `${final}<anchor-overview>${JSON.stringify(metadata)}</anchor-overview>` },
-      ];
-      expect(validatedOverview(extractResearchOverview(chunks), source)).toBeUndefined();
-      expect(extractFinalReport(chunks)).toBe(source.markdown);
-    }
+    // Graceful normalization defaults omitted scenarios/bullCase/bearCase to []
+    const missingScenarios = { ...candidate, riskExecution: { rules: [claim] } };
+    expect(validatedOverview(missingScenarios, source)).toEqual({
+      version: 1,
+      debate: candidate.debate,
+      riskExecution: { scenarios: [], rules: [claim] },
+    });
+    const missingBullCase = { ...candidate, debate: { bearCase: [claim] } };
+    expect(validatedOverview(missingBullCase, source)).toEqual({
+      version: 1,
+      debate: { bullCase: [], bearCase: [claim] },
+      riskExecution: candidate.riskExecution,
+    });
+    // Empty evidenceIds rules are pruned without dropping valid sibling modules
+    const emptyRuleIds = {
+      ...candidate,
+      riskExecution: { scenarios: [], rules: [{ ...claim, evidenceIds: [] }] },
+    };
+    expect(validatedOverview(emptyRuleIds, source)).toEqual({
+      version: 1,
+      debate: candidate.debate,
+    });
   });
 });
 
@@ -302,42 +310,58 @@ describe("AR-03 optional report metadata", () => {
   });
   it("validates all modules with only audited same-session frozen evidence", () => {
     expect(validatedOverview(overview, bundle())).toEqual(overview);
-    const invalid = [
+    const completelyInvalid = [
       { ...overview, surprise: true },
       { ...overview, version: 2 },
-      { ...overview, verdict: { ...overview.verdict, confidence: Number.POSITIVE_INFINITY } },
+      { version: 1, verdict: { ...overview.verdict, confidence: Number.POSITIVE_INFINITY } },
       {
-        ...overview,
-        verdict: { ...overview.verdict, theses: [{ ...claim, evidenceIds: [gap.evidenceId] }] },
+        version: 1,
+        verdict: { ...overview.verdict, evidenceIds: [gap.evidenceId] },
       },
       {
-        ...overview,
-        analyses: [
-          {
-            ...overview.analyses[0],
-            metrics: [{ ...overview.analyses[0]?.metrics[0], value: 999 }],
-          },
-        ],
+        version: 1,
+        riskExecution: { scenarios: [], riskMetricRefs: [gap.evidenceId] },
       },
       {
-        ...overview,
-        analyses: [
-          {
-            ...overview.analyses[0],
-            metrics: [{ ...overview.analyses[0]?.metrics[0], evidenceId: gap.evidenceId }],
-          },
-        ],
-      },
-      {
-        ...overview,
-        riskExecution: { ...overview.riskExecution, riskMetricRefs: [gap.evidenceId] },
-      },
-      {
-        ...overview,
-        debate: { ...overview.debate, synthesis: { ...claim, evidenceIds: ["ev_deadbeef"] } },
+        version: 1,
+        debate: {
+          bullCase: [],
+          bearCase: [],
+          synthesis: { ...claim, evidenceIds: ["ev_deadbeef"] },
+        },
       },
     ];
-    for (const candidate of invalid) expect(validatedOverview(candidate, bundle())).toBeUndefined();
+    for (const candidate of completelyInvalid) {
+      expect(validatedOverview(candidate, bundle())).toBeUndefined();
+    }
+    // Single invalid metric or claim is pruned while valid sibling modules survive (TC-B9)
+    const mixed = validatedOverview(
+      {
+        version: 1,
+        verdict: {
+          ...overview.verdict,
+          rating: "买入",
+          theses: [claim, { text: "Gap only", evidenceIds: [gap.evidenceId] }],
+        },
+        analyses: [
+          {
+            ...overview.analyses[0],
+            metrics: [
+              overview.analyses[0]?.metrics[0],
+              { ...overview.analyses[0]?.metrics[0], value: 999 },
+            ],
+          },
+        ],
+        debate: { bullCase: [claim] },
+      },
+      bundle(),
+    );
+    expect(mixed).toEqual({
+      version: 1,
+      verdict: { ...overview.verdict, rating: "buy", theses: [claim] },
+      analyses: overview.analyses,
+      debate: { bullCase: [claim], bearCase: [] },
+    });
     expect(
       validatedOverview(overview, bundle([{ ...quote, sessionId: "other" }, history, gap])),
     ).toBeUndefined();
@@ -375,12 +399,13 @@ describe("AR-03 optional report metadata", () => {
         researchOverview: researchOverviewSchema.parse(overview),
         marketSnapshots: frozenMarketSnapshots(bundle([quote], "[ev_aaaa1111]")),
       };
-      expect(validatedOverview(overview, persisted)).toBeUndefined();
+      const validated = validatedOverview(overview, persisted);
+      expect(validated?.analyses?.[0]?.metrics).toBeUndefined();
       expect(reportView(persisted)).toMatchObject({
         markdown: persisted.markdown,
         marketSnapshots: [],
-        researchOverview: undefined,
       });
+      expect(reportView(persisted).researchOverview?.analyses?.[0]?.metrics).toBeUndefined();
     }
     const oldHistory = {
       ...history,
@@ -441,5 +466,26 @@ describe("AR-03 optional report metadata", () => {
     ).toBeUndefined();
     expect(frozenMarketSnapshots(bundle([quote, history], "[ev_aaaa1111]"))).toHaveLength(1);
     expect(reportView(bundle()).marketSnapshots).toBeUndefined();
+  });
+
+  it("treats non-array claim inputs as undefined rather than coercing to empty arrays", () => {
+    const res = validatedOverview(
+      {
+        version: 1,
+        verdict: {
+          rating: "hold",
+          summary: "Summary",
+          evidenceIds: ["ev_aaaa1111"],
+          risks: "not-an-array",
+        },
+        riskExecution: {
+          scenarios: [],
+          rules: { invalid: true },
+        },
+      },
+      bundle(),
+    );
+    expect(res?.verdict?.risks).toBeUndefined();
+    expect(res?.riskExecution?.rules).toBeUndefined();
   });
 });

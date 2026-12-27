@@ -5,6 +5,12 @@ import {
   MARKET_PRESET_NAMES,
   isFredSeriesId,
 } from "../mcp/providers/market-macro.js";
+import {
+  SEC_ALLOWED_METRIC_KEYS,
+  SEC_COMPANY_FACTS_URL_PREFIX,
+  SEC_PERIOD_TYPES,
+  SEC_STATEMENT_TYPES,
+} from "../mcp/providers/sec-edgar.js";
 import { projectYahooComps } from "../mcp/providers/yahoo-comps.js";
 import { projectYahooResearch } from "../mcp/providers/yahoo-research.js";
 import { projectYahooSummary } from "../mcp/providers/yahoo-summary.js";
@@ -115,7 +121,36 @@ const dataFields: Record<string, readonly string[]> = {
     "turnover",
     "timestamp",
   ],
-  "longport:financial_report_latest": ["indicators", "indicator_value", "yoy", "currency"],
+  "longport:financial_report_latest": [
+    "indicators",
+    "indicator_name",
+    "name",
+    "code",
+    "indicator_value",
+    "yoy",
+    "currency",
+    "unit",
+    "report_date",
+    "fiscal_year",
+    "period",
+    "period_type",
+    "statement_type",
+  ],
+  "longport:financial_report": [
+    "indicators",
+    "indicator_name",
+    "name",
+    "code",
+    "indicator_value",
+    "yoy",
+    "currency",
+    "unit",
+    "report_date",
+    "fiscal_year",
+    "period",
+    "period_type",
+    "statement_type",
+  ],
 };
 const computeFields = [
   "value",
@@ -210,6 +245,7 @@ const dateFields = new Set([
   "excludedDates",
   "marketDate",
   "endDate",
+  "report_date",
 ]);
 
 function project(value: unknown, fields: readonly string[], depth = 0, field = ""): unknown {
@@ -256,6 +292,32 @@ function project(value: unknown, fields: readonly string[], depth = 0, field = "
       : undefined;
   if (field === "fp")
     return typeof value === "string" && /^(?:FY|Q[1-4]|H[12]|M[1-9]|M1[0-2])$/.test(value)
+      ? value
+      : undefined;
+  if (field === "indicator_name" || field === "name")
+    return typeof value === "string" &&
+      value.trim().length > 0 &&
+      value.length <= 120 &&
+      !/[<>]/.test(value)
+      ? value.trim()
+      : undefined;
+  if (field === "code")
+    return typeof value === "string" && /^[A-Za-z0-9_.\-]{1,64}$/.test(value) ? value : undefined;
+  if (field === "period")
+    return typeof value === "string" &&
+      /^(?:FY|Q[1-4]|H[12]|M[1-9]|M1[0-2]|TTM|YTD|\d{4}(?:Q[1-4]|H[12]|FY)?)$/i.test(value)
+      ? value
+      : undefined;
+  if (field === "period_type")
+    return typeof value === "string" &&
+      ["annual", "quarterly", "interim", "ttm", "ytd", "half_year"].includes(value.toLowerCase())
+      ? value
+      : undefined;
+  if (field === "statement_type")
+    return typeof value === "string" &&
+      ["income_statement", "balance_sheet", "cash_flow", "key_metrics", "all"].includes(
+        value.toLowerCase(),
+      )
       ? value
       : undefined;
   if (field === "currency" || field === "unit")
@@ -974,6 +1036,11 @@ function publicUrl(url: string | null | undefined): string | null {
       return parsed.href;
     if (parsed.search) return null;
     if (
+      parsed.hostname === "data.sec.gov" &&
+      /^\/api\/xbrl\/companyfacts\/CIK\d{10}\.json$/.test(parsed.pathname)
+    )
+      return parsed.href;
+    if (
       ["polymarket.com", "www.polymarket.com"].includes(parsed.hostname) &&
       /^\/event\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)?$/.test(parsed.pathname)
     )
@@ -1024,6 +1091,132 @@ function agentReportView(rawPayload: unknown): Record<string, unknown> | null {
   return result;
 }
 
+function secStatementsView(rawPayload: unknown): unknown {
+  if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) return null;
+  const raw = rawPayload as Record<string, unknown>;
+  const ticker =
+    typeof raw.ticker === "string" && /^[A-Z][A-Z0-9.\-]{0,11}$/.test(raw.ticker)
+      ? raw.ticker
+      : undefined;
+  const cik = typeof raw.cik === "string" && /^\d{10}$/.test(raw.cik) ? raw.cik : undefined;
+  const statement =
+    typeof raw.statement === "string" &&
+    (SEC_STATEMENT_TYPES as readonly string[]).includes(raw.statement)
+      ? raw.statement
+      : undefined;
+  const period =
+    typeof raw.period === "string" && (SEC_PERIOD_TYPES as readonly string[]).includes(raw.period)
+      ? raw.period
+      : undefined;
+  if (!ticker || !cik || !statement || !period) return null;
+
+  const expectedUrl = `${SEC_COMPANY_FACTS_URL_PREFIX}${cik}.json`;
+  if (raw.sourceUrl !== expectedUrl) return null;
+  const asOf =
+    typeof raw.asOf === "string" && raw.asOf.length <= 40 && dateString.test(raw.asOf)
+      ? raw.asOf
+      : undefined;
+  if (!asOf) return null;
+
+  const entityName =
+    typeof raw.entityName === "string" &&
+    raw.entityName.trim().length > 0 &&
+    raw.entityName.length <= 200 &&
+    !/[<>]/.test(raw.entityName)
+      ? raw.entityName.trim()
+      : null;
+
+  if (!Array.isArray(raw.periods) || raw.periods.length > 3) return null;
+  const periods: Record<string, unknown>[] = [];
+  for (const item of raw.periods) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (!isDate(rec.periodEnd) || !isDate(rec.filed)) continue;
+    if (typeof rec.form !== "string" || !["10-K", "10-K/A", "10-Q", "10-Q/A"].includes(rec.form)) {
+      continue;
+    }
+    if (typeof rec.accession !== "string" || !/^[0-9\-]{10,25}$/.test(rec.accession)) continue;
+    if (rec.sourceUrl !== expectedUrl) continue;
+    const fiscalYear =
+      typeof rec.fiscalYear === "number" &&
+      Number.isInteger(rec.fiscalYear) &&
+      rec.fiscalYear >= 1900 &&
+      rec.fiscalYear <= 9999
+        ? rec.fiscalYear
+        : null;
+    const fiscalPeriod =
+      typeof rec.fiscalPeriod === "string" && /^(?:FY|Q[1-4])$/.test(rec.fiscalPeriod)
+        ? rec.fiscalPeriod
+        : null;
+    const currency =
+      typeof rec.currency === "string" && /^[A-Z]{3}$/.test(rec.currency) ? rec.currency : null;
+    const unit = typeof rec.unit === "string" && units.test(rec.unit) ? rec.unit : null;
+
+    const rawMetrics =
+      rec.metrics && typeof rec.metrics === "object" && !Array.isArray(rec.metrics)
+        ? (rec.metrics as Record<string, unknown>)
+        : {};
+    const metrics: Record<string, number | null> = {};
+    for (const [k, v] of Object.entries(rawMetrics)) {
+      if (!SEC_ALLOWED_METRIC_KEYS.has(k)) continue;
+      if (v === null) {
+        metrics[k] = null;
+      } else if (typeof v === "number" && Number.isFinite(v)) {
+        metrics[k] = v;
+      }
+    }
+
+    periods.push({
+      periodEnd: rec.periodEnd,
+      fiscalYear,
+      fiscalPeriod,
+      form: rec.form,
+      filed: rec.filed,
+      accession: rec.accession,
+      currency,
+      unit,
+      sourceUrl: expectedUrl,
+      metrics,
+    });
+  }
+
+  const rawCov =
+    raw.coverage && typeof raw.coverage === "object" && !Array.isArray(raw.coverage)
+      ? (raw.coverage as Record<string, unknown>)
+      : undefined;
+  const coverage = rawCov
+    ? {
+        source: "sec:edgar",
+        standard: "us-gaap",
+        requestedLimit:
+          typeof rawCov.requestedLimit === "number" &&
+          Number.isInteger(rawCov.requestedLimit) &&
+          rawCov.requestedLimit >= 1 &&
+          rawCov.requestedLimit <= 3
+            ? rawCov.requestedLimit
+            : periods.length,
+        returnedPeriods: periods.length,
+        missingMetrics: Array.isArray(rawCov.missingMetrics)
+          ? rawCov.missingMetrics.filter(
+              (m): m is string => typeof m === "string" && SEC_ALLOWED_METRIC_KEYS.has(m),
+            )
+          : [],
+      }
+    : undefined;
+
+  return {
+    ticker,
+    cik,
+    entityName,
+    statement,
+    period,
+    periods,
+    sourceUrl: expectedUrl,
+    asOf,
+    ...(coverage !== undefined ? { coverage } : {}),
+  };
+}
+
 export function evidenceView(record: EvidenceRecord): EvidenceRecord {
   if (record.kind === "agent_report") {
     return {
@@ -1070,13 +1263,15 @@ export function evidenceView(record: EvidenceRecord): EvidenceRecord {
     ? projectYahooResearch(record.source, record.rawPayload)
     : record.kind === "data" && record.source === "macro:series"
       ? macroSeriesView(record.rawPayload)
-      : record.kind === "data" && record.source === "yahoo:markets"
-        ? yahooMarketsView(record.rawPayload)
-        : record.kind === "data" && record.source === "polymarket:prediction_markets"
-          ? predictionMarketView(record.rawPayload)
-          : fields
-            ? (project(record.rawPayload, fields) ?? null)
-            : null;
+      : record.kind === "data" && record.source === "sec:statements"
+        ? secStatementsView(record.rawPayload)
+        : record.kind === "data" && record.source === "yahoo:markets"
+          ? yahooMarketsView(record.rawPayload)
+          : record.kind === "data" && record.source === "polymarket:prediction_markets"
+            ? predictionMarketView(record.rawPayload)
+            : fields
+              ? (project(record.rawPayload, fields) ?? null)
+              : null;
   const raw = record.rawPayload as Record<string, unknown> | null;
   const dcfInputs =
     record.kind === "compute" && record.source === "quant:dcf" && raw?.dcfInputs !== undefined

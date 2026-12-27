@@ -1294,6 +1294,7 @@ export class AnchorHttpWsServer {
         prompt: input.prompt,
         agentId: input.agentId,
         ...(input.mode !== undefined ? { mode: input.mode } : {}),
+        ...(input.plainLanguage !== undefined ? { plainLanguage: input.plainLanguage } : {}),
         ...(input.skillId !== undefined ? { skillId: input.skillId } : {}),
       });
       void handle.done.catch(() => {});
@@ -1378,6 +1379,7 @@ export class AnchorHttpWsServer {
         effortId: input.effortId,
         prompt: input.prompt,
         ...(input.mode !== undefined ? { mode: input.mode } : {}),
+        ...(input.plainLanguage !== undefined ? { plainLanguage: input.plainLanguage } : {}),
         ...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
         ...(input.skillId !== undefined ? { skillId: input.skillId } : {}),
         ...(input.approvedPlanTurnId !== undefined

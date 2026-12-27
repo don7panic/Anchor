@@ -560,3 +560,52 @@ it("TC-PROJ-02: projects yahoo:markets with strict whitelist, termStructure, and
     }).rawPayload,
   ).toBeNull();
 });
+
+it("TC-A5: preserves Longbridge financial report indicator metadata fields in evidenceView", () => {
+  const longportFinancial: EvidenceRecord = {
+    ...record,
+    source: "longport:financial_report_latest",
+    title: "Longbridge Financial Report: 0700.HK",
+    url: null,
+    rawPayload: {
+      currency: "CNY",
+      report_date: "2026-09-30",
+      fiscal_year: 2026,
+      period: "Q3",
+      period_type: "quarterly",
+      statement_type: "income_statement",
+      indicators: [
+        {
+          indicator_name: "营业收入",
+          name: "Revenue",
+          code: "total_revenue",
+          indicator_value: 167193000000,
+          yoy: 0.082,
+          unit: "CNY",
+          secret_token: "must-be-stripped",
+        },
+      ],
+      secret_blob: "must-be-stripped",
+    },
+  };
+
+  const projected = evidenceView(longportFinancial).rawPayload as Record<string, unknown>;
+  expect(projected).toEqual({
+    currency: "CNY",
+    report_date: "2026-09-30",
+    fiscal_year: 2026,
+    period: "Q3",
+    period_type: "quarterly",
+    statement_type: "income_statement",
+    indicators: [
+      {
+        indicator_name: "营业收入",
+        name: "Revenue",
+        code: "total_revenue",
+        indicator_value: 167193000000,
+        yoy: 0.082,
+        unit: "CNY",
+      },
+    ],
+  });
+});

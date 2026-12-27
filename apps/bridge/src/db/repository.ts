@@ -81,6 +81,7 @@ export interface CreateTurnInput {
   agentId: string;
   skillId?: string | null;
   approvedPlanTurnId?: string | null;
+  plainLanguage?: boolean;
   status?: SessionTurnStatus;
   createdAt?: string;
 }
@@ -133,6 +134,7 @@ interface ReportSnapshotRow {
 interface SessionTurnRow {
   requested_config: string | null;
   actual_config: string | null;
+  plain_language: number;
   id: string;
   session_id: string;
   turn_index: number;
@@ -304,6 +306,7 @@ function mapTurnRow(row: SessionTurnRow): SessionTurn {
     completedAt: row.completed_at,
     ...(row.requested_config ? { requestedConfig: JSON.parse(row.requested_config) } : {}),
     ...(row.actual_config ? { actualConfig: JSON.parse(row.actual_config) } : {}),
+    ...(row.plain_language === 1 ? { plainLanguage: true } : {}),
   };
 }
 
@@ -525,8 +528,8 @@ export class AnchorRepository {
         .prepare(
           `INSERT INTO session_turns (
             id, session_id, turn_index, prompt, mode, agent_id, skill_id,
-            approved_plan_turn_id, status, report_snapshot_id, created_at, completed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
+            approved_plan_turn_id, plain_language, status, report_snapshot_id, created_at, completed_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
         )
         .run(
           id,
@@ -537,6 +540,7 @@ export class AnchorRepository {
           input.agentId,
           skillId,
           input.approvedPlanTurnId ?? null,
+          input.plainLanguage === true ? 1 : 0,
           status,
           createdAt,
         );
@@ -555,6 +559,7 @@ export class AnchorRepository {
       agentId: input.agentId,
       skillId,
       ...(input.approvedPlanTurnId ? { approvedPlanTurnId: input.approvedPlanTurnId } : {}),
+      ...(input.plainLanguage === true ? { plainLanguage: true } : {}),
       status,
       report: null,
       createdAt,
@@ -567,7 +572,7 @@ export class AnchorRepository {
       .prepare(
         `SELECT t.id, t.session_id, t.turn_index, t.prompt, t.mode, t.agent_id,
                 t.skill_id, t.approved_plan_turn_id, t.status, t.report_snapshot_id, rs.bundle_json AS report_bundle_json,
-                t.created_at, t.completed_at, t.requested_config, t.actual_config
+                t.created_at, t.completed_at, t.requested_config, t.actual_config, t.plain_language
          FROM session_turns t
          LEFT JOIN report_snapshots rs ON rs.id = t.report_snapshot_id
          WHERE t.id = ?`,
@@ -582,7 +587,7 @@ export class AnchorRepository {
       .prepare(
         `SELECT t.id, t.session_id, t.turn_index, t.prompt, t.mode, t.agent_id,
                 t.skill_id, t.approved_plan_turn_id, t.status, t.report_snapshot_id, rs.bundle_json AS report_bundle_json,
-                t.created_at, t.completed_at, t.requested_config, t.actual_config
+                t.created_at, t.completed_at, t.requested_config, t.actual_config, t.plain_language
          FROM session_turns t
          LEFT JOIN report_snapshots rs ON rs.id = t.report_snapshot_id
          WHERE t.session_id = ?
@@ -598,7 +603,7 @@ export class AnchorRepository {
       .prepare(
         `SELECT t.id, t.session_id, t.turn_index, t.prompt, t.mode, t.agent_id,
                 t.skill_id, t.approved_plan_turn_id, t.status, t.report_snapshot_id, rs.bundle_json AS report_bundle_json,
-                t.created_at, t.completed_at, t.requested_config, t.actual_config
+                t.created_at, t.completed_at, t.requested_config, t.actual_config, t.plain_language
          FROM session_turns t
          LEFT JOIN report_snapshots rs ON rs.id = t.report_snapshot_id
          WHERE t.session_id = ?

@@ -9,6 +9,13 @@ export interface MessageChunk {
   messageId?: string;
 }
 
+/** Strips optional Markdown ```json ... ``` code fences that some models emit inside <anchor-overview>. */
+function stripJsonCodeFence(raw: string): string {
+  const trimmed = raw.trim();
+  const match = /^```(?:json)?\s*\r?\n?([\s\S]*?)\r?\n?```$/i.exec(trimmed);
+  return match?.[1] !== undefined ? match[1].trim() : trimmed;
+}
+
 /** Closing tags inside JSON strings are literal text, including after escaped quotes. */
 function overviewEnd(text: string, start: number): number {
   let inString = false;
@@ -72,7 +79,7 @@ function parseReport(
     const json = tail.slice(metadataStart + OVERVIEW_START.length, metadataEnd);
     let parsed: unknown;
     try {
-      parsed = JSON.parse(json);
+      parsed = JSON.parse(stripJsonCodeFence(json));
     } catch {
       // Without valid JSON, final markers cannot safely be attributed to metadata.
       break;

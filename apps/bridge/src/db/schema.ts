@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS session_turns (
   approved_plan_turn_id TEXT REFERENCES session_turns(id) ON DELETE SET NULL,
   requested_config TEXT,
   actual_config TEXT,
+  plain_language INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL CHECK(status IN ('RUNNING','AWAITING_CLARIFICATION','COMPLETED','PAUSED_QUOTA','INTERRUPTED','FAILED')),
   report_snapshot_id TEXT REFERENCES report_snapshots(id) ON DELETE SET NULL,
   created_at TEXT NOT NULL,
@@ -172,6 +173,7 @@ function migrateV5ToV6(db: Database.Database): void {
           approved_plan_turn_id TEXT REFERENCES session_turns(id) ON DELETE SET NULL,
           requested_config TEXT,
           actual_config TEXT,
+          plain_language INTEGER NOT NULL DEFAULT 0,
           status TEXT NOT NULL CHECK(status IN ('RUNNING','AWAITING_CLARIFICATION','COMPLETED','PAUSED_QUOTA','INTERRUPTED','FAILED')),
           report_snapshot_id TEXT REFERENCES report_snapshots(id) ON DELETE SET NULL,
           created_at TEXT NOT NULL,
@@ -181,12 +183,12 @@ function migrateV5ToV6(db: Database.Database): void {
 
         INSERT INTO session_turns_v6 (
           id, session_id, turn_index, prompt, mode, agent_id, skill_id,
-          approved_plan_turn_id, requested_config, actual_config, status,
+          approved_plan_turn_id, requested_config, actual_config, plain_language, status,
           report_snapshot_id, created_at, completed_at
         )
         SELECT
           id, session_id, turn_index, prompt, mode, agent_id, skill_id,
-          approved_plan_turn_id, requested_config, actual_config, status,
+          approved_plan_turn_id, requested_config, actual_config, plain_language, status,
           report_snapshot_id, created_at, completed_at
         FROM session_turns;
 
@@ -283,6 +285,9 @@ export function initDatabase(dbPath: string): Database.Database {
         db.exec(
           "ALTER TABLE session_turns ADD COLUMN approved_plan_turn_id TEXT REFERENCES session_turns(id) ON DELETE SET NULL",
         );
+      }
+      if (!columnNames.has("plain_language")) {
+        db.exec("ALTER TABLE session_turns ADD COLUMN plain_language INTEGER NOT NULL DEFAULT 0");
       }
       db.exec(
         "CREATE TABLE IF NOT EXISTS product_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",

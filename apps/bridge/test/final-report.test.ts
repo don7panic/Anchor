@@ -180,4 +180,14 @@ describe("explicit final report boundary", () => {
       ]),
     ).toBeUndefined();
   });
+
+  it("extracts <anchor-overview> JSON wrapped in ```json code fences (TC-B9)", () => {
+    const final = "<anchor-final>Report [ev_aaaa1111]</anchor-final>";
+    const fenced = `<anchor-overview>\n\`\`\`json\n{"version":1,"verdict":{"rating":"buy","summary":"Strong","evidenceIds":["ev_aaaa1111"]}}\n\`\`\`\n</anchor-overview>`;
+    expect(extractFinalReport([{ text: `${final}\n${fenced}` }])).toBe("Report [ev_aaaa1111]");
+    expect(extractResearchOverview([{ text: `${final}\n${fenced}` }])).toEqual({
+      version: 1,
+      verdict: { rating: "buy", summary: "Strong", evidenceIds: ["ev_aaaa1111"] },
+    });
+  });
 });

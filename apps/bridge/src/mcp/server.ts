@@ -22,6 +22,7 @@ import type { AnchorRepository } from "../db/repository.js";
 import { SkillNotFoundError, listSkillCatalog, loadCatalogSkill } from "../skills/loader.js";
 import {
   QUANT_TOOL_DEFINITIONS,
+  QUANT_TOOL_EXAMPLES,
   type QuantToolExecutionResult,
   type QuantToolName,
   executeQuantTool,
@@ -51,6 +52,15 @@ import {
   type PredictionMarketSearchResult,
   fetchPolymarketPredictionMarkets,
 } from "./providers/polymarket.js";
+import {
+  SEC_PERIOD_TYPES,
+  SEC_STATEMENT_TYPES,
+  type SecPeriodType,
+  type SecStatementType,
+  type SecStatementsOptions,
+  type SecStatementsResult,
+  fetchSecStatements,
+} from "./providers/sec-edgar.js";
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const isDateString = (value: unknown): value is string => {
   if (typeof value !== "string" || !ISO_DATE_RE.test(value)) return false;
@@ -270,6 +280,7 @@ export interface BuiltinDataProviders {
   marketView?: (options?: MarketViewOptions) => Promise<unknown>;
   macroSeries?: (options: MacroSeriesOptions) => Promise<unknown>;
   predictionMarkets?: (options: PredictionMarketSearchOptions) => Promise<unknown>;
+  secStatements?: (options: SecStatementsOptions) => Promise<unknown>;
 }
 
 export interface AnchorMcpHttpServerOptions {
@@ -308,6 +319,11 @@ export interface RegisterRunOptions {
   generation?: number | undefined;
 }
 
+export const QUANT_CIRCUIT_BREAKER_THRESHOLD = 3;
+
+const QUANT_CIRCUIT_BREAKER_GUIDANCE =
+  "Do NOT retry this tool in this run. Proceed with available evidence and disclose uncomputed metrics as a limitation.";
+
 type RunLifecycleState = "active" | "cancelled" | "expired";
 
 interface RunContext {
@@ -329,6 +345,7 @@ interface RunContext {
   maxToolCalls: number;
   sharedBudget?: { used: number; limit: number; softLimit?: number | undefined } | undefined;
   dataRequestConcurrency: DataRequestConcurrencyController;
+  consecutiveQuantFailures: Map<string, number>;
 }
 
 interface DataRequestWaiter {
@@ -591,6 +608,37 @@ const BUILTIN_TOOLS: readonly McpToolDefinition[] = [
     },
   },
   {
+    name: "sec_statements",
+    description:
+      "Fetch free official US-GAAP annual (10-K) or standalone quarterly (10-Q) financial statements (income statement, balance sheet, cash flow) for US-listed companies from SEC EDGAR Company Facts. Use as a fallback when Longbridge financial tools are not configured. Automatically persisted as ev_<8hex>.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ticker: {
+          type: "string",
+          description: "US equity ticker symbol (e.g. AAPL, MSFT, NVDA).",
+        },
+        statement: {
+          type: "string",
+          enum: [...SEC_STATEMENT_TYPES],
+          description: "Statement scope: income_statement, balance_sheet, cash_flow, or all.",
+        },
+        period: {
+          type: "string",
+          enum: [...SEC_PERIOD_TYPES],
+          description: "Filing cadence: annual (10-K) or quarterly (10-Q).",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 3,
+          description: "Number of recent periods to return (1–3, default 3).",
+        },
+      },
+      required: ["ticker"],
+    },
+  },
+  {
     name: "screen",
     description:
       "Run a bounded sector financial screen from Longbridge annual statement evidence already recorded in this session. Rows require the same fiscal period, currency and metric unit before they are passed to quant_screen.",
@@ -658,7 +706,8 @@ const BUILTIN_TOOLS: readonly McpToolDefinition[] = [
 
 const ASK_USER_TOOL_DEFINITION: McpToolDefinition = {
   name: "ask_user",
-  description: "Ask the user one to three structured clarification questions and pause research.",
+  description:
+    'Ask the user one to three structured clarification questions and pause research. MUST strictly match the user\'s language: when the user asks in Chinese, every prompt and every option.label (including custom options like "其他标的") MUST be in Simplified Chinese, NEVER English.',
   inputSchema: {
     type: "object",
     properties: {
@@ -672,7 +721,11 @@ const ASK_USER_TOOL_DEFINITION: McpToolDefinition = {
           required: ["id", "prompt", "options"],
           properties: {
             id: { type: "string" },
-            prompt: { type: "string" },
+            prompt: {
+              type: "string",
+              description:
+                'Clarification question text shown to the user. MUST match the user\'s language: when the user asks in Chinese, write natural Simplified Chinese (e.g. "您希望分析哪只股票？"), NEVER English (e.g. "Which stock should I analyze?").',
+            },
             options: {
               type: "array",
               minItems: 2,
@@ -683,8 +736,16 @@ const ASK_USER_TOOL_DEFINITION: McpToolDefinition = {
                 required: ["id", "label"],
                 properties: {
                   id: { type: "string" },
-                  label: { type: "string" },
-                  custom: { type: "boolean" },
+                  label: {
+                    type: "string",
+                    description:
+                      'Option button label shown to the user. MUST match the user\'s language: when the user asks in Chinese, write Simplified Chinese for EVERY option including custom catch-all options (e.g. "其他标的"), NEVER "Other / Custom".',
+                  },
+                  custom: {
+                    type: "boolean",
+                    description:
+                      'Only set custom: true on a single catch-all option (e.g. "其他标的" in Chinese or "Other / Custom" in English); concrete choices like "AAPL" MUST have custom: false.',
+                  },
                 },
               },
             },
@@ -696,6 +757,122 @@ const ASK_USER_TOOL_DEFINITION: McpToolDefinition = {
     required: ["questions"],
   },
 };
+
+const CLARIFICATION_ID_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+const CUSTOM_OPTION_LABEL_RE = /其他|自定义|other|custom/i;
+const ASK_USER_MINIMAL_EXAMPLE =
+  '{"questions":[{"id":"q1","prompt":"您希望分析哪只股票？","options":[{"id":"opt_1","label":"AAPL"},{"id":"opt_2","label":"NVDA"},{"id":"opt_3","label":"其他标的","custom":true}]}]}';
+
+function firstNonEmptyString(...candidates: unknown[]): string | undefined {
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim().length > 0) {
+      return candidate.trim();
+    }
+  }
+  return undefined;
+}
+
+function normalizeClarificationId(
+  rawId: unknown,
+  fallbackPrefix: string,
+  index: number,
+  usedIds: Set<string>,
+): string {
+  if (typeof rawId === "string") {
+    const candidate = rawId.trim().toLowerCase();
+    if (CLARIFICATION_ID_RE.test(candidate) && !usedIds.has(candidate)) {
+      usedIds.add(candidate);
+      return candidate;
+    }
+  }
+  let suffix = index + 1;
+  let generated = `${fallbackPrefix}${suffix}`;
+  while (usedIds.has(generated)) {
+    suffix += 1;
+    generated = `${fallbackPrefix}${suffix}`;
+  }
+  usedIds.add(generated);
+  return generated;
+}
+
+export function normalizeAskUserArgs(rawArgs: unknown): unknown {
+  if (!isPlainRecord(rawArgs)) return rawArgs;
+  if (!Array.isArray(rawArgs.questions)) {
+    return { questions: rawArgs.questions };
+  }
+
+  const usedQuestionIds = new Set<string>();
+  const normalizedQuestions = rawArgs.questions.map((rawQuestion, qIndex) => {
+    if (!isPlainRecord(rawQuestion)) return rawQuestion;
+
+    const id = normalizeClarificationId(rawQuestion.id, "q", qIndex, usedQuestionIds);
+    const prompt =
+      firstNonEmptyString(
+        rawQuestion.prompt,
+        rawQuestion.question,
+        rawQuestion.text,
+        rawQuestion.title,
+      ) ?? (typeof rawQuestion.prompt === "string" ? rawQuestion.prompt : "");
+
+    let options: unknown = rawQuestion.options;
+    if (Array.isArray(rawQuestion.options)) {
+      const usedOptionIds = new Set<string>();
+      options = rawQuestion.options.map((rawOption, oIndex) => {
+        if (typeof rawOption === "string") {
+          const label = rawOption.trim();
+          const optId = normalizeClarificationId(undefined, "opt_", oIndex, usedOptionIds);
+          return {
+            id: optId,
+            label,
+            custom: CUSTOM_OPTION_LABEL_RE.test(label),
+          };
+        }
+        if (!isPlainRecord(rawOption)) return rawOption;
+
+        const optId = normalizeClarificationId(rawOption.id, "opt_", oIndex, usedOptionIds);
+        const label =
+          firstNonEmptyString(rawOption.label, rawOption.text, rawOption.title, rawOption.value) ??
+          (typeof rawOption.label === "string" ? rawOption.label : "");
+        const custom =
+          typeof rawOption.custom === "boolean"
+            ? rawOption.custom
+            : CUSTOM_OPTION_LABEL_RE.test(label);
+        return {
+          id: optId,
+          label,
+          custom,
+        };
+      });
+    }
+
+    return {
+      id,
+      prompt,
+      options,
+      ...(typeof rawQuestion.allowCustom === "boolean"
+        ? { allowCustom: rawQuestion.allowCustom }
+        : {}),
+    };
+  });
+
+  return { questions: normalizedQuestions };
+}
+
+function formatAskUserValidationError(
+  issues: ReadonlyArray<{
+    readonly path: readonly (string | number | symbol)[];
+    readonly message: string;
+  }>,
+): string {
+  const details = issues
+    .slice(0, 5)
+    .map((issue) => {
+      const issuePath = issue.path.length > 0 ? issue.path.map(String).join(".") : "root";
+      return `${issuePath}: ${issue.message}`;
+    })
+    .join("; ");
+  return `ask_user requires 1–3 questions, each with 2–4 valid options.${details ? ` Invalid fields: ${details}.` : ""} Example: ${ASK_USER_MINIMAL_EXAMPLE}`;
+}
 
 const RUN_AGENT_TOOL_DEFINITION: McpToolDefinition = {
   name: "run_agent",
@@ -1169,6 +1346,7 @@ export class AnchorMcpHttpServer {
       maxToolCalls: options?.maxToolCalls ?? this.defaultMaxToolCalls,
       ...(options?.sharedBudget !== undefined ? { sharedBudget: options.sharedBudget } : {}),
       dataRequestConcurrency,
+      consecutiveQuantFailures: new Map<string, number>(),
     });
     return runId;
   }
@@ -1564,11 +1742,11 @@ export class AnchorMcpHttpServer {
       }
 
       if (toolName === ASK_USER_TOOL_DEFINITION.name) {
-        const request = askUserRequestSchema.safeParse(rawArgs);
+        const request = askUserRequestSchema.safeParse(normalizeAskUserArgs(rawArgs));
         if (!request.success) {
           return textResult(
             {
-              error: "ask_user requires 1–3 questions, each with 2–4 valid options.",
+              error: formatAskUserValidationError(request.error.issues),
               code: "INVALID_ARGUMENTS",
             },
             true,
@@ -1901,6 +2079,8 @@ export class AnchorMcpHttpServer {
         return await this.handlePredictionMarkets(run, rawArgs);
       case "macro_series":
         return await this.handleMacroSeries(run, rawArgs);
+      case "sec_statements":
+        return await this.handleSecStatements(run, rawArgs);
       case "screen":
         return await this.handleScreen(run, rawArgs);
       case "use_skill":
@@ -1924,11 +2104,14 @@ export class AnchorMcpHttpServer {
     run: RunContext,
     rawArgs: Record<string, unknown>,
   ): Promise<InternalToolExecution> {
-    const request = askUserRequestSchema.safeParse(rawArgs);
+    const request = askUserRequestSchema.safeParse(normalizeAskUserArgs(rawArgs));
     if (!request.success) {
       return {
         result: textResult(
-          { error: "ask_user requires 1–3 questions, each with 2–4 valid options." },
+          {
+            error: formatAskUserValidationError(request.error.issues),
+            code: "INVALID_ARGUMENTS",
+          },
           true,
         ),
         failed: true,
@@ -2328,6 +2511,75 @@ export class AnchorMcpHttpServer {
         tool,
         source,
         `Macro Series: ${seriesId.trim()}`,
+        result,
+      );
+    } catch (error) {
+      return this.recordDataGap(run, tool, source, rawArgs, error);
+    }
+  }
+
+  private async handleSecStatements(
+    run: RunContext,
+    rawArgs: Record<string, unknown>,
+  ): Promise<InternalToolExecution> {
+    const tool = "sec_statements";
+    const source = "sec:statements";
+    const rawTicker = typeof rawArgs.ticker === "string" ? rawArgs.ticker.trim().toUpperCase() : "";
+    const statement = rawArgs.statement ?? "all";
+    const period = rawArgs.period ?? "annual";
+    const limit = rawArgs.limit ?? 3;
+
+    const validTicker = /^[A-Z][A-Z0-9.\-]{0,11}$/.test(rawTicker);
+    const validStatement =
+      typeof statement === "string" &&
+      (SEC_STATEMENT_TYPES as readonly string[]).includes(statement);
+    const validPeriod =
+      typeof period === "string" && (SEC_PERIOD_TYPES as readonly string[]).includes(period);
+    const validLimit =
+      typeof limit === "number" && Number.isInteger(limit) && limit >= 1 && limit <= 3;
+
+    if (!validTicker || !validStatement || !validPeriod || !validLimit) {
+      return {
+        result: textResult(
+          { error: "Invalid sec_statements arguments", code: "INVALID_ARGUMENTS" },
+          true,
+        ),
+        failed: true,
+        errorMessage: "Invalid sec_statements arguments",
+      };
+    }
+
+    try {
+      const provider =
+        this.options.providers?.secStatements ??
+        ((options: SecStatementsOptions): Promise<SecStatementsResult> =>
+          fetchSecStatements(options));
+      const payload = await provider({
+        ticker: rawTicker,
+        statement: statement as SecStatementType,
+        period: period as SecPeriodType,
+        limit,
+        now: this.now,
+      });
+      const result = payload as SecStatementsResult;
+      if (!result.periods?.length) {
+        return this.recordDataGap(
+          run,
+          tool,
+          source,
+          rawArgs,
+          new DataSourceError({
+            source: "sec:edgar",
+            message: `SEC EDGAR 未返回 ${rawTicker} 的 ${period} ${statement} 财报数据。`,
+            guidance: "请确认该标的为美股 SEC 申报主体，或尝试切换年报/季报口径。",
+          }),
+        );
+      }
+      return this.recordAndFormatDataTool(
+        run,
+        tool,
+        source,
+        `SEC Financial Statements: ${rawTicker} (${period})`,
         result,
       );
     } catch (error) {
@@ -2966,20 +3218,86 @@ export class AnchorMcpHttpServer {
     toolName: QuantToolName,
     rawArgs: Record<string, unknown>,
   ): Promise<InternalToolExecution> {
+    const priorFailures = run.consecutiveQuantFailures.get(toolName) ?? 0;
+    if (priorFailures >= QUANT_CIRCUIT_BREAKER_THRESHOLD) {
+      const errorMessage = `Tool "${toolName}" circuit breaker is open after ${priorFailures} consecutive failures in this run.`;
+      return {
+        result: textResult(
+          {
+            error: errorMessage,
+            code: "CIRCUIT_OPEN",
+            toolName,
+            consecutiveFailures: priorFailures,
+            guidance: QUANT_CIRCUIT_BREAKER_GUIDANCE,
+          },
+          true,
+        ),
+        failed: true,
+        errorMessage,
+      };
+    }
+
     const source = createRepositoryReferenceSource(this.options.repository, run.sessionId);
     let execution: QuantToolExecutionResult;
     try {
       execution = await executeQuantTool(toolName, rawArgs, source);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      const nextFailures = priorFailures + 1;
+      run.consecutiveQuantFailures.set(toolName, nextFailures);
+      if (nextFailures >= QUANT_CIRCUIT_BREAKER_THRESHOLD) {
+        const circuitError = `Tool "${toolName}" circuit breaker is open after ${nextFailures} consecutive failures in this run.`;
+        return {
+          result: textResult(
+            {
+              error: circuitError,
+              code: "CIRCUIT_OPEN",
+              toolName,
+              consecutiveFailures: nextFailures,
+              lastError: message,
+              guidance: QUANT_CIRCUIT_BREAKER_GUIDANCE,
+            },
+            true,
+          ),
+          failed: true,
+          errorMessage: circuitError,
+        };
+      }
       return {
-        result: textResult({ error: message, code: "COMPUTE_ERROR" }, true),
+        result: textResult(
+          {
+            error: message,
+            code: "COMPUTE_ERROR",
+            example: QUANT_TOOL_EXAMPLES[toolName],
+          },
+          true,
+        ),
         failed: true,
         errorMessage: message,
       };
     }
 
     if (!execution.ok) {
+      const nextFailures = priorFailures + 1;
+      run.consecutiveQuantFailures.set(toolName, nextFailures);
+      if (nextFailures >= QUANT_CIRCUIT_BREAKER_THRESHOLD) {
+        const circuitError = `Tool "${toolName}" circuit breaker is open after ${nextFailures} consecutive failures in this run.`;
+        return {
+          result: textResult(
+            {
+              error: circuitError,
+              code: "CIRCUIT_OPEN",
+              toolName,
+              consecutiveFailures: nextFailures,
+              lastError: execution.error,
+              guidance: QUANT_CIRCUIT_BREAKER_GUIDANCE,
+            },
+            true,
+          ),
+          failed: true,
+          errorMessage: circuitError,
+        };
+      }
       return {
         result: textResult(
           {
@@ -2987,6 +3305,7 @@ export class AnchorMcpHttpServer {
             code: execution.code,
             ...(execution.evidenceId !== undefined ? { evidenceId: execution.evidenceId } : {}),
             ...(execution.path !== undefined ? { path: execution.path } : {}),
+            ...(execution.example !== undefined ? { example: execution.example } : {}),
           },
           true,
         ),
@@ -2994,6 +3313,8 @@ export class AnchorMcpHttpServer {
         errorMessage: execution.error,
       };
     }
+
+    run.consecutiveQuantFailures.set(toolName, 0);
 
     return this.recordComputeResult(
       run,

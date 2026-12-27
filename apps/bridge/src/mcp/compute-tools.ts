@@ -72,7 +72,26 @@ export interface QuantToolExecutionFailure {
   code: ReferenceErrorCode | "INVALID_ARGUMENTS" | "COMPUTE_ERROR" | "UNKNOWN_TOOL";
   evidenceId?: string | undefined;
   path?: string | undefined;
+  example?: string | undefined;
 }
+
+export const QUANT_TOOL_EXAMPLES: Record<QuantToolName, string> = {
+  quant_dcf: '{"fcf":100,"growthRate":0.08,"wacc":0.10,"terminalGrowth":0.03,"years":5}',
+  quant_risk:
+    '{"evidenceId":"ev_a1b2c3d4"} or {"evidenceId":"ev_a1b2c3d4","benchmarkEvidenceId":"ev_e5f6a7b8"}',
+  quant_series:
+    '{"operation":"align","series":[{"ref":"ev_a1b2c3d4","label":"AAPL"},{"ref":"ev_e5f6a7b8","label":"MSFT"}]}',
+  quant_correlation:
+    '{"series":[{"ref":"ev_a1b2c3d4","label":"AAPL"},{"ref":"ev_e5f6a7b8","label":"MSFT"}]}',
+  quant_calc: '{"expression":"(a - b) / b","vars":{"a":120,"b":100}}',
+  quant_indicators: '{"evidenceId":"ev_a1b2c3d4","indicators":["sma20","rsi14"]}',
+  quant_portfolio_risk:
+    '{"holdings":[{"weight":0.6,"series":{"ref":"ev_a1b2c3d4"}},{"weight":0.4,"series":{"ref":"ev_e5f6a7b8"}}]}',
+  quant_optimize_portfolio:
+    '{"method":"max_sharpe","series":[{"ref":"ev_a1b2c3d4","label":"AAPL"},{"ref":"ev_e5f6a7b8","label":"MSFT"}]}',
+  quant_screen:
+    '{"rows":[{"symbol":"AAPL","pe":28}],"filters":[{"field":"pe","op":"lt","value":30}]}',
+};
 
 export type QuantToolExecutionResult = QuantToolExecutionSuccess | QuantToolExecutionFailure;
 
@@ -1406,22 +1425,37 @@ function asWholeObjectRef(
     return mode ? { ref: stringId, path: "adjusted" } : { ref: stringId };
   }
   if (!isPlainRecord(value)) return undefined;
-  const refId = validEvidenceId(value.ref);
+  const refId =
+    validEvidenceId(value.ref) ??
+    validEvidenceId(value.evidenceId) ??
+    validEvidenceId(value.priceHistoryEvidenceId);
   if (!refId) return undefined;
   const keys = Object.keys(value);
-  if (keys.some((key) => key !== "ref" && key !== "path" && key !== "label")) return undefined;
+  if (
+    keys.some(
+      (key) =>
+        key !== "ref" &&
+        key !== "evidenceId" &&
+        key !== "priceHistoryEvidenceId" &&
+        key !== "path" &&
+        key !== "label",
+    )
+  ) {
+    return undefined;
+  }
   const path = value.path;
   if (path !== undefined && path !== "" && path !== "adjusted" && path !== ".adjusted") {
     return undefined;
   }
   const mode = shouldDefaultToAdjusted(refId, source);
   if (mode === "array") return undefined;
-  if ((path === undefined || path === "") && mode) {
-    return { ref: refId, path: "adjusted" };
-  }
   const out = Object.create(null) as Record<string, unknown>;
   out.ref = refId;
-  if (typeof path === "string" && path.length > 0) out.path = path;
+  if ((path === undefined || path === "") && mode) {
+    out.path = "adjusted";
+  } else if (typeof path === "string" && path.length > 0) {
+    out.path = path;
+  }
   if (typeof value.label === "string") out.label = value.label;
   return out;
 }
@@ -1541,6 +1575,14 @@ function normalizeQuantInputArgs(
   }
 
   // quant_series
+  if (args.series === undefined && Array.isArray(args.evidenceIds) && args.evidenceIds.length > 0) {
+    const mapped = args.evidenceIds.map((entry) => asWholeObjectRef(entry, source));
+    if (mapped.every((entry): entry is Record<string, unknown> => entry !== undefined)) {
+      args.series = mapped;
+      args.evidenceIds = undefined;
+      return { args };
+    }
+  }
   if (Array.isArray(args.series)) {
     args.series = args.series.map((entry) => asWholeObjectRef(entry, source) ?? entry);
     return { args };
@@ -1579,6 +1621,22 @@ function normalizeQuantInputArgs(
   return { args };
 }
 
+function attachQuantExample(
+  toolName: QuantToolName,
+  result: QuantToolExecutionResult,
+): QuantToolExecutionResult {
+  if (
+    !result.ok &&
+    result.example === undefined &&
+    (result.code === "INVALID_ARGUMENTS" ||
+      result.code === "INVALID_REFERENCE" ||
+      result.code === "PATH_NOT_FOUND")
+  ) {
+    return { ...result, example: QUANT_TOOL_EXAMPLES[toolName] };
+  }
+  return result;
+}
+
 /**
  * Resolves all `{"ref":"ev_<8hex>","path"?: "..."}` references BEFORE validating arguments,
  * then validates strictly and executes the requested deterministic `quant_*` compute engine.
@@ -1597,6 +1655,18 @@ export async function executeQuantTool(
     };
   }
 
+  return attachQuantExample(
+    toolName,
+    await executeQuantToolValidated(toolName, rawArgs, source, options),
+  );
+}
+
+async function executeQuantToolValidated(
+  toolName: QuantToolName,
+  rawArgs: unknown,
+  source: ReferenceSource,
+  options?: ExecuteQuantToolOptions,
+): Promise<QuantToolExecutionResult> {
   const rawRecord = rawArgs === undefined ? {} : rawArgs;
   if (!isPlainRecord(rawRecord)) {
     return failInvalid("Tool arguments must be an object.");
