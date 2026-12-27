@@ -230,8 +230,8 @@ watch(filteredNavItems, (items) => {
     data-testid="settings-page"
     class="flex h-[100dvh] w-full flex-col overflow-hidden bg-background text-foreground sm:flex-row"
   >
-    <!-- Orca-style Left Settings Rail -->
-    <aside class="flex shrink-0 flex-col border-b border-border/60 bg-muted/30 sm:w-64 sm:border-b-0 sm:border-r">
+    <!-- Mercury-style Left Settings Rail -->
+    <aside class="flex shrink-0 flex-col border-b border-border/60 bg-muted/35 sm:w-64 sm:border-b-0 sm:border-r">
       <div class="flex h-14 shrink-0 items-center gap-2 border-b border-border/60 px-3">
         <Button
           type="button"
@@ -264,10 +264,10 @@ watch(filteredNavItems, (items) => {
             :key="item.id"
             type="button"
             :data-testid="'settings-tab-' + item.id"
-            class="flex shrink-0 items-center gap-2.5 rounded-lg px-3 py-2 text-left transition-colors sm:w-full"
+            class="flex shrink-0 items-center gap-2.5 rounded-xl px-3 py-2 text-left transition-colors sm:w-full"
             :class="
               activeTab === item.id
-                ? 'bg-card text-foreground shadow-sm ring-1 ring-border/70'
+                ? 'bg-accent/70 text-accent-foreground ring-1 ring-primary/15'
                 : 'text-muted-foreground hover:bg-muted/70 hover:text-foreground'
             "
             @click="emit('update:activeTab', item.id)"
@@ -347,30 +347,30 @@ watch(filteredNavItems, (items) => {
                 v-for="agent in preflight.agents"
                 :key="agent.id"
                 :data-testid="`onboarding-agent-${agent.id}`"
-                class="overflow-hidden rounded-xl border bg-card shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-colors"
+                class="mercury-surface overflow-hidden transition-colors"
                 :class="
                   selectedAgentId === agent.id && agent.enabled !== false
                     ? 'border-primary/40 ring-1 ring-primary/15'
-                    : 'border-border/80'
+                    : ''
                 "
               >
                 <div class="flex items-start justify-between gap-4 px-5 py-4">
                   <div class="min-w-0 flex-1 space-y-1">
                     <div class="flex flex-wrap items-center gap-2">
-                      <CheckCircle2 v-if="agent.available" class="size-4 shrink-0 text-emerald-600" />
-                      <XCircle v-else class="size-4 shrink-0 text-destructive" />
-                      <span class="text-sm font-semibold text-foreground">{{ agent.name ?? agent.id }}</span>
+                      <CheckCircle2 v-if="agent.available" class="size-4 shrink-0 text-primary" />
+                      <XCircle v-else class="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                      <span class="whitespace-nowrap text-sm font-semibold text-foreground">{{ agent.name ?? agent.id }}</span>
                       <Badge
                         :data-testid="`onboarding-agent-status-${agent.id}`"
                         :variant="agent.available ? 'secondary' : 'outline'"
-                        class="text-[10px]"
+                        class="shrink-0 whitespace-nowrap text-[10px]"
                       >
                         {{ agent.available ? "就绪" : "未检测到" }}
                       </Badge>
                       <Badge
                         v-if="selectedAgentId === agent.id && agent.enabled !== false"
                         variant="default"
-                        class="px-1.5 py-0 text-[10px]"
+                        class="shrink-0 whitespace-nowrap px-1.5 py-0 text-[10px]"
                       >
                         当前默认
                       </Badge>
@@ -458,7 +458,7 @@ watch(filteredNavItems, (items) => {
           class="space-y-6"
           @submit.prevent="handleSaveDatasources"
         >
-          <header class="sticky top-0 z-10 -mx-2 flex flex-wrap items-center justify-between gap-3 border-b border-border/60 bg-background/95 px-2 pb-4 pt-1 backdrop-blur">
+          <header class="mercury-glass sticky top-0 z-10 -mx-2 flex flex-wrap items-center justify-between gap-3 border-b px-2 pb-4 pt-1">
             <div class="space-y-0.5">
               <h1 class="editorial-heading text-2xl font-medium tracking-tight text-foreground">连接器 (Connectors)</h1>
               <p class="text-xs text-muted-foreground">
@@ -501,25 +501,25 @@ watch(filteredNavItems, (items) => {
 
           <div class="space-y-5">
             <!-- 2-Column Connectors Catalog Grid (Linear / Notion / Mercury style) -->
-            <div class="grid gap-3.5 sm:grid-cols-2">
+            <div class="grid gap-3.5 lg:grid-cols-2">
               <!-- Yahoo Finance Connector Card -->
               <article
                 data-testid="datasource-yahoo-section"
-                class="flex flex-col justify-between gap-4 rounded-xl border border-border/70 bg-card p-4 transition-colors hover:border-border"
+                class="mercury-surface flex flex-col justify-between gap-4 p-5 transition-colors hover:border-border"
               >
                 <div class="space-y-2.5">
-                  <div class="flex items-start justify-between gap-2">
-                    <div class="flex items-center gap-2.5">
-                      <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-violet-500/10 font-mono text-xs font-bold text-violet-700 dark:text-violet-300">
+                  <div class="flex min-w-0 items-start justify-between gap-2">
+                    <div class="flex min-w-0 items-center gap-2.5">
+                      <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 font-mono text-xs font-bold text-primary">
                         YF
                       </span>
-                      <div>
-                        <p class="text-sm font-semibold text-foreground">Yahoo Finance</p>
-                        <p class="text-[11px] text-muted-foreground">内置行情源</p>
+                      <div class="min-w-0">
+                        <p class="truncate text-sm font-semibold text-foreground">Yahoo Finance</p>
+                        <p class="truncate text-[11px] text-muted-foreground">内置行情源</p>
                       </div>
                     </div>
-                    <span class="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
-                      <span class="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                    <span class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
+                      <span class="h-1.5 w-1.5 rounded-full bg-primary" />
                       {{ datasources?.yahoo.enabled !== false ? "已启用" : "未启用" }}
                     </span>
                   </div>
@@ -536,38 +536,38 @@ watch(filteredNavItems, (items) => {
               <!-- Longbridge Connector Card -->
               <article
                 data-testid="datasource-longport-section"
-                class="flex flex-col justify-between gap-4 rounded-xl border bg-card p-4 transition-colors"
+                class="mercury-surface flex flex-col justify-between gap-4 p-5 transition-colors"
                 :class="
                   datasources?.longport.configured
                     ? 'border-primary/35'
-                    : 'border-border/70 hover:border-border'
+                    : 'hover:border-border'
                 "
               >
                 <div class="space-y-2.5">
-                  <div class="flex items-start justify-between gap-2">
-                    <div class="flex items-center gap-2.5">
+                  <div class="flex min-w-0 items-start justify-between gap-2">
+                    <div class="flex min-w-0 items-center gap-2.5">
                       <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 font-mono text-xs font-bold text-primary">
                         LB
                       </span>
-                      <div>
-                        <p class="text-sm font-semibold text-foreground">Longbridge 长桥</p>
-                        <p class="text-[11px] text-muted-foreground">
+                      <div class="min-w-0">
+                        <p class="truncate text-sm font-semibold text-foreground">Longbridge 长桥</p>
+                        <p class="truncate text-[11px] text-muted-foreground">
                           {{ datasources?.longport.runtime?.reachable ? `已连接 · ${datasources.longport.runtime.tools.length} 项只读接口` : "券商行情与只读持仓" }}
                         </p>
                       </div>
                     </div>
                     <span
                       data-testid="longport-status-badge"
-                      class="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium"
+                      class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium"
                       :class="
                         datasources?.longport.configured
-                          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                          ? 'bg-primary/10 text-primary'
                           : 'bg-muted text-muted-foreground'
                       "
                     >
                       <span
                         class="h-1.5 w-1.5 rounded-full"
-                        :class="datasources?.longport.configured ? 'bg-emerald-500' : 'bg-muted-foreground/50'"
+                        :class="datasources?.longport.configured ? 'bg-primary' : 'bg-muted-foreground/50'"
                       />
                       <span>{{ datasources?.longport.configured ? "已连接" : "未连接" }}</span>
                       <span v-if="datasources?.longport.configured" class="sr-only">
@@ -612,17 +612,17 @@ watch(filteredNavItems, (items) => {
               <!-- Upcoming Connector: Interactive Brokers -->
               <article class="flex flex-col justify-between gap-4 rounded-xl border border-dashed border-border/70 bg-muted/15 p-4 opacity-75">
                 <div class="space-y-2.5">
-                  <div class="flex items-start justify-between gap-2">
-                    <div class="flex items-center gap-2.5">
+                  <div class="flex min-w-0 items-start justify-between gap-2">
+                    <div class="flex min-w-0 items-center gap-2.5">
                       <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-muted font-mono text-xs font-bold text-muted-foreground">
                         IB
                       </span>
-                      <div>
-                        <p class="text-sm font-semibold text-foreground">Interactive Brokers</p>
-                        <p class="text-[11px] text-muted-foreground">盈透证券账户</p>
+                      <div class="min-w-0">
+                        <p class="truncate text-sm font-semibold text-foreground">Interactive Brokers</p>
+                        <p class="truncate text-[11px] text-muted-foreground">盈透证券账户</p>
                       </div>
                     </div>
-                    <span class="rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                    <span class="shrink-0 whitespace-nowrap rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
                       即将支持
                     </span>
                   </div>
@@ -638,17 +638,17 @@ watch(filteredNavItems, (items) => {
               <!-- Upcoming Connector: Futu / Moomoo -->
               <article class="flex flex-col justify-between gap-4 rounded-xl border border-dashed border-border/70 bg-muted/15 p-4 opacity-75">
                 <div class="space-y-2.5">
-                  <div class="flex items-start justify-between gap-2">
-                    <div class="flex items-center gap-2.5">
+                  <div class="flex min-w-0 items-start justify-between gap-2">
+                    <div class="flex min-w-0 items-center gap-2.5">
                       <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-muted font-mono text-xs font-bold text-muted-foreground">
                         FT
                       </span>
-                      <div>
-                        <p class="text-sm font-semibold text-foreground">富途 / Moomoo</p>
-                        <p class="text-[11px] text-muted-foreground">本地 OpenD 网关</p>
+                      <div class="min-w-0">
+                        <p class="truncate text-sm font-semibold text-foreground">富途 / Moomoo</p>
+                        <p class="truncate text-[11px] text-muted-foreground">本地 OpenD 网关</p>
                       </div>
                     </div>
-                    <span class="rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                    <span class="shrink-0 whitespace-nowrap rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
                       即将支持
                     </span>
                   </div>

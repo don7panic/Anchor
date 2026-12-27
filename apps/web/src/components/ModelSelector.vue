@@ -9,6 +9,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { cleanModelDisplayName, isInternalModelGroupLabel } from "@/utils/model-label";
 import type { ModelCatalog } from "@anchor/shared";
 import { Check, RefreshCw } from "lucide-vue-next";
 import { computed } from "vue";
@@ -30,7 +31,6 @@ interface FlatChoice {
   value: string;
   name: string;
   displayName: string;
-  tags: string[];
 }
 
 interface ModelGroup {
@@ -49,25 +49,12 @@ function isResearchModel(
   return !NON_RESEARCH_MODEL_RE.test(option.value) && !NON_RESEARCH_MODEL_RE.test(option.name);
 }
 
-function splitModelDisplay(rawName: string): { displayName: string; tags: string[] } {
-  const parts = rawName
-    .split(/\s*·\s*/)
-    .map((p) => p.trim())
-    .filter(Boolean);
-  if (parts.length <= 1) {
-    return { displayName: rawName.trim(), tags: [] };
-  }
-  const primary = parts[0] ?? rawName.trim();
-  const secondary = parts.slice(1).filter((p) => !/^(?:ZDR|DimAgent)$/i.test(p));
-  return {
-    displayName: secondary.length > 0 ? `${primary} · ${secondary.join(" · ")}` : primary,
-    tags: parts.slice(1).filter((p) => /^(?:ZDR|DimAgent)$/i.test(p)),
-  };
-}
-
 function toFlatChoice(option: { value: string; name: string }): FlatChoice {
-  const { displayName, tags } = splitModelDisplay(option.name);
-  return { value: option.value, name: option.name, displayName, tags };
+  return {
+    value: option.value,
+    name: option.name,
+    displayName: cleanModelDisplayName(option.name),
+  };
 }
 
 const modelGroups = computed<ModelGroup[]>(() => {
@@ -84,7 +71,10 @@ const modelGroups = computed<ModelGroup[]>(() => {
         .filter((item) => isResearchModel(item, props.modelId))
         .map(toFlatChoice);
       if (filtered.length > 0) {
-        groups.push({ label: option.name, options: filtered });
+        groups.push({
+          label: isInternalModelGroupLabel(option.name) ? null : option.name,
+          options: filtered,
+        });
       }
     } else if (isResearchModel(option, props.modelId)) {
       ungrouped.push(toFlatChoice(option));
@@ -99,7 +89,7 @@ const modelGroups = computed<ModelGroup[]>(() => {
 const activeModelName = computed(() => {
   for (const group of modelGroups.value) {
     const matched = group.options.find((item) => item.value === props.modelId);
-    if (matched) return matched.name;
+    if (matched) return matched.displayName;
   }
   return props.catalog ? "选择模型" : props.busy ? "加载模型中…" : "模型待确认";
 });
@@ -130,10 +120,10 @@ const flatEffortOptions = computed<Array<{ value: string; name: string }>>(() =>
           <SelectContent>
             <template v-for="option in catalog?.model.options ?? []" :key="option.name">
               <SelectGroup v-if="'options' in option">
-                <SelectLabel>{{ option.name }}</SelectLabel>
-                <SelectItem v-for="choice in option.options" :key="choice.value" :value="choice.value">{{ choice.name }}</SelectItem>
+                <SelectLabel v-if="!isInternalModelGroupLabel(option.name)">{{ option.name }}</SelectLabel>
+                <SelectItem v-for="choice in option.options" :key="choice.value" :value="choice.value">{{ cleanModelDisplayName(choice.name) }}</SelectItem>
               </SelectGroup>
-              <SelectItem v-else :value="option.value">{{ option.name }}</SelectItem>
+              <SelectItem v-else :value="option.value">{{ cleanModelDisplayName(option.name) }}</SelectItem>
             </template>
           </SelectContent>
         </Select>
@@ -218,7 +208,7 @@ const flatEffortOptions = computed<Array<{ value: string; name: string }>>(() =>
             v-for="choice in group.options"
             :key="choice.value"
             type="button"
-            :title="choice.name"
+            :title="choice.displayName"
             class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-all"
             :class="
               modelId === choice.value
@@ -228,18 +218,10 @@ const flatEffortOptions = computed<Array<{ value: string; name: string }>>(() =>
             @click="emit('model', choice.value)"
           >
             <span class="min-w-0 truncate">{{ choice.displayName }}</span>
-            <span class="flex shrink-0 items-center gap-1">
-              <span
-                v-if="choice.tags.length"
-                class="rounded bg-muted px-1 py-0.5 text-[9px] font-normal text-muted-foreground"
-              >
-                {{ choice.tags[0] }}
-              </span>
-              <Check
-                v-if="modelId === choice.value"
-                class="h-3.5 w-3.5 shrink-0 text-primary"
-              />
-            </span>
+            <Check
+              v-if="modelId === choice.value"
+              class="h-3.5 w-3.5 shrink-0 text-primary"
+            />
           </button>
         </div>
       </div>

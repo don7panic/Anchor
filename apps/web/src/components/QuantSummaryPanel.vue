@@ -201,44 +201,44 @@ function isBaseDcfCell(card: DcfCardData, rIdx: number, cIdx: number): boolean {
       v-for="dcf in dcfCards"
       :key="dcf.evidenceId"
       data-testid="quant-dcf-card"
-      class="rounded-2xl border border-border/70 bg-card p-4 shadow-[0_1px_2px_rgba(0,0,0,0.02)] sm:p-5"
+      class="mercury-surface p-5 sm:p-6"
     >
-      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border/50 pb-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border/50 pb-3">
         <div class="flex items-center gap-2">
           <Calculator class="h-4 w-4 text-primary" />
           <h3 class="text-sm font-semibold text-foreground">{{ dcf.title }}</h3>
-          <span class="rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+          <span class="rounded-full bg-accent px-2 py-0.5 text-[10px] font-medium text-accent-foreground">
             确定性量化计算
           </span>
         </div>
         <ReportReferences :ids="[dcf.evidenceId]" :sources="sources" @select="emit('selectCitation', $event)" />
       </div>
 
-      <dl class="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <div v-if="dcf.impliedSharePrice !== undefined" class="rounded-xl bg-muted/35 p-2.5">
+      <dl class="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div v-if="dcf.impliedSharePrice !== undefined" class="rounded-xl bg-muted/45 p-3">
           <dt class="text-[11px] text-muted-foreground">隐含每股价值</dt>
-          <dd class="mt-0.5 text-base font-bold text-foreground tabular-nums">
+          <dd class="mt-1 text-lg font-normal tracking-tight text-foreground tabular-nums">
             {{ formatNumber(dcf.impliedSharePrice) }}
           </dd>
         </div>
-        <div v-if="dcf.equityValue !== undefined" class="rounded-xl bg-muted/35 p-2.5">
+        <div v-if="dcf.equityValue !== undefined" class="rounded-xl bg-muted/45 p-3">
           <dt class="text-[11px] text-muted-foreground">隐含股权价值</dt>
-          <dd class="mt-0.5 text-sm font-semibold text-foreground tabular-nums">
+          <dd class="mt-1 text-sm font-semibold text-foreground tabular-nums">
             {{ formatCompact(dcf.equityValue) }}
           </dd>
         </div>
-        <div v-if="dcf.vsMarketCapPct !== undefined" class="rounded-xl bg-muted/35 p-2.5">
+        <div v-if="dcf.vsMarketCapPct !== undefined" class="rounded-xl bg-muted/45 p-3">
           <dt class="text-[11px] text-muted-foreground">相对当前市值</dt>
           <dd
-            class="mt-0.5 text-sm font-semibold tabular-nums"
+            class="mt-1 text-sm font-semibold tabular-nums"
             :class="dcf.vsMarketCapPct > 0 ? 'text-bull' : dcf.vsMarketCapPct < 0 ? 'text-bear' : ''"
           >
             {{ formatPercent(dcf.vsMarketCapPct) }}
           </dd>
         </div>
-        <div v-if="dcf.terminalSharePct !== undefined" class="rounded-xl bg-muted/35 p-2.5">
+        <div v-if="dcf.terminalSharePct !== undefined" class="rounded-xl bg-muted/45 p-3">
           <dt class="text-[11px] text-muted-foreground"><MetricTooltip label="终值占比" /></dt>
-          <dd class="mt-0.5 text-sm font-semibold text-foreground tabular-nums">
+          <dd class="mt-1 text-sm font-semibold text-foreground tabular-nums">
             {{ dcf.terminalSharePct.toFixed(1) }}%
           </dd>
         </div>
@@ -301,15 +301,15 @@ function isBaseDcfCell(card: DcfCardData, rIdx: number, cIdx: number): boolean {
       v-for="corr in corrCards"
       :key="corr.evidenceId"
       data-testid="quant-correlation-card"
-      class="rounded-2xl border border-border/70 bg-card p-4 shadow-[0_1px_2px_rgba(0,0,0,0.02)] sm:p-5"
+      class="mercury-surface p-5 sm:p-6"
     >
-      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border/50 pb-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border/50 pb-3">
         <div class="flex items-center gap-2">
           <Grid3x3 class="h-4 w-4 text-primary" />
           <h3 class="text-sm font-semibold text-foreground">
             <MetricTooltip label="相关系数" />矩阵
           </h3>
-          <span class="rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+          <span class="rounded-full bg-accent px-2 py-0.5 text-[10px] font-medium text-accent-foreground">
             确定性量化计算
           </span>
         </div>

@@ -66,11 +66,11 @@ const hiddenCount = computed(() => Math.max(0, props.items.length - visibleItems
         <li
           v-for="item in visibleItems"
           :key="item.symbol"
-          class="group relative flex items-center rounded-lg transition-colors hover:bg-muted/70"
+          class="group relative flex items-center rounded-xl transition-colors hover:bg-accent/45"
         >
           <button
             type="button"
-            class="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            class="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             :data-testid="(testIdPrefix ? testIdPrefix + '-' : '') + 'watchlist-symbol-' + item.symbol"
             :title="
               item.quote
@@ -85,21 +85,22 @@ const hiddenCount = computed(() => Math.max(0, props.items.length - visibleItems
                 {{ item.source === 'frozen' ? '冻结报价' : '市场报价' }} · {{ formatDateTime(item.quote.asOf, 'MM/DD') }}
               </span>
             </div>
-            <div v-if="item.quote" class="shrink-0 text-right tabular-nums transition-opacity group-hover:opacity-0 group-focus-within:opacity-0">
+            <div v-if="item.quote" class="shrink-0 text-right tabular-nums">
               <span class="block text-xs font-medium text-foreground">{{ formatPrice(item.quote.price, item.quote.currency) }}</span>
               <span
+                title="当日涨跌幅"
                 class="block text-[10px] font-medium"
                 :class="(item.quote.changePercent ?? 0) > 0 ? 'text-bull' : (item.quote.changePercent ?? 0) < 0 ? 'text-bear' : 'text-muted-foreground'"
               >
                 {{ formatPercent(item.quote.changePercent) }}
               </span>
             </div>
-            <span v-else class="shrink-0 text-[11px] text-muted-foreground transition-opacity group-hover:opacity-0 group-focus-within:opacity-0">
+            <span v-else class="shrink-0 text-[11px] text-muted-foreground">
               {{ item.loading ? '查询中…' : '暂无报价' }}
             </span>
           </button>
 
-          <div class="pointer-events-none absolute right-1.5 flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
+          <div class="flex max-w-0 shrink-0 items-center gap-0.5 overflow-hidden opacity-0 transition-all duration-150 group-hover:max-w-[56px] group-hover:pr-1 group-hover:opacity-100 group-focus-within:max-w-[56px] group-focus-within:pr-1 group-focus-within:opacity-100">
             <Button
               size="icon"
               variant="ghost"

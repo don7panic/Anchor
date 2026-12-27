@@ -29,3 +29,41 @@ export function selectPriceWindow(
   // Observation dates alone cannot establish complete exchange-calendar coverage.
   return { points: window, start, end, partial: true };
 }
+
+/**
+ * Format lightweight-charts X-axis tick labels by period and TickMarkType so
+ * adjacent ticks in 1M/3M never collapse into duplicate "YY/MM" strings.
+ * TickMarkType: 0 = Year, 1 = Month, 2 = DayOfMonth, 3 = Time, 4 = TimeWithSeconds.
+ */
+export function formatChartTickMark(
+  time: unknown,
+  _tickMarkType: number | undefined,
+  period: PricePeriod,
+): string {
+  let year: number | undefined;
+  let month: number | undefined;
+  let day: number | undefined;
+  if (typeof time === "string") {
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(time);
+    if (m) {
+      year = Number(m[1]);
+      month = Number(m[2]);
+      day = Number(m[3]);
+    }
+  } else if (time && typeof time === "object" && "year" in time && "month" in time) {
+    const t = time as { year: number; month: number; day?: number };
+    year = t.year;
+    month = t.month;
+    day = t.day;
+  }
+  if (year === undefined || month === undefined) return "";
+  const yy = String(year).slice(-2);
+  const mm = String(month).padStart(2, "0");
+  const dd = day !== undefined ? String(day).padStart(2, "0") : undefined;
+
+  if (period === "1M" || period === "3M") {
+    return dd !== undefined ? `${mm}/${dd}` : `${yy}/${mm}`;
+  }
+  // For 1Y: uniformly format all ticks (including the final tick) as YY/MM.
+  return `${yy}/${mm}`;
+}

@@ -34,7 +34,7 @@ const ROLE_META: Record<SpecialistRole, { tag: string; badgeClass: string }> = {
   },
   macro: {
     tag: "宏观策略",
-    badgeClass: "border-violet-500/30 bg-violet-500/10 text-violet-700 dark:text-violet-300",
+    badgeClass: "border-teal-500/30 bg-teal-500/10 text-teal-700 dark:text-teal-300",
   },
   quant: {
     tag: "量化技术",

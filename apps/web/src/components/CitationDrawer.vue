@@ -5,7 +5,7 @@ import Badge from "@/components/ui/Badge.vue";
 import Sheet from "@/components/ui/Sheet.vue";
 import { useBridgeClient } from "@/composables/useBridgeClient";
 import { sanitizeDisplayText, sanitizeUrl } from "@/utils/export-report";
-import { humanizePayloadField } from "@/utils/finance-glossary";
+import { humanizePayloadField, isHiddenPayloadKey } from "@/utils/finance-glossary";
 import { formatDateTime, formatNumber, isDateOnly, isFiniteNumber } from "@/utils/format";
 import { type CitationSource, type EvidenceRecord, citationsOf } from "@anchor/shared";
 import { ArrowLeft, CalendarClock, Database, ExternalLink, ShieldAlert } from "lucide-vue-next";
@@ -155,8 +155,84 @@ function handleSelectNestedCitation(source: CitationSource): void {
   nestedCitation.value = match ? { ...match, n: source.n } : source;
 }
 
+interface MacroPeriodRow {
+  date: string;
+  period: string;
+  value: string;
+  exact?: string;
+}
+
+function isMacroPeriodItem(item: unknown): item is Record<string, unknown> {
+  if (!item || typeof item !== "object" || Array.isArray(item)) {
+    return false;
+  }
+  const obj = item as Record<string, unknown>;
+  return (
+    typeof obj.observationAt === "string" ||
+    (typeof obj.date === "string" && ("value" in obj || typeof obj.period === "string"))
+  );
+}
+
+function macroDateOf(item: Record<string, unknown>): string {
+  if (typeof item.date === "string" && item.date.trim().length > 0) {
+    return item.date.trim();
+  }
+  if (typeof item.observationAt === "string" && item.observationAt.trim().length > 0) {
+    return item.observationAt.trim().slice(0, 10);
+  }
+  if (typeof item.period === "string" && item.period.trim().length > 0) {
+    return item.period.trim();
+  }
+  return "";
+}
+
+const macroPeriods = computed<MacroPeriodRow[]>(() => {
+  if (!activeCitation.value || activeCitation.value.kind === "agent_report") {
+    return [];
+  }
+  const rawObj =
+    "rawPayload" in activeCitation.value &&
+    activeCitation.value.rawPayload &&
+    typeof activeCitation.value.rawPayload === "object" &&
+    !Array.isArray(activeCitation.value.rawPayload)
+      ? (activeCitation.value.rawPayload as Record<string, unknown>)
+      : null;
+  const rawPeriods = rawObj?.periods;
+  if (
+    !Array.isArray(rawPeriods) ||
+    rawPeriods.length === 0 ||
+    !rawPeriods.every(isMacroPeriodItem)
+  ) {
+    return [];
+  }
+  const unit = typeof rawObj?.unit === "string" ? rawObj.unit.trim() : "";
+  const sorted = [...rawPeriods].sort((a, b) => macroDateOf(b).localeCompare(macroDateOf(a)));
+  return sorted.map((item) => {
+    const date = macroDateOf(item);
+    const period = typeof item.period === "string" ? item.period.trim() : date;
+    const rawVal = item.value;
+    const displayVal =
+      typeof rawVal === "number" && Number.isFinite(rawVal)
+        ? `${formatNumber(rawVal)}${unit === "%" ? "%" : ""}`
+        : "—";
+    return {
+      date: sanitizeDisplayText(date || period || "—"),
+      period: sanitizeDisplayText(period || date || "—"),
+      value: displayVal,
+      ...(typeof rawVal === "number" && Number.isFinite(rawVal) ? { exact: String(rawVal) } : {}),
+    };
+  });
+});
+
 const details = computed(() => {
   const rows: { key: string; label: string; value: string; exact?: string }[] = [];
+  const seenLabelValues = new Set<string>();
+  function pushRow(row: { key: string; label: string; value: string; exact?: string }): void {
+    const dedupKey = `${row.label}\u0000${row.value}`;
+    if (seenLabelValues.has(dedupKey)) return;
+    seenLabelValues.add(dedupKey);
+    rows.push(row);
+  }
   if (!activeCitation.value || activeCitation.value.kind === "agent_report") {
     return rows;
   }
@@ -167,14 +243,96 @@ const details = computed(() => {
       ? (activeCitation.value.rawPayload as Record<string, unknown>)
       : null;
   const currency = typeof rawObj?.currency === "string" ? rawObj.currency : undefined;
+  const unit = typeof rawObj?.unit === "string" ? rawObj.unit.trim() : "";
   function visit(value: unknown, key: string): void {
     if (rows.length >= 100) return;
+    if (key && isHiddenPayloadKey(key)) return;
     if (typeof value === "number" || typeof value === "string") {
       const formatted = humanizePayloadField(key, value, currency);
       if (!formatted.hidden) {
-        rows.push({ key, label: formatted.label, value: formatted.value });
+        pushRow({ key, label: formatted.label, value: formatted.value });
       }
     } else if (Array.isArray(value)) {
+      // Handle FRED / macro:series periods[] arrays with a clean summary instead of dozens of raw keys
+      if (
+        (key === "periods" || key.endsWith(".periods")) &&
+        value.length > 0 &&
+        value.every(isMacroPeriodItem)
+      ) {
+        const sortedAsc = [...value].sort((a, b) => macroDateOf(a).localeCompare(macroDateOf(b)));
+        const earliest = sortedAsc[0];
+        const latest =
+          [...sortedAsc]
+            .reverse()
+            .find((item) => typeof item.value === "number" && Number.isFinite(item.value)) ??
+          sortedAsc.at(-1);
+        const earliestDate = earliest ? macroDateOf(earliest) : "";
+        const latestDate = latest ? macroDateOf(latest) : "";
+        const latestVal =
+          latest && typeof latest.value === "number" && Number.isFinite(latest.value)
+            ? `${formatNumber(latest.value)}${unit === "%" ? "%" : ""}`
+            : "—";
+        pushRow({
+          key: `${key}.latestValue`,
+          label: "最新观测值",
+          value: latestVal,
+          ...(latest && typeof latest.value === "number" ? { exact: String(latest.value) } : {}),
+        });
+        if (latestDate) {
+          pushRow({
+            key: `${key}.latestDate`,
+            label: "最新观测日期",
+            value: sanitizeDisplayText(latestDate),
+          });
+        }
+        pushRow({
+          key: `${key}.range`,
+          label: "样本区间",
+          value:
+            earliestDate && latestDate
+              ? `共 ${value.length} 期，${sanitizeDisplayText(earliestDate)} ~ ${sanitizeDisplayText(latestDate)}`
+              : `共 ${value.length} 期`,
+        });
+        return;
+      }
+      // Handle string arrays like missingPeriods cleanly
+      if (
+        (key === "missingPeriods" || key.endsWith(".missingPeriods")) &&
+        value.every((item) => typeof item === "string")
+      ) {
+        if (value.length > 0) {
+          pushRow({
+            key,
+            label: "缺失期数",
+            value: `共 ${value.length} 期`,
+          });
+        }
+        return;
+      }
+      // Collapse date string arrays (e.g. dates, adjusted.dates, possibleGapDates) into a concise summary
+      if (value.length > 0 && value.every((item) => typeof item === "string" && isDateOnly(item))) {
+        const dates = value as string[];
+        const formattedKey = humanizePayloadField(key || "dates", "", currency);
+        if (!formattedKey.hidden) {
+          const leaf = key.split(".").at(-1) ?? key;
+          const isGapList =
+            leaf === "possibleGapDates" ||
+            leaf === "missingAdjustedDates" ||
+            leaf === "missingObservationDates" ||
+            leaf === "excludedDates";
+          const summaryValue = isGapList
+            ? `共 ${dates.length} 日（${dates.slice(0, 3).join("、")}${dates.length > 3 ? "…" : ""}）`
+            : dates.length === 1
+              ? (dates[0] ?? "")
+              : `共 ${dates.length} 个交易日（${dates[0]} ~ ${dates[dates.length - 1]}）`;
+          pushRow({
+            key: key || "dates",
+            label: formattedKey.label,
+            value: summaryValue,
+          });
+        }
+        return;
+      }
       // Handle structured financial indicator arrays (e.g., Longbridge financial_report indicators)
       if (
         value.length > 0 &&
@@ -194,6 +352,7 @@ const details = computed(() => {
             (typeof item.code === "string" && item.code.trim()) ||
             `财务指标 ${index + 1}`;
           const rawVal = item.indicator_value ?? item.value;
+          const itemUnit = typeof item.unit === "string" ? item.unit.trim() : "";
           const numVal =
             typeof rawVal === "number"
               ? rawVal
@@ -208,6 +367,9 @@ const details = computed(() => {
               : typeof rawVal === "string"
                 ? rawVal.trim()
                 : "—";
+          if (itemUnit && displayVal !== "—" && !displayVal.includes(itemUnit)) {
+            displayVal += ` ${sanitizeDisplayText(itemUnit)}`;
+          }
           const rawYoy = item.yoy;
           const numYoy =
             typeof rawYoy === "number"
@@ -219,7 +381,7 @@ const details = computed(() => {
             const pct = Math.abs(numYoy) <= 5 ? numYoy * 100 : numYoy;
             displayVal += `（同比 ${pct > 0 ? "+" : ""}${pct.toFixed(2)}%）`;
           }
-          rows.push({
+          pushRow({
             key: `${key}[${index}]`,
             label: sanitizeDisplayText(rawName),
             value: displayVal,
@@ -237,7 +399,7 @@ const details = computed(() => {
         const maxVal = Math.max(...nums);
         const formattedKey = humanizePayloadField(key || "series", "", currency);
         if (!formattedKey.hidden) {
-          rows.push({
+          pushRow({
             key: key || "series",
             label:
               formattedKey.label === "value" || !formattedKey.label
@@ -277,13 +439,13 @@ const details = computed(() => {
               !isDateOnly(line.latest.date)
             )
               continue;
-            rows.push({
+            pushRow({
               key: line.column,
               label: line.column,
               value: formatNumber(line.latest.value),
               exact: String(line.latest.value),
             });
-            rows.push({
+            pushRow({
               key: `${line.column} 观测日期`,
               label: `${line.column} 观测日期`,
               value: line.latest.date,
@@ -422,6 +584,26 @@ const kindLabel = computed(() => {
             </div>
           </dl>
           <p v-else class="mt-2 text-xs text-muted-foreground">此来源暂无可展示的结构化指标。</p>
+        </details>
+
+        <details
+          v-if="macroPeriods.length > 0"
+          data-testid="citation-macro-periods"
+          class="rounded-md border p-3 text-sm"
+        >
+          <summary class="cursor-pointer font-medium text-xs text-muted-foreground hover:text-foreground">
+            查看全部 {{ macroPeriods.length }} 期观测明细
+          </summary>
+          <dl class="mt-2 max-h-60 space-y-1 overflow-y-auto pr-1">
+            <div
+              v-for="(item, idx) in macroPeriods"
+              :key="`${item.date}-${idx}`"
+              class="flex items-center justify-between gap-2 border-b border-border/40 py-1 text-xs last:border-b-0"
+            >
+              <dt class="font-mono text-muted-foreground tabular-nums">{{ item.date }}</dt>
+              <dd class="font-mono font-medium tabular-nums" :title="item.exact">{{ item.value }}</dd>
+            </div>
+          </dl>
         </details>
       </template>
 

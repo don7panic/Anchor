@@ -390,7 +390,7 @@ defineExpose({
     role="listbox"
     aria-label="选择金融研究技能模板"
     tabindex="-1"
-    class="z-30 overflow-hidden rounded-xl border bg-popover text-popover-foreground shadow-lg"
+    class="z-50 overflow-hidden rounded-xl border border-border/80 bg-popover/95 text-popover-foreground shadow-[var(--shadow-mercury-popover)] backdrop-blur-md transition-mercury"
     @keydown="handleKeydown"
   >
     <div class="flex items-center justify-between border-b bg-muted/30 px-3 py-2 text-xs">
@@ -418,7 +418,7 @@ defineExpose({
       未找到匹配 <code class="rounded bg-muted px-1 py-0.5 font-mono">/{{ normalizedQuery }}</code> 的研究技能。
     </div>
 
-    <div v-else class="max-h-72 space-y-2 overflow-y-auto p-2">
+    <div v-else class="max-h-[min(300px,40vh)] space-y-2 overflow-y-auto p-2">
       <div
         v-for="section in groupedSections"
         :key="section.group"

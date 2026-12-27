@@ -9,7 +9,11 @@ import type {
   ClarificationQuestion,
 } from "@anchor/shared";
 import { CheckCircle2, HelpCircle, Loader2, Send } from "lucide-vue-next";
-import { computed, reactive, watch } from "vue";
+import { computed, nextTick, reactive, watch } from "vue";
+
+type ClarificationOption = ClarificationQuestion["options"][number];
+
+const CUSTOM_PLACEHOLDER_LABEL_RE = /其他|自定义|手动|other|custom/i;
 
 interface Props {
   clarification: TurnClarificationState;
@@ -28,6 +32,15 @@ const emit = defineEmits<{
 
 const selectedOptions = reactive<Record<string, string>>({});
 const customTexts = reactive<Record<string, string>>({});
+const customInputRefs = new Map<string, HTMLInputElement>();
+
+function setCustomInputRef(questionId: string, el: unknown): void {
+  if (el instanceof HTMLInputElement) {
+    customInputRefs.set(questionId, el);
+  } else {
+    customInputRefs.delete(questionId);
+  }
+}
 
 watch(
   () => props.clarification.set.turnId,
@@ -46,26 +59,49 @@ function selectOption(questionId: string, optionId: string): void {
     return;
   }
   selectedOptions[questionId] = optionId;
+  const question = props.clarification.set.questions.find((item) => item.id === questionId);
+  const opt = question?.options.find((item) => item.id === optionId);
+  if (question && requiresCustomText(question, opt)) {
+    void nextTick(() => {
+      customInputRefs.get(questionId)?.focus();
+    });
+  }
 }
 
 function updateCustomText(questionId: string, value: string): void {
   customTexts[questionId] = value;
 }
 
-function selectedOptionFor(question: ClarificationQuestion) {
+function selectedOptionFor(question: ClarificationQuestion): ClarificationOption | undefined {
   const optId = selectedOptions[question.id];
   if (!optId) return undefined;
   return question.options.find((opt) => opt.id === optId);
+}
+
+function requiresCustomText(
+  question: ClarificationQuestion,
+  opt: ClarificationOption | undefined,
+): boolean {
+  if (opt?.custom !== true) {
+    return false;
+  }
+  const hasNonCustomOption = question.options.some((item) => !item.custom);
+  return hasNonCustomOption && CUSTOM_PLACEHOLDER_LABEL_RE.test(opt.label);
 }
 
 function showCustomInput(question: ClarificationQuestion): boolean {
   return question.allowCustom === true || selectedOptionFor(question)?.custom === true;
 }
 
+function needsCustomTextHint(question: ClarificationQuestion): boolean {
+  const opt = selectedOptionFor(question);
+  return requiresCustomText(question, opt) && (customTexts[question.id] ?? "").trim().length === 0;
+}
+
 function isQuestionAnswered(question: ClarificationQuestion): boolean {
   const opt = selectedOptionFor(question);
   const trimmedCustom = (customTexts[question.id] ?? "").trim();
-  if (opt?.custom === true) {
+  if (requiresCustomText(question, opt)) {
     return trimmedCustom.length > 0;
   }
   if (opt !== undefined) {
@@ -193,6 +229,7 @@ function answerDisplayFor(question: ClarificationQuestion): string {
 
           <div v-if="showCustomInput(question)" class="pt-1">
             <input
+              :ref="(el) => setCustomInputRef(question.id, el)"
               type="text"
               :data-testid="`clarification-custom-input-${question.id}`"
               :value="customTexts[question.id] ?? ''"
@@ -202,6 +239,13 @@ function answerDisplayFor(question: ClarificationQuestion): string {
               class="h-8 w-full rounded-lg border border-border/80 bg-background px-3 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60"
               @input="updateCustomText(question.id, ($event.target as HTMLInputElement).value)"
             />
+            <p
+              v-if="needsCustomTextHint(question)"
+              :data-testid="`clarification-custom-hint-${question.id}`"
+              class="mt-1 text-[11px] text-amber-700 dark:text-amber-400"
+            >
+              请输入您的具体说明后即可提交
+            </p>
           </div>
         </div>
       </div>
@@ -236,7 +280,7 @@ function answerDisplayFor(question: ClarificationQuestion): string {
         class="space-y-2 text-xs"
       >
         <div class="flex items-center gap-1.5 font-medium text-foreground/90">
-          <CheckCircle2 class="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+          <CheckCircle2 class="h-3.5 w-3.5 shrink-0 text-primary" />
           <span>已补充澄清</span>
         </div>
         <ul class="space-y-1 pl-5 text-muted-foreground">

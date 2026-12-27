@@ -5,6 +5,7 @@ import {
   PRICE_PERIODS,
   type PricePeriod,
   type PricePoint,
+  formatChartTickMark,
   selectPriceWindow,
 } from "@/utils/price-history";
 import {
@@ -58,7 +59,7 @@ function changePeriod(period: PricePeriod) {
   emit("update:period", period);
 }
 const container = ref<HTMLDivElement | null>(null);
-const { isDark, redUp } = useAppearance();
+const { isDark } = useAppearance();
 const visible = computed(() => selectPriceWindow(props.points, selectedPeriod.value, props.asOf));
 const hovered = ref<PricePoint | null>(null);
 const display = computed(() => hovered.value ?? visible.value.points.at(-1));
@@ -81,34 +82,20 @@ const periodCoverage = computed(() => {
 let chart: IChartApi | undefined;
 let series: ISeriesApi<"Area"> | undefined;
 
-function semanticSeriesColors() {
-  const dark = isDark.value;
-  const pct = periodReturnPct.value;
-  if (pct !== null && pct !== 0) {
-    const isBull = pct > 0;
-    const isRed = isBull ? redUp.value : !redUp.value;
-    if (isRed) {
-      return dark
-        ? { line: "#f87171", top: "rgba(248, 113, 113, 0.24)", bottom: "rgba(248, 113, 113, 0.01)" }
-        : { line: "#dc2626", top: "rgba(220, 38, 38, 0.16)", bottom: "rgba(220, 38, 38, 0.01)" };
-    }
-    return dark
-      ? { line: "#34d399", top: "rgba(52, 211, 153, 0.24)", bottom: "rgba(52, 211, 153, 0.01)" }
-      : { line: "#059669", top: "rgba(5, 150, 105, 0.16)", bottom: "rgba(5, 150, 105, 0.01)" };
-  }
-  return dark
-    ? { line: "#31cfc1", top: "rgba(49, 207, 193, 0.22)", bottom: "rgba(49, 207, 193, 0.01)" }
-    : { line: "#11746d", top: "rgba(17, 116, 109, 0.14)", bottom: "rgba(17, 116, 109, 0.01)" };
+function mercurySeriesColors() {
+  return isDark.value
+    ? { line: "#36BFAD", top: "rgba(54, 191, 173, 0.22)", bottom: "rgba(54, 191, 173, 0.0)" }
+    : { line: "#17635D", top: "rgba(23, 99, 93, 0.18)", bottom: "rgba(23, 99, 93, 0.0)" };
 }
 
 function applyTheme() {
   const dark = isDark.value;
-  const border = dark ? "#232a35" : "#eef0f3";
-  const colors = semanticSeriesColors();
+  const border = dark ? "#262b33" : "#ece9e4";
+  const colors = mercurySeriesColors();
   chart?.applyOptions({
     layout: {
-      background: { type: ColorType.Solid, color: dark ? "#161b22" : "#ffffff" },
-      textColor: dark ? "#9ca3af" : "#64748b",
+      background: { type: ColorType.Solid, color: dark ? "#15181f" : "#ffffff" },
+      textColor: dark ? "#949eb0" : "#616875",
       attributionLogo: false,
     },
     grid: { vertLines: { color: "transparent" }, horzLines: { color: border } },
@@ -117,21 +104,13 @@ function applyTheme() {
       borderColor: border,
       rightOffset: 2,
       fixRightEdge: true,
-      tickMarkFormatter: (time: unknown) => {
-        if (typeof time === "string") return time.slice(2, 7).replace("-", "/");
-        if (time && typeof time === "object" && "year" in time && "month" in time) {
-          const t = time as { year: number; month: number; day?: number };
-          const yy = String(t.year).slice(-2);
-          const mm = String(t.month).padStart(2, "0");
-          return `${yy}/${mm}`;
-        }
-        return "";
-      },
+      tickMarkFormatter: (time: unknown, tickMarkType?: number) =>
+        formatChartTickMark(time, tickMarkType, selectedPeriod.value),
     },
     crosshair: {
       mode: CrosshairMode.Normal,
-      vertLine: { color: dark ? "#4b5563" : "#cbd5e1", style: 3 },
-      horzLine: { color: dark ? "#4b5563" : "#cbd5e1", style: 3 },
+      vertLine: { color: dark ? "#3b4352" : "#d1ccc3", style: 3 },
+      horzLine: { color: dark ? "#3b4352" : "#d1ccc3", style: 3 },
     },
   });
   series?.applyOptions({
@@ -196,7 +175,7 @@ onMounted(() => {
   updateData();
 });
 watch(visible, updateData);
-watch([isDark, redUp], applyTheme);
+watch(isDark, applyTheme);
 watch(
   () => props.currency,
   () =>
@@ -213,13 +192,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section data-testid="price-chart" class="min-w-0 bg-card" :class="compact ? '' : 'rounded-lg border p-4'">
+  <section data-testid="price-chart" class="min-w-0 bg-card" :class="compact ? '' : 'mercury-surface p-5'">
     <div class="flex items-center justify-between gap-2" :class="rail ? 'h-7' : ''">
       <div class="min-w-0">
         <template v-if="rail">
           <div class="flex items-baseline gap-1.5 whitespace-nowrap">
             <template v-if="hovered">
-              <span class="font-mono text-[11px] text-muted-foreground tabular-nums">{{ hovered.date.slice(5) }}</span>
+              <span class="font-mono text-[11px] text-muted-foreground tabular-nums">{{ hovered.date }}</span>
               <span class="font-mono text-xs font-semibold text-foreground tabular-nums" data-testid="price-chart-value">{{ formatDisplayPrice(hovered.close) }}</span>
             </template>
             <template v-else>
@@ -251,7 +230,7 @@ onBeforeUnmount(() => {
           </div>
         </template>
       </div>
-      <div role="group" aria-label="行情周期" class="flex shrink-0 gap-0.5 rounded-md bg-muted p-0.5">
+      <div role="group" aria-label="行情周期" class="flex shrink-0 gap-0.5 rounded-full bg-muted/80 p-0.5">
         <button
           v-for="item in PRICE_PERIODS"
           :key="item"
@@ -259,10 +238,10 @@ onBeforeUnmount(() => {
           :aria-pressed="selectedPeriod === item"
           :data-testid="'price-period-' + item"
           :title="item === '1Y' && !periodCoverage['1Y'] ? '当前冻结证据仅包含近 3 个月历史数据' : undefined"
-          class="rounded py-0.5 text-[11px] font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          class="rounded-full py-0.5 text-[11px] font-medium transition-all transition-mercury-fast focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           :class="[
-            rail || compact ? 'px-2' : 'px-3',
-            selectedPeriod === item ? 'bg-card text-primary shadow-sm' : 'text-muted-foreground',
+            rail || compact ? 'px-2.5' : 'px-3',
+            selectedPeriod === item ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground',
             item === '1Y' && !periodCoverage['1Y'] ? 'opacity-50' : '',
           ]"
           @click="changePeriod(item)"

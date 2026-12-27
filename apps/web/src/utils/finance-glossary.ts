@@ -212,20 +212,144 @@ const PAYLOAD_FIELD_LABELS: Record<string, string> = {
   shortName: "公司简称",
   longName: "公司全称",
   name: "名称",
+  title: "指标名称",
   price: "最新价",
+  currentPrice: "最新价",
   regularMarketPrice: "最新价",
+  regularMarketOpen: "当日开盘价",
+  regularMarketDayHigh: "当日最高价",
+  regularMarketDayLow: "当日最低价",
+  regularMarketPreviousClose: "前收盘价",
+  regularMarketVolume: "成交量",
+  regularMarketTime: "最新行情时间",
+  regularMarketChangePercent: "涨跌幅",
+  averageVolume: "日均成交量",
   changePercent: "涨跌幅",
   marketCap: "总市值",
   currency: "计价币种",
+  financialCurrency: "计价币种",
+  quoteCurrency: "报价币种",
+  "units.currency": "计价币种",
+  priceBasis: "价格口径",
   trailingPE: "市盈率 (TTM)",
   forwardPE: "远期市盈率",
+  pegRatio: "PEG 比率",
+  priceToBook: "市净率",
+  priceToSalesTrailing12Months: "市销率 (TTM)",
+  bookValue: "每股净资产",
+  enterpriseValue: "企业价值",
+  enterpriseToEbitda: "EV/EBITDA",
+  enterpriseToRevenue: "EV/营收",
+  beta: "贝塔系数",
+  profitMargins: "净利率",
+  operatingMargins: "营业利润率",
+  grossMargins: "毛利率",
+  ebitdaMargins: "EBITDA 利润率",
+  returnOnEquity: "净资产收益率 (ROE)",
+  returnOnAssets: "总资产收益率 (ROA)",
+  debtToEquity: "债务权益比",
+  currentRatio: "流动比率",
+  quickRatio: "速动比率",
+  revenueGrowth: "营收增速",
+  earningsGrowth: "盈利增速",
+  earningsQuarterlyGrowth: "季度盈利增速",
+  totalRevenue: "营业收入",
+  grossProfits: "毛利润",
+  revenuePerShare: "每股营收",
+  ebitda: "EBITDA",
+  freeCashflow: "自由现金流",
+  operatingCashflow: "经营现金流",
+  totalCash: "现金及等价物",
+  totalCashPerShare: "每股现金",
+  totalDebt: "总债务",
+  heldPercentInstitutions: "机构持股比例",
+  heldPercentInsiders: "内部人持股比例",
+  sharesOutstanding: "总股本",
+  floatShares: "流通股本",
+  shortRatio: "空头回补天数",
+  shortPercentOfFloat: "空头占流通股比例",
+  targetMeanPrice: "分析师目标均价",
+  targetHighPrice: "分析师目标最高价",
+  targetLowPrice: "分析师目标最低价",
+  targetMedianPrice: "分析师目标中位价",
+  numberOfAnalystOpinions: "覆盖分析师数",
+  recommendationKey: "综合评级",
+  recommendationMean: "评级均值",
+  dividendYield: "股息率",
+  dividendRate: "每股年股息",
+  payoutRatio: "派息率",
+  trailingEps: "每股收益 (TTM)",
+  forwardEps: "预期每股收益",
   fiftyTwoWeekLow: "52周最低价",
   fiftyTwoWeekHigh: "52周最高价",
+  fiftyDayAverage: "50日均线",
+  twoHundredDayAverage: "200日均线",
+  sector: "所属行业板块",
+  industry: "细分行业",
+  country: "国家/地区",
+  fullTimeEmployees: "全职员工数",
+  exchange: "交易所",
+  exchangeName: "交易所",
+  quoteType: "证券类型",
   asOf: "数据截止时间",
+  collectedAt: "采集时间",
+  quoteMarketTime: "报价时间",
   sourceUrl: "来源地址",
+  source: "数据源",
   from: "起始日期",
   to: "截止日期",
+  dates: "观测区间日期",
+  "adjusted.dates": "观测区间日期",
+  possibleGapDates: "可能缺失交易日",
+  missingAdjustedDates: "缺失复权日期",
+  missingObservationDates: "缺失观测日期",
+  excludedDates: "已排除日期",
+  interval: "采样周期",
+  status: "数据状态",
+  lastBarStatus: "最新K线状态",
+  marketDate: "行情日期",
+  observationCount: "观测样本数",
   observations: "样本交易日数",
+  seriesId: "序列代码",
+  frequency: "发布频率",
+  unit: "计量单位",
+  units: "计量单位",
+  observationAt: "观测日期",
+  releaseAt: "发布时间",
+  period: "统计期",
+  requested: "请求期数",
+  returned: "返回期数",
+  missingPeriods: "缺失期数",
+  report_date: "报告期",
+  fiscal_year: "财年",
+  period_type: "报告期类型",
+  statement_type: "报表类型",
+  indicator_name: "指标名称",
+  indicator_value: "指标数值",
+  yoy: "同比增速",
+  cik: "SEC CIK 编号",
+  entityName: "申报主体",
+  form: "申报表类型",
+  filed: "申报日期",
+  accession: "申报流水号",
+  periodEnd: "报告期末",
+  fiscalYear: "财年",
+  fiscalPeriod: "财期",
+  revenue: "营业收入",
+  grossProfit: "毛利润",
+  operatingIncome: "营业利润",
+  netIncome: "净利润",
+  epsDiluted: "稀释每股收益",
+  operatingCashFlow: "经营现金流",
+  capex: "资本开支",
+  freeCashFlow: "自由现金流",
+  totalAssets: "总资产",
+  totalLiabilities: "总负债",
+  stockholdersEquity: "股东权益",
+  cashAndEquivalents: "现金及等价物",
+  shortTermDebt: "短期债务",
+  longTermDebt: "长期债务",
+  netDebt: "净债务",
   total_return_pct: "区间总收益率",
   annualized_return_pct: "年化收益率",
   volatility_pct: "年化波动率",
@@ -249,55 +373,150 @@ const PAYLOAD_FIELD_LABELS: Record<string, string> = {
   message: "说明",
 };
 
+const COMPACT_MONETARY_KEYS = new Set([
+  "marketCap",
+  "enterpriseValue",
+  "enterprise_value",
+  "equity_value",
+  "totalRevenue",
+  "revenue",
+  "grossProfit",
+  "grossProfits",
+  "operatingIncome",
+  "netIncome",
+  "ebitda",
+  "operatingCashflow",
+  "operatingCashFlow",
+  "freeCashflow",
+  "freeCashFlow",
+  "capex",
+  "totalDebt",
+  "shortTermDebt",
+  "longTermDebt",
+  "netDebt",
+  "totalCash",
+  "cash",
+  "cashAndEquivalents",
+  "totalAssets",
+  "totalLiabilities",
+  "stockholdersEquity",
+]);
+
+const PRICE_KEYS = new Set([
+  "price",
+  "currentPrice",
+  "regularMarketPrice",
+  "regularMarketOpen",
+  "regularMarketDayHigh",
+  "regularMarketDayLow",
+  "regularMarketPreviousClose",
+  "fiftyTwoWeekLow",
+  "fiftyTwoWeekHigh",
+  "fiftyDayAverage",
+  "twoHundredDayAverage",
+  "implied_share_price",
+  "bookValue",
+  "targetMeanPrice",
+  "targetHighPrice",
+  "targetLowPrice",
+  "targetMedianPrice",
+  "trailingEps",
+  "forwardEps",
+  "epsDiluted",
+]);
+
+const FRACTION_PERCENT_KEYS = new Set([
+  "profitMargins",
+  "operatingMargins",
+  "grossMargins",
+  "ebitdaMargins",
+  "returnOnEquity",
+  "returnOnAssets",
+  "revenueGrowth",
+  "earningsGrowth",
+  "earningsQuarterlyGrowth",
+  "heldPercentInstitutions",
+  "heldPercentInsiders",
+  "shortPercentOfFloat",
+  "dividendYield",
+  "payoutRatio",
+]);
+
+const MULTIPLE_KEYS = new Set([
+  "trailingPE",
+  "forwardPE",
+  "enterpriseToEbitda",
+  "enterpriseToRevenue",
+  "priceToBook",
+  "priceToSalesTrailing12Months",
+  "pegRatio",
+]);
+
+const PRICE_BASIS_LABELS: Record<string, string> = {
+  provider_close: "原始收盘价",
+  split_dividend_adjusted: "复权收盘价",
+  unknown: "未知",
+};
+
 const HIDDEN_PAYLOAD_KEYS = new Set([
   "marketTimeKnown",
   "marketSymbolKnown",
   "riskPriceHistoryEvidenceId",
   "inputEvidenceIds",
+  "priceInputs",
+  "alignedPriceInputs",
+  "alignmentDroppedDates",
   "perYear",
+  "releaseTimeKnown",
 ]);
+
+export function isHiddenPayloadKey(rawKey: string): boolean {
+  const cleaned = rawKey.replace(/\[\d+\]/g, "").replace(/^modules\.[^.]+\./, "");
+  const parts = cleaned.split(".");
+  return (
+    HIDDEN_PAYLOAD_KEYS.has(rawKey) ||
+    HIDDEN_PAYLOAD_KEYS.has(cleaned) ||
+    parts.some((part) => HIDDEN_PAYLOAD_KEYS.has(part))
+  );
+}
 
 export function humanizePayloadField(
   rawKey: string,
   rawValue: string | number,
   currency?: string,
 ): { label: string; value: string; hidden: boolean } {
-  const leaf = rawKey.split(".").at(-1) ?? rawKey;
-  if (HIDDEN_PAYLOAD_KEYS.has(rawKey) || HIDDEN_PAYLOAD_KEYS.has(leaf)) {
+  const normalizedKey = rawKey.replace(/^modules\.[^.]+\./, "");
+  const leaf = normalizedKey.split(".").at(-1) ?? normalizedKey;
+  if (isHiddenPayloadKey(rawKey)) {
     return { label: rawKey, value: String(rawValue), hidden: true };
   }
-  const label = PAYLOAD_FIELD_LABELS[rawKey] ?? PAYLOAD_FIELD_LABELS[leaf] ?? rawKey;
+  const label =
+    PAYLOAD_FIELD_LABELS[normalizedKey] ??
+    PAYLOAD_FIELD_LABELS[rawKey] ??
+    PAYLOAD_FIELD_LABELS[leaf] ??
+    normalizedKey;
+  if (leaf === "priceBasis" && typeof rawValue === "string" && PRICE_BASIS_LABELS[rawValue]) {
+    return { label, value: PRICE_BASIS_LABELS[rawValue], hidden: false };
+  }
   if (typeof rawValue === "number" && isFiniteNumber(rawValue)) {
-    if (
-      [
-        "marketCap",
-        "enterprise_value",
-        "equity_value",
-        "revenue",
-        "netIncome",
-        "operatingCashFlow",
-        "capex",
-        "totalDebt",
-        "cash",
-      ].includes(leaf)
-    ) {
+    if (COMPACT_MONETARY_KEYS.has(leaf)) {
       return { label, value: formatCompact(rawValue, currency ?? ""), hidden: false };
     }
-    if (
-      [
-        "price",
-        "regularMarketPrice",
-        "fiftyTwoWeekLow",
-        "fiftyTwoWeekHigh",
-        "implied_share_price",
-      ].includes(leaf)
-    ) {
+    if (PRICE_KEYS.has(leaf)) {
       return { label, value: formatPrice(rawValue, currency), hidden: false };
     }
-    if (leaf === "changePercent" || leaf.endsWith("_pct") || rawKey.endsWith("_pct")) {
+    if (FRACTION_PERCENT_KEYS.has(leaf)) {
+      return { label, value: formatPercent(rawValue * 100, false), hidden: false };
+    }
+    if (
+      leaf === "changePercent" ||
+      leaf === "debtToEquity" ||
+      leaf.endsWith("_pct") ||
+      normalizedKey.endsWith("_pct")
+    ) {
       return { label, value: formatPercent(rawValue, leaf === "changePercent"), hidden: false };
     }
-    if (["trailingPE", "forwardPE"].includes(leaf)) {
+    if (MULTIPLE_KEYS.has(leaf)) {
       return { label, value: formatMultiple(rawValue), hidden: false };
     }
     return { label, value: formatNumber(rawValue), hidden: false };

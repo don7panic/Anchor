@@ -5,6 +5,7 @@ import Button from "@/components/ui/Button.vue";
 import type { WatchlistItem } from "@/composables/useWatchlist";
 import { sanitizeDisplayText } from "@/utils/export-report";
 import { formatDateTime } from "@/utils/format";
+import { stripLegacyPlainLanguageNote } from "@/utils/report-helpers";
 import type { ResearchSession, SessionStatus } from "@anchor/shared";
 import dayjs from "dayjs";
 import {
@@ -115,16 +116,16 @@ function testId(name: string): string | undefined {
 function statusDotClass(status: SessionStatus): string {
   switch (status) {
     case "COMPLETED":
-      return "bg-emerald-500";
+      return "bg-muted-foreground/45";
     case "RUNNING":
       return "animate-pulse bg-primary";
     case "AWAITING_CLARIFICATION":
-      return "bg-sky-500";
+      return "bg-amber-500";
     case "PAUSED_QUOTA":
     case "INTERRUPTED":
-      return "bg-amber-500";
+      return "bg-amber-500/80";
     case "FAILED":
-      return "bg-destructive";
+      return "bg-amber-700 dark:bg-amber-400";
     default:
       return "bg-muted-foreground/40";
   }
@@ -152,11 +153,11 @@ function statusShortLabel(status: SessionStatus): string {
 function envDotClass(tone: EnvStatusSummary["tone"]): string {
   switch (tone) {
     case "ok":
-      return "bg-emerald-500";
+      return "bg-primary";
     case "warn":
       return "bg-amber-500";
     default:
-      return "bg-destructive";
+      return "bg-amber-700 dark:bg-amber-400";
   }
 }
 </script>
@@ -194,7 +195,7 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
       <Button
         variant="outline"
         size="sm"
-        class="h-9 w-full justify-start gap-2 rounded-lg border-border/80 bg-card text-xs font-medium text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-colors hover:border-primary/40 hover:bg-muted/40"
+        class="h-9 w-full justify-start gap-2 rounded-xl border-border/75 bg-card text-xs font-medium text-foreground shadow-[var(--shadow-mercury-card)] transition-all transition-mercury-fast hover:border-primary/35 hover:bg-accent/40"
         :data-testid="testId('new-research-btn')"
         @click="emit('newResearch')"
       >
@@ -203,7 +204,7 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
       </Button>
       <Button
         variant="outline"
-        class="h-8 w-full justify-start gap-2 rounded-lg border-border/70 bg-background/80 text-xs text-muted-foreground hover:text-foreground"
+        class="h-8 w-full justify-start gap-2 rounded-xl border-border/65 bg-background/80 text-xs text-muted-foreground hover:border-border hover:text-foreground"
         :data-testid="testId('command-open')"
         @click="emit('openCommand')"
       >
@@ -213,7 +214,7 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
       </Button>
     </div>
 
-    <div class="sidebar-scroll min-h-0 flex-1 overflow-y-auto">
+    <div class="sidebar-scroll fade-mask-bottom min-h-0 flex-1 overflow-y-auto pb-6">
       <WatchlistPanel
         :items="watchlist"
         :test-id-prefix="testIdPrefix"
@@ -294,17 +295,17 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
             <div
               v-for="item in group.items"
               :key="item.id"
-              class="group relative flex items-center rounded-lg transition-colors"
+              class="group relative flex items-center rounded-xl transition-colors"
               :class="
                 activeSessionId === item.id
-                  ? 'bg-card text-foreground shadow-sm ring-1 ring-border/70'
+                  ? 'bg-accent/70 text-accent-foreground ring-1 ring-primary/15'
                   : 'text-foreground/80 hover:bg-muted/70 hover:text-foreground'
               "
             >
               <button
                 type="button"
                 :data-testid="testId(`session-item-${item.id}`)"
-                class="flex min-w-0 flex-1 items-start gap-2 rounded-lg px-2 py-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                class="flex min-w-0 flex-1 items-start gap-2 rounded-xl px-2.5 py-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 @click="confirmingDeleteId = null; emit('selectSession', item.id)"
               >
                 <span
@@ -317,10 +318,10 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
                       class="truncate text-xs font-medium leading-snug"
                       :class="activeSessionId === item.id ? 'text-primary' : ''"
                     >
-                      {{ sanitizeDisplayText(item.title) || item.id }}
+                      {{ stripLegacyPlainLanguageNote(sanitizeDisplayText(item.title)) || item.id }}
                     </span>
                     <Badge
-                      v-if="item.ticker"
+                      v-if="item.ticker && historyGrouping !== 'symbol'"
                       variant="secondary"
                       class="shrink-0 px-1 py-0 font-mono text-[9px] font-semibold"
                     >

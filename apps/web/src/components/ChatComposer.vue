@@ -6,7 +6,7 @@ import Button from "@/components/ui/Button.vue";
 import { Input } from "@/components/ui/input";
 import { matchSymbolAliases } from "@/utils/symbol-aliases";
 import type { ResearchMode, SkillSummary } from "@anchor/shared";
-import { ArrowUp, ChevronDown, Hash, ListChecks, Sparkles, Square, X } from "lucide-vue-next";
+import { ArrowUp, ChevronDown, Hash, Sparkles, Square, X } from "lucide-vue-next";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 export interface EngineOption {
@@ -21,6 +21,7 @@ export interface ChatComposerSubmitPayload {
   agentId: string;
   skillId: string | null;
   ticker?: string;
+  plainLanguage?: boolean;
 }
 
 interface Props {
@@ -28,6 +29,7 @@ interface Props {
   skillId?: string | null;
   mode?: ResearchMode;
   agentId?: string;
+  previewAgentId?: string | undefined;
   configLabel?: string | undefined;
   ticker?: string;
   skills?: readonly SkillSummary[];
@@ -41,6 +43,7 @@ interface Props {
   showTickerInput?: boolean;
   compact?: boolean;
   placeholder?: string;
+  mobilePlaceholder?: string;
   error?: string | null;
   popoverPlacement?: "top" | "bottom";
   submitLabel?: string;
@@ -76,6 +79,7 @@ const emit = defineEmits<{
   "update:skillId": [value: string | null];
   "update:mode": [value: ResearchMode];
   "update:agentId": [value: string];
+  "update:previewAgentId": [value: string];
   "update:ticker": [value: string];
   submit: [payload: ChatComposerSubmitPayload];
   cancel: [];
@@ -130,6 +134,11 @@ const popoverRef = ref<SlashPopoverExposed | null>(null);
 const settingsContainerRef = ref<HTMLElement | null>(null);
 const settingsOpen = ref(false);
 const isMultiline = ref(false);
+const isNarrowViewport = ref(false);
+let narrowMediaQuery: MediaQueryList | null = null;
+function handleViewportChange(event: MediaQueryListEvent): void {
+  isNarrowViewport.value = event.matches;
+}
 const MAX_TEXTAREA_HEIGHT_PX = 180;
 const SINGLE_LINE_HEIGHT_THRESHOLD_PX = 44;
 
@@ -182,11 +191,18 @@ function syncTextareaHeight(): void {
 
 onMounted(() => {
   syncTextareaHeight();
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    narrowMediaQuery = window.matchMedia("(max-width: 639px)");
+    isNarrowViewport.value = narrowMediaQuery.matches;
+    narrowMediaQuery.addEventListener?.("change", handleViewportChange);
+  }
   document.addEventListener("pointerdown", handleOutsidePointerDown);
   window.addEventListener("keydown", handleWindowKeydown);
 });
 
 onBeforeUnmount(() => {
+  narrowMediaQuery?.removeEventListener?.("change", handleViewportChange);
+  narrowMediaQuery = null;
   document.removeEventListener("pointerdown", handleOutsidePointerDown);
   window.removeEventListener("keydown", handleWindowKeydown);
 });
@@ -279,6 +295,9 @@ const effectivePlaceholder = computed(() => {
     }
     return `已选「${activeSkillSummary.value.name}」，请输入标的或补充研究要求`;
   }
+  if (props.compact && isNarrowViewport.value) {
+    return props.mobilePlaceholder ?? "继续追问，或输入 /";
+  }
   return props.placeholder;
 });
 
@@ -309,7 +328,19 @@ const activeEngineOption = computed(
   () => props.agentOptions.find((opt) => opt.id === props.agentId) ?? props.agentOptions[0] ?? null,
 );
 
+const effectivePreviewAgentId = computed(() => props.previewAgentId ?? props.agentId);
+
+watch(settingsOpen, (open) => {
+  if (!open && props.previewAgentId !== undefined && props.previewAgentId !== props.agentId) {
+    emit("update:previewAgentId", props.agentId);
+  }
+});
+
 function selectEngine(id: string): void {
+  if (props.previewAgentId !== undefined) {
+    emit("update:previewAgentId", id);
+    return;
+  }
   emit("update:agentId", id);
 }
 
@@ -379,11 +410,6 @@ function clearSelectedSkill(): void {
   textareaRef.value?.focus();
 }
 
-function clearPlanMode(): void {
-  emit("update:mode", "auto");
-  textareaRef.value?.focus();
-}
-
 function handleHiddenSkillChange(event: Event): void {
   const value = (event.target as HTMLSelectElement).value;
   emit("update:skillId", value.length > 0 ? value : null);
@@ -441,16 +467,13 @@ function handleSubmit(): void {
     }
   }
 
-  if (plainLanguageMode.value && !trimmedPrompt.includes("大白话")) {
-    trimmedPrompt = `${trimmedPrompt}\n\n（请用普通投资者能直接听懂的大白话总结核心结论和关键风险，遇到专业金融术语请用括号附一句话通俗解释，避免使用“净现金为负”等双重否定表述。）`;
-  }
-
   emit("submit", {
     prompt: trimmedPrompt,
     mode: props.mode,
     agentId: props.agentId,
     skillId: props.skillId ?? null,
     ...(trimmedTicker.length > 0 ? { ticker: trimmedTicker } : {}),
+    ...(plainLanguageMode.value ? { plainLanguage: true } : {}),
   });
 }
 
@@ -484,7 +507,7 @@ defineExpose({
 
     <form
       data-testid="new-research-form"
-      class="border border-border/55 bg-card shadow-[0_6px_28px_-6px_rgba(15,23,42,0.08),0_2px_6px_rgba(15,23,42,0.04)] transition-[border-radius,box-shadow,border-color] duration-200 focus-within:border-primary/40 focus-within:shadow-[0_8px_32px_-6px_rgba(17,116,109,0.14),0_2px_8px_rgba(15,23,42,0.05)] focus-within:ring-2 focus-within:ring-primary/10 dark:border-border/65 dark:shadow-[0_8px_32px_-8px_rgba(0,0,0,0.42)]"
+      class="border border-border/75 bg-card/95 shadow-[var(--shadow-mercury-card)] backdrop-blur-xl transition-[border-radius,box-shadow,border-color] duration-200 focus-within:border-primary/40 focus-within:shadow-[var(--shadow-mercury-card-hover)] focus-within:ring-4 focus-within:ring-primary/10"
       :class="isCompactPill ? 'min-h-[52px] rounded-full' : 'rounded-[24px]'"
       @submit.prevent="handleSubmit"
     >
@@ -529,7 +552,7 @@ defineExpose({
           class="max-h-[180px] resize-none overflow-y-auto border-0 bg-transparent text-[15px] text-foreground placeholder:text-muted-foreground focus:outline-none disabled:opacity-60"
           :class="
             isCompactPill
-              ? 'order-2 min-h-[36px] min-w-0 flex-1 px-1.5 py-1.5 leading-6'
+              ? 'order-2 h-9 min-h-[36px] min-w-0 flex-1 overflow-hidden whitespace-nowrap px-1.5 py-1.5 leading-6 placeholder:truncate'
               : compact
                 ? 'order-1 min-h-[32px] w-full px-4 pt-2.5 pb-1 leading-6'
                 : 'order-1 min-h-[48px] w-full px-4 pt-2.5 pb-1 leading-relaxed'
@@ -576,14 +599,14 @@ defineExpose({
               data-testid="mode-toggle-group"
               role="group"
               aria-label="研究执行模式"
-              class="inline-flex shrink-0 items-center rounded-full border border-border/60 bg-muted/40 p-0.5 text-[11px]"
+              class="inline-flex shrink-0 items-center rounded-full bg-muted/75 p-0.5 text-[11px]"
             >
               <button
                 type="button"
                 data-testid="mode-toggle-auto"
                 title="直接研究：自动采集数据并生成完整报告"
                 :aria-pressed="mode === 'auto'"
-                class="rounded-full px-2 py-0.5 font-medium transition-all"
+                class="rounded-full px-2.5 py-0.5 font-medium transition-all transition-mercury-fast"
                 :class="
                   mode === 'auto'
                     ? 'bg-card text-foreground shadow-sm'
@@ -598,7 +621,7 @@ defineExpose({
                 data-testid="mode-toggle-plan"
                 title="先出计划：先生成研究框架，确认后再执行"
                 :aria-pressed="mode === 'plan'"
-                class="rounded-full px-2 py-0.5 font-medium transition-all"
+                class="rounded-full px-2.5 py-0.5 font-medium transition-all transition-mercury-fast"
                 :class="
                   mode === 'plan'
                     ? 'bg-card text-foreground shadow-sm'
@@ -625,25 +648,6 @@ defineExpose({
                 aria-label="移除研究技能"
                 class="ml-0.5 rounded-full p-0.5 text-muted-foreground transition-colors hover:bg-primary/15 hover:text-foreground"
                 @click="clearSelectedSkill"
-              >
-                <X class="h-3 w-3" />
-              </button>
-            </Badge>
-
-            <Badge
-              v-if="!isCompactPill && mode === 'plan'"
-              variant="secondary"
-              data-testid="active-plan-mode-chip"
-              class="h-7 shrink-0 gap-1 rounded-full border border-primary/25 bg-primary/10 px-2.5 py-0 text-xs font-medium text-primary"
-            >
-              <ListChecks class="h-3 w-3 shrink-0" />
-              <span>先出计划</span>
-              <button
-                type="button"
-                data-testid="clear-plan-mode-btn"
-                aria-label="切回直接研究"
-                class="ml-0.5 rounded-full p-0.5 text-primary transition-colors hover:bg-primary/15 hover:text-foreground"
-                @click="clearPlanMode"
               >
                 <X class="h-3 w-3" />
               </button>
@@ -690,7 +694,7 @@ defineExpose({
                 data-testid="ticker-autocomplete-list"
                 role="listbox"
                 aria-label="标的联想建议"
-                class="absolute left-0 top-full z-50 mt-1.5 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-border/80 bg-popover p-1.5 shadow-xl"
+                class="absolute bottom-full left-0 z-50 mb-1.5 max-h-[min(260px,38vh)] w-56 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-xl border border-border/80 bg-popover/95 p-1.5 shadow-[var(--shadow-mercury-popover)] backdrop-blur-md transition-mercury sm:w-64"
               >
                 <button
                   v-for="item in tickerSuggestions"
@@ -739,12 +743,12 @@ defineExpose({
                     ? 'animate-pulse bg-primary'
                     : activeEngineOption?.available === false
                       ? 'bg-amber-500'
-                      : 'bg-emerald-500'
+                      : 'bg-primary'
                 "
               />
               <span
                 class="min-w-0 truncate"
-                :class="isCompactPill ? 'max-w-[78px] sm:max-w-[130px] md:max-w-[160px]' : 'max-w-[115px] sm:max-w-[145px]'"
+                :class="isCompactPill ? 'max-w-[110px] sm:max-w-[175px] md:max-w-[210px]' : 'max-w-[160px] sm:max-w-[220px]'"
               >{{ displayConfigSummary }}</span>
               <ChevronDown
                 class="h-3.5 w-3.5 shrink-0 opacity-70 transition-transform"
@@ -754,7 +758,7 @@ defineExpose({
 
             <div
               v-show="settingsOpen"
-              class="absolute right-0 z-50 max-h-[min(420px,62vh)] w-[min(332px,calc(100vw-2rem))] space-y-3 overflow-y-auto rounded-2xl border border-border bg-popover p-3.5 text-popover-foreground shadow-[0_16px_48px_-12px_rgba(15,23,42,0.22),0_2px_6px_rgba(15,23,42,0.06)]"
+              class="absolute right-0 z-50 max-h-[min(420px,62vh)] w-[min(332px,calc(100vw-2rem))] space-y-3 overflow-y-auto rounded-2xl border border-border bg-popover/95 p-3.5 text-popover-foreground shadow-[var(--shadow-mercury-popover)] backdrop-blur-md transition-mercury"
               :class="popoverPlacement === 'bottom' ? 'top-full mt-2' : 'bottom-full mb-2'"
             >
               <div v-if="isCompactPill" class="space-y-1.5">
@@ -829,10 +833,11 @@ defineExpose({
                     :key="opt.id"
                     type="button"
                     role="option"
-                    :aria-selected="opt.id === agentId"
+                    :aria-selected="opt.id === effectivePreviewAgentId"
+                    :data-testid="'engine-tab-' + opt.id"
                     class="flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs transition-all"
                     :class="
-                      opt.id === agentId
+                      opt.id === effectivePreviewAgentId
                         ? 'bg-card font-medium text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.05)] ring-1 ring-border/70'
                         : 'text-muted-foreground hover:text-foreground'
                     "
@@ -841,9 +846,15 @@ defineExpose({
                   >
                     <span
                       class="h-1.5 w-1.5 shrink-0 rounded-full"
-                      :class="opt.available ? 'bg-emerald-500' : 'bg-amber-500'"
+                      :class="opt.available ? 'bg-primary' : 'bg-amber-500'"
                     />
                     <span class="truncate">{{ formatEngineShortName(opt) }}</span>
+                    <span
+                      v-if="previewAgentId !== undefined && opt.id === agentId && previewAgentId !== agentId"
+                      class="shrink-0 rounded bg-primary/10 px-1 py-0 text-[9px] font-medium text-primary"
+                    >
+                      当前
+                    </span>
                   </button>
                 </div>
               </div>

@@ -270,7 +270,10 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
     await nextTick();
     await wrapper.find('[data-testid="mode-toggle-plan"]').trigger("click");
     await nextTick();
-    expect(wrapper.find('[data-testid="active-plan-mode-chip"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="active-plan-mode-chip"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="mode-toggle-plan"]').attributes("aria-pressed")).toBe(
+      "true",
+    );
     await wrapper
       .find('[data-testid="research-agent-select"]')
       .trigger("keydown", { key: "ArrowDown" });
@@ -1710,17 +1713,17 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
     await settingsBtn.trigger("click");
     await nextTick();
     expect(settingsBtn.attributes("aria-expanded")).toBe("false");
-    const planChip = toolbarLeft().find('[data-testid="active-plan-mode-chip"]');
-    expect(planChip.exists()).toBe(true);
-    expect(planChip.text()).toContain("先出计划");
-    expect(planChip.classes()).toContain("h-7");
+    expect(toolbarLeft().find('[data-testid="active-plan-mode-chip"]').exists()).toBe(false);
+    expect(toolbarLeft().find('[data-testid="mode-toggle-plan"]').attributes("aria-pressed")).toBe(
+      "true",
+    );
     expect(toolbarLeft().find('[data-testid="skill-slash-trigger"]').exists()).toBe(true);
     expect(form.classes()).toContain("rounded-[24px]");
     expect(form.classes()).not.toContain("rounded-full");
     expect(textarea.classes()).toContain("min-h-[32px]");
 
-    // Clicking active-plan-mode-chip close button returns to auto and compact pill
-    await wrapper.find('[data-testid="clear-plan-mode-btn"]').trigger("click");
+    // Clicking mode-toggle-auto returns to auto and compact pill
+    await toolbarLeft().find('[data-testid="mode-toggle-auto"]').trigger("click");
     await nextTick();
     expect(wrapper.props("mode")).toBe("auto");
     expect(wrapper.find('[data-testid="active-plan-mode-chip"]').exists()).toBe(false);

@@ -60,21 +60,21 @@ const tabs: TabItem[] = [
           <template #output>
             <pre
               data-testid="raw-trace-text"
-              class="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg border bg-background p-3 font-mono text-xs text-foreground"
+              class="max-h-[420px] overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/60 bg-background p-3.5 font-mono text-xs leading-relaxed text-foreground"
             >{{ rawTrace || "暂无原始输出文本。" }}</pre>
           </template>
 
           <template #thought>
             <pre
               data-testid="raw-thought-text"
-              class="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg border bg-background p-3 font-mono text-xs text-muted-foreground"
+              class="max-h-[420px] overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/60 bg-background p-3.5 font-mono text-xs leading-relaxed text-muted-foreground"
             >{{ thoughtTrace || "暂无推理过程输出。" }}</pre>
           </template>
 
           <template #events>
             <div
               data-testid="raw-trace-events"
-              class="max-h-72 space-y-1.5 overflow-auto rounded-lg border bg-background p-2.5 text-xs"
+              class="max-h-[420px] space-y-1.5 overflow-auto rounded-lg border border-border/60 bg-background p-3 text-xs"
             >
               <p v-if="events.length === 0" class="text-muted-foreground">
                 暂无结构化事件记录。
@@ -82,13 +82,14 @@ const tabs: TabItem[] = [
               <div
                 v-for="ev in events"
                 :key="ev.seq"
-                class="space-y-1 rounded bg-muted/40 px-2 py-1 font-mono"
+                class="space-y-1 rounded-md border border-border/40 bg-muted/30 px-2.5 py-1.5 font-mono"
               >
-                <div class="flex flex-wrap justify-between gap-2">
-                  <span>#{{ ev.seq }} · {{ ev.type }}</span>
-                  <span class="text-[10px] text-muted-foreground">{{ ev.timestamp }}</span>
+                <div class="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3">
+                  <span class="shrink-0 text-[11px] text-muted-foreground tabular-nums">#{{ ev.seq }}</span>
+                  <span class="min-w-0 truncate font-medium text-foreground">{{ ev.type }}</span>
+                  <span class="shrink-0 whitespace-nowrap text-[10px] text-muted-foreground tabular-nums">{{ ev.timestamp }}</span>
                 </div>
-                <pre v-if="ev.type !== 'agent.delta' && ev.type !== 'run.completed' && ev.type !== 'evidence.recorded'" class="whitespace-pre-wrap break-all text-[11px]">{{ JSON.stringify(ev, null, 2) }}</pre>
+                <pre v-if="ev.type !== 'agent.delta' && ev.type !== 'run.completed' && ev.type !== 'evidence.recorded'" class="overflow-x-auto whitespace-pre-wrap break-words text-[11px] leading-relaxed text-foreground/85">{{ JSON.stringify(ev, null, 2) }}</pre>
               </div>
             </div>
           </template>

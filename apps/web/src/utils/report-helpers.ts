@@ -5,6 +5,38 @@ export interface ReportHeadingItem {
 }
 
 const EVIDENCE_BRACKET_RE = /\[(?:\s*ev_[0-9a-f]{8}\s*[,;]?)+\]/gi;
+const EVIDENCE_ANGLE_RE = /<\s*ev_[0-9a-f]{8}\s*>/gi;
+const CJK_PUNCT_SPACE_RE = /[ \t]+([。，；：！？、])/g;
+
+const LEGACY_PLAIN_LANGUAGE_RE =
+  /\s*[（(][^()（）]*大白话[^()（）]*(?:通俗解释|双重否定|普通投资者)[^()（）]*[)）]\s*/g;
+
+export function hasLegacyPlainLanguageNote(text: string): boolean {
+  LEGACY_PLAIN_LANGUAGE_RE.lastIndex = 0;
+  return LEGACY_PLAIN_LANGUAGE_RE.test(text);
+}
+
+export function stripLegacyPlainLanguageNote(text: string): string {
+  return text
+    .replace(LEGACY_PLAIN_LANGUAGE_RE, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function cleanInlineMarkdown(text: string): string {
+  return text
+    .replace(EVIDENCE_BRACKET_RE, "")
+    .replace(EVIDENCE_ANGLE_RE, "")
+    .replace(/\*\*(.*?)\*\*/g, "$1")
+    .replace(/__(.*?)__/g, "$1")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/\*\*/g, "")
+    .replace(/__/g, "")
+    .replace(/[*~]/g, "")
+    .replace(CJK_PUNCT_SPACE_RE, "$1")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
+}
 
 export function extractMarkdownHeadings(markdown: string): ReportHeadingItem[] {
   const headings: ReportHeadingItem[] = [];
@@ -19,10 +51,7 @@ export function extractMarkdownHeadings(markdown: string): ReportHeadingItem[] {
     const match = /^(#{1,3})\s+(.+)$/.exec(line);
     if (!match) continue;
     const level = (match[1]?.length ?? 2) as 1 | 2 | 3;
-    const cleanText = (match[2] ?? "")
-      .replace(EVIDENCE_BRACKET_RE, "")
-      .replace(/[*_`~]/g, "")
-      .trim();
+    const cleanText = cleanInlineMarkdown(match[2] ?? "");
     if (!cleanText) continue;
     headings.push({
       id: `heading-${headings.length}`,
@@ -40,7 +69,7 @@ export interface QuickReportSummary {
 
 /** Extract concise factual takeaways from the opening section of a non-structured Markdown report. */
 export function extractQuickSummary(markdown: string): QuickReportSummary | null {
-  const cleaned = markdown.replace(EVIDENCE_BRACKET_RE, "").trim();
+  const cleaned = markdown.replace(EVIDENCE_BRACKET_RE, "").replace(EVIDENCE_ANGLE_RE, "").trim();
   if (!cleaned) return null;
   const lines = cleaned.split(/\r?\n/);
   const bullets: string[] = [];
@@ -60,13 +89,13 @@ export function extractQuickSummary(markdown: string): QuickReportSummary | null
     }
     const bulletMatch = /^(?:[-*•]|\d+[.、])\s+(.+)$/.exec(line);
     if (bulletMatch?.[1]) {
-      const text = bulletMatch[1].replace(/\*\*/g, "").trim();
+      const text = cleanInlineMarkdown(bulletMatch[1]);
       if (text.length >= 8) bullets.push(text);
       if (bullets.length >= 3) break;
       continue;
     }
     if (!headline && line.length >= 16) {
-      headline = line.replace(/\*\*/g, "").trim();
+      headline = cleanInlineMarkdown(line);
     }
   }
 

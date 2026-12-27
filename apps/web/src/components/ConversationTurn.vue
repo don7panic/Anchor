@@ -16,6 +16,7 @@ import {
 import { turnProgress } from "@/utils/adapters/research-progress";
 import { sanitizeDisplayText } from "@/utils/export-report";
 import { modelConfigLabel } from "@/utils/model-label";
+import { hasLegacyPlainLanguageNote, stripLegacyPlainLanguageNote } from "@/utils/report-helpers";
 import {
   type CitationSource,
   type ClarificationAnswerRequest,
@@ -75,7 +76,12 @@ const emit = defineEmits<{
 const progress = computed(() => turnProgress(props.turn, props.events, props.sessionTurns));
 const turnEvidenceCount = computed(() => progress.value.newEvidence.length);
 
-const safePrompt = computed(() => sanitizeDisplayText(props.turn.prompt));
+const isPlainLanguage = computed(
+  () => props.turn.plainLanguage === true || hasLegacyPlainLanguageNote(props.turn.prompt),
+);
+const safePrompt = computed(() =>
+  stripLegacyPlainLanguageNote(sanitizeDisplayText(props.turn.prompt)),
+);
 
 const isCollapsedFailedHistory = computed(
   () =>
@@ -238,6 +244,14 @@ function handleSpecialistViewEvidence(
         </span>
 
         <span
+          v-if="isPlainLanguage"
+          data-testid="turn-plain-language-badge"
+          class="inline-flex items-center rounded-full border border-primary/25 bg-primary/[0.08] px-1.5 py-0 text-[10px] font-medium text-primary"
+        >
+          大白话
+        </span>
+
+        <span
           v-if="turn.skillId"
           data-testid="turn-skill-chip"
           class="inline-flex items-center gap-0.5 font-mono text-[11px] text-muted-foreground"
@@ -288,6 +302,7 @@ function handleSpecialistViewEvidence(
         :bundle="turn.report"
         :prompt="turn.prompt"
         :plan="turn.mode === 'plan'"
+        :plain-language="isPlainLanguage"
         :ticker="ticker"
         :portfolio="turn.skillId === 'portfolio-review'"
         :specialists="progress.specialists"

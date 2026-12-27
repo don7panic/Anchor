@@ -43,7 +43,11 @@ import { turnProgress } from "@/utils/adapters/research-progress";
 import { researchReportView } from "@/utils/adapters/research-report";
 import { sanitizeDisplayText } from "@/utils/export-report";
 import { modelConfigLabel } from "@/utils/model-label";
-import { buildSuggestedFollowups, extractMarkdownHeadings } from "@/utils/report-helpers";
+import {
+  buildSuggestedFollowups,
+  extractMarkdownHeadings,
+  stripLegacyPlainLanguageNote,
+} from "@/utils/report-helpers";
 import {
   DEFAULT_RESEARCH_PREFERENCE,
   type ModelCatalog,
@@ -63,6 +67,7 @@ import type {
   UpdateDatasourcesRequest,
 } from "@anchor/shared";
 import {
+  Anchor,
   ArrowRightLeft,
   Compass,
   Menu,
@@ -70,6 +75,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Settings,
   ShieldAlert,
   Square,
   Star,
@@ -231,6 +237,10 @@ const conversationScrollRef = ref<HTMLElement | null>(null);
 const researchPrompt = ref("");
 const researchTicker = ref("");
 const selectedAgentId = ref("codex");
+const previewAgentId = ref("codex");
+watch(selectedAgentId, (next) => {
+  previewAgentId.value = next;
+});
 const agentModels = reactive<Record<"codex" | "agy", AgentModelState>>({
   codex: {
     catalog: null,
@@ -249,6 +259,20 @@ const agentModels = reactive<Record<"codex" | "agy", AgentModelState>>({
 });
 const activeAgentKey = computed<"codex" | "agy">(() =>
   selectedAgentId.value === "agy" ? "agy" : "codex",
+);
+const previewAgentKey = computed<"codex" | "agy">(() =>
+  previewAgentId.value === "agy" ? "agy" : "codex",
+);
+watch(previewAgentKey, (next) => {
+  if (supportsCatalog(next) && agentModels[next].catalog === null && !agentModels[next].busy) {
+    void refreshCatalogFor(next);
+  }
+});
+const hasPreviewCatalog = computed(
+  () =>
+    supportsCatalog(previewAgentKey.value) ||
+    agentModels[previewAgentKey.value].catalog !== null ||
+    agentModels[previewAgentKey.value].busy,
 );
 const modelId = computed<string | undefined>({
   get: () => agentModels[activeAgentKey.value].modelId,
@@ -448,6 +472,14 @@ function handleSelectAgentModel(agentId: "codex" | "agy", nextModel: string): vo
 function handleSelectAgentEffort(agentId: "codex" | "agy", nextEffort: string): void {
   agentModels[agentId].effortId = nextEffort;
   agentModels[agentId].error = "";
+}
+function handleCommitComposerModel(agentId: "codex" | "agy", nextModel: string): void {
+  selectedAgentId.value = agentId;
+  handleSelectAgentModel(agentId, nextModel);
+}
+function handleCommitComposerEffort(agentId: "codex" | "agy", nextEffort: string): void {
+  selectedAgentId.value = agentId;
+  handleSelectAgentEffort(agentId, nextEffort);
 }
 function currentSelection(): ModelSelection {
   if (requiresCatalog.value) return { modelId: modelId.value, effortId: effortId.value };
@@ -1294,6 +1326,7 @@ async function handleCreateSession(payload: ChatComposerSubmitPayload): Promise<
     mode: payload.mode,
     ...(payload.skillId ? { skillId: payload.skillId } : {}),
     ...(payload.ticker ? { ticker: payload.ticker } : {}),
+    ...(payload.plainLanguage ? { plainLanguage: true } : {}),
   };
 
   submittingSession.value = true;
@@ -1337,6 +1370,7 @@ async function handleCreateTurn(payload: ChatComposerSubmitPayload): Promise<voi
     agentId: payload.agentId,
     ...currentSelection(),
     ...(payload.skillId ? { skillId: payload.skillId } : {}),
+    ...(payload.plainLanguage ? { plainLanguage: true } : {}),
   };
 
   submittingTurn.value = true;
@@ -1704,7 +1738,7 @@ onUnmounted(() => {
   >
     <header
       data-testid="mobile-header"
-      class="flex h-14 shrink-0 items-center justify-between border-b border-border/60 bg-background px-4 md:hidden print:hidden"
+      class="mercury-glass flex h-14 shrink-0 items-center justify-between border-b px-4 md:hidden print:hidden"
     >
       <div class="flex items-center gap-2">
         <Button
@@ -1734,24 +1768,73 @@ onUnmounted(() => {
 
     <aside
       data-testid="sidebar"
-      class="hidden shrink-0 border-r border-border/60 bg-muted/35 md:flex md:flex-col print:hidden"
+      class="hidden shrink-0 border-r border-border/60 bg-muted/35 transition-[width] transition-mercury md:flex md:flex-col print:hidden"
       :class="sidebarCollapsed ? 'w-14' : 'w-64'"
     >
       <div
         v-if="sidebarCollapsed"
-        class="flex h-14 shrink-0 items-center justify-center border-b border-border/60"
+        data-testid="sidebar-icon-rail"
+        class="flex min-h-0 flex-1 flex-col items-center"
       >
-        <Button
-          variant="ghost"
-          size="icon"
-          class="h-8 w-8 text-muted-foreground hover:text-foreground"
-          data-testid="sidebar-collapse"
-          aria-label="展开导航"
-          title="展开导航"
-          @click="sidebarCollapsed = false"
-        >
-          <PanelLeftOpen class="h-4 w-4" />
-        </Button>
+        <div class="flex h-14 w-full shrink-0 items-center justify-center border-b border-border/60">
+          <button
+            type="button"
+            class="flex h-7 w-7 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-sm transition-transform hover:scale-[1.03]"
+            aria-label="展开 Anchor 导航"
+            title="展开导航"
+            @click="sidebarCollapsed = false"
+          >
+            <Anchor class="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        <div class="flex flex-col items-center gap-1.5 py-2.5">
+          <Button
+            variant="ghost"
+            size="icon"
+            class="h-8 w-8 text-muted-foreground hover:text-foreground"
+            data-testid="sidebar-collapse"
+            aria-label="展开导航"
+            title="展开导航"
+            @click="sidebarCollapsed = false"
+          >
+            <PanelLeftOpen class="h-4 w-4" />
+          </Button>
+          <Button
+            size="icon"
+            variant="ghost"
+            class="h-8 w-8 text-muted-foreground hover:text-foreground"
+            aria-label="新建研究"
+            title="新建研究"
+            @click="goHome"
+          >
+            <Plus class="h-4 w-4" />
+          </Button>
+          <Button
+            size="icon"
+            variant="ghost"
+            class="h-8 w-8 text-muted-foreground hover:text-foreground"
+            aria-label="搜索研究"
+            title="搜索研究 (⌘K)"
+            @click="openCommand()"
+          >
+            <Search class="h-4 w-4" />
+          </Button>
+        </div>
+
+        <div class="mt-auto flex w-full shrink-0 flex-col items-center border-t border-border/40 py-2.5">
+          <Button
+            size="icon"
+            variant="ghost"
+            data-testid="collapsed-settings-btn"
+            class="h-8 w-8 text-muted-foreground hover:text-foreground"
+            aria-label="工作台设置"
+            title="工作台设置"
+            @click="openOnboardingFromSidebar"
+          >
+            <Settings class="h-4 w-4" />
+          </Button>
+        </div>
       </div>
       <SidebarNav
         v-if="!sidebarCollapsed"
@@ -1778,8 +1861,6 @@ onUnmounted(() => {
         @open-onboarding="openOnboardingFromSidebar"
         @open-datasource-settings="openSettingsFromSidebar"
       />
-      <Button v-if="sidebarCollapsed" size="icon" variant="ghost" class="mx-auto mt-3" aria-label="新建研究" title="新建研究" @click="goHome"><Plus class="h-4 w-4" /></Button>
-      <Button v-if="sidebarCollapsed" size="icon" variant="ghost" class="mx-auto mt-1" aria-label="搜索研究" title="搜索研究 (⌘K)" @click="openCommand()"><Search class="h-4 w-4" /></Button>
     </aside>
 
     <Sheet
@@ -1821,15 +1902,17 @@ onUnmounted(() => {
       <div
         v-if="!bridge.activeSession.value"
         data-testid="research-home"
-        class="flex-1 overflow-y-auto px-4 py-5 sm:px-8 lg:px-10"
+        class="flex-1 overflow-y-auto px-4 py-6 sm:px-8 lg:px-10"
       >
-        <div class="mx-auto flex min-h-full max-w-3xl flex-col justify-center space-y-5 py-2">
-          <div class="space-y-2.5 text-center sm:text-left">
-            <p class="text-[11px] font-semibold uppercase tracking-[0.18em] text-primary">ANCHOR · FINANCE RESEARCH</p>
-            <h1 class="editorial-heading text-3xl font-medium tracking-tight text-foreground sm:text-4xl lg:text-[42px] lg:leading-[1.12]">
-              深度投研，有据可查
+        <div class="mercury-enter mx-auto flex min-h-full max-w-3xl flex-col justify-center space-y-6 py-4">
+          <div class="space-y-3 text-center">
+            <p class="inline-flex items-center gap-1.5 rounded-full bg-accent/80 px-3 py-1 text-[11px] font-semibold uppercase tracking-[0.16em] text-accent-foreground">
+              ANCHOR · FINANCE RESEARCH
+            </p>
+            <h1 class="research-heading text-3xl font-medium tracking-tight text-foreground sm:text-4xl lg:text-[44px] lg:leading-[1.12]">
+              深度投研，<em class="editorial-heading font-normal italic text-primary">有据可查</em>
             </h1>
-            <p class="max-w-2xl text-sm leading-relaxed text-muted-foreground">
+            <p class="mx-auto max-w-2xl text-balance text-sm leading-relaxed text-muted-foreground sm:text-[15px]">
               输入美港股公司名或市场主题，自动采集行情与财报、测算估值与风险，每条结论皆可溯源。
             </p>
           </div>
@@ -1837,9 +1920,24 @@ onUnmounted(() => {
           <!-- Market Pulse / Portfolio Strip -->
           <div class="space-y-1.5">
             <div class="flex items-center justify-between text-[11px] text-muted-foreground">
-              <span class="font-medium">
-                {{ bridge.portfolio.value?.positions.length ? "我的持仓" : watchlist.items.value.length ? "自选脉搏" : "热门标的" }}
-              </span>
+              <div class="flex items-center gap-1.5">
+                <span class="font-medium">
+                  {{ bridge.portfolio.value?.positions.length ? "我的持仓" : watchlist.items.value.length ? "自选脉搏" : "热门标的" }}
+                </span>
+                <span
+                  v-if="bridge.portfolio.value?.positions.length"
+                  data-testid="home-portfolio-basis-badge"
+                  class="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                >
+                  持仓盈亏
+                </span>
+                <span
+                  v-else-if="watchlist.items.value.length"
+                  class="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                >
+                  当日涨跌
+                </span>
+              </div>
               <button
                 type="button"
                 class="text-primary/90 transition-colors hover:text-primary hover:underline"
@@ -1850,26 +1948,26 @@ onUnmounted(() => {
             </div>
             <div
               data-testid="home-market-pulse"
-              class="no-scrollbar flex items-center gap-2 overflow-x-auto pb-0.5"
+              class="no-scrollbar fade-mask-right flex items-center gap-2 overflow-x-auto pb-0.5 pr-6"
             >
               <button
                 v-for="item in homePulseItems"
                 :key="item.symbol"
                 type="button"
-                class="flex shrink-0 items-center gap-2 rounded-lg border border-border/70 bg-card/90 px-3 py-1.5 text-xs transition-colors hover:border-primary/40 hover:bg-card"
+                class="flex shrink-0 items-center gap-2 rounded-full border border-border/75 bg-card px-3.5 py-1.5 text-xs shadow-[var(--shadow-mercury-card)] transition-all transition-mercury-fast hover:border-primary/35 hover:bg-card"
                 @click="openOrResearchSymbol(item.symbol)"
               >
-                <span v-if="item.isHeld" class="h-1.5 w-1.5 rounded-full bg-primary" />
                 <span class="font-mono font-semibold text-foreground">{{ item.symbol }}</span>
                 <span v-if="item.price === null" class="text-[11px] text-muted-foreground">{{ item.name }}</span>
                 <template v-else>
                   <span class="font-mono text-[11px] text-foreground/85 tabular-nums">{{ item.price.toFixed(2) }}</span>
                   <span
                     v-if="item.changePercent !== null"
+                    :title="item.isHeld ? '持仓累计盈亏率' : '当日涨跌幅'"
                     class="font-mono text-[11px] font-semibold tabular-nums"
                     :class="item.changePercent > 0 ? 'text-bull' : item.changePercent < 0 ? 'text-bear' : 'text-muted-foreground'"
                   >
-                    {{ item.changePercent > 0 ? "+" : "" }}{{ item.changePercent.toFixed(2) }}%
+                    <template v-if="item.isHeld">盈亏 </template>{{ item.changePercent > 0 ? "+" : "" }}{{ item.changePercent.toFixed(2) }}%
                   </span>
                 </template>
               </button>
@@ -1979,6 +2077,7 @@ onUnmounted(() => {
             v-model:skill-id="selectedSkillId"
             v-model:mode="selectedMode"
             v-model:agent-id="selectedAgentId"
+            v-model:preview-agent-id="previewAgentId"
             v-model:ticker="researchTicker"
             :skills="bridge.skills.value"
             :agent-options="agentOptions"
@@ -1994,37 +2093,47 @@ onUnmounted(() => {
             @submit="handleCreateSession"
           >
             <template #engine-config>
-              <ModelSelector v-if="hasActiveCatalog" :catalog="catalog" :model-id="modelId" :effort-id="effortId" :busy="catalogBusy" :error="catalogError || preferenceError" @model="handleSelectAgentModel(activeAgentKey, $event)" @effort="handleSelectAgentEffort(activeAgentKey, $event)" @refresh="refreshCatalog" />
+              <ModelSelector
+                v-if="hasPreviewCatalog"
+                :catalog="agentModels[previewAgentKey].catalog"
+                :model-id="previewAgentKey === activeAgentKey ? agentModels[previewAgentKey].modelId : undefined"
+                :effort-id="previewAgentKey === activeAgentKey ? agentModels[previewAgentKey].effortId : undefined"
+                :busy="agentModels[previewAgentKey].busy"
+                :error="agentModels[previewAgentKey].error || preferenceError"
+                @model="handleCommitComposerModel(previewAgentKey, $event)"
+                @effort="handleCommitComposerEffort(previewAgentKey, $event)"
+                @refresh="refreshCatalogFor(previewAgentKey, true)"
+              />
               <button v-if="preferenceError" type="button" class="text-xs text-destructive" @click="savePreference().catch(() => {})">偏好保存失败，点击重试</button>
             </template>
           </ChatComposer>
 
-          <div class="flex items-center justify-between border-b border-border/60 pb-1.5"><h2 class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">常用研究模板</h2><span class="text-[11px] text-muted-foreground">点击快速开始</span></div>
-          <div data-testid="quick-examples" class="grid gap-2.5 sm:grid-cols-2">
+          <div class="flex items-center justify-between border-b border-border/60 pb-2"><h2 class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">常用研究模板</h2><span class="text-[11px] text-muted-foreground">点击快速开始</span></div>
+          <div data-testid="quick-examples" class="grid gap-3.5 sm:grid-cols-2">
             <button
               v-for="(example, idx) in QUICK_EXAMPLES"
               :key="example.title"
               type="button"
               :data-testid="`quick-example-${idx}`"
-              class="group flex flex-col items-start gap-1 rounded-xl border border-border/70 bg-card px-4 py-3.5 text-left shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition-all hover:border-primary/40 hover:bg-muted/20"
+              class="mercury-surface mercury-card-interactive group flex flex-col items-start gap-1.5 p-5 text-left"
               @click="applyQuickExample(example)"
             >
               <div class="flex w-full items-center justify-between gap-1.5">
                 <div class="flex items-center gap-1.5">
-                  <span class="text-[11px] font-medium text-primary/90">
+                  <span class="rounded-full bg-accent/80 px-2 py-0.5 text-[10px] font-medium text-accent-foreground">
                     {{ example.category }}
                   </span>
                   <Badge
                     v-if="example.ticker"
                     variant="secondary"
-                    class="px-1.5 py-0 font-mono text-[10px]"
+                    class="rounded-full px-2 py-0 font-mono text-[10px]"
                   >
                     {{ example.ticker }}
                   </Badge>
                 </div>
-                <span class="text-[11px] text-muted-foreground/50 transition-transform group-hover:translate-x-0.5 group-hover:text-primary">→</span>
+                <span class="flex h-6 w-6 items-center justify-center rounded-full text-xs text-muted-foreground/50 transition-all transition-mercury-fast group-hover:translate-x-0.5 group-hover:bg-accent group-hover:text-primary">→</span>
               </div>
-              <p class="mt-1 text-sm font-semibold leading-snug text-foreground">
+              <p class="mt-1 text-sm font-semibold leading-snug text-foreground" style="text-wrap: balance">
                 {{ example.title }}
               </p>
               <p class="text-xs leading-relaxed text-muted-foreground">
@@ -2042,15 +2151,15 @@ onUnmounted(() => {
       >
         <header
           data-testid="conversation-header"
-          class="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-background/95 px-4 backdrop-blur sm:gap-3 sm:px-6 print:hidden"
+          class="mercury-glass flex h-14 shrink-0 items-center justify-between gap-2 border-b px-4 sm:gap-3 sm:px-6 print:hidden"
         >
           <div class="flex min-w-0 flex-1 items-center gap-2">
             <Badge v-if="bridge.activeSession.value.ticker" variant="secondary" class="shrink-0 rounded-md font-mono text-xs font-semibold">
               {{ sanitizeDisplayText(bridge.activeSession.value.ticker) }}
             </Badge>
-            <h1 class="min-w-0 truncate text-sm font-semibold tracking-tight text-foreground">
-              {{ sanitizeDisplayText(bridge.activeSession.value.title) }}
-            </h1>
+            <span class="min-w-0 truncate text-sm font-semibold tracking-tight text-foreground">
+              {{ stripLegacyPlainLanguageNote(sanitizeDisplayText(bridge.activeSession.value.title)) }}
+            </span>
             <div class="hidden shrink-0 items-center gap-1.5 sm:flex">
               <Badge
                 :variant="sessionStatusVariant(bridge.sessionStatus.value)"
@@ -2060,14 +2169,10 @@ onUnmounted(() => {
                 {{ sessionStatusLabel(bridge.sessionStatus.value) }}<span class="sr-only"> · {{ bridge.activeSession.value.preferredAgent }}</span>
               </Badge>
               <Badge
+                v-if="bridge.sessionStatus.value === 'RUNNING' || bridge.wsStatus.value !== 'connected'"
                 variant="outline"
                 data-testid="ws-status-badge"
                 class="rounded-full text-[11px] font-normal"
-                :class="
-                  bridge.sessionStatus.value !== 'RUNNING' && bridge.wsStatus.value === 'connected'
-                    ? 'border-transparent bg-transparent px-1 text-muted-foreground'
-                    : ''
-                "
               >
                 {{ wsStatusLabel(bridge.wsStatus.value) }}
               </Badge>
@@ -2088,6 +2193,7 @@ onUnmounted(() => {
               <span class="hidden sm:inline">{{ watchlist.symbols.value.includes(activeTicker) ? '已自选' : '加自选' }}</span>
             </Button>
             <Button
+              v-if="!isReportView"
               variant="ghost"
               size="icon"
               data-testid="header-process-drawer-btn"
@@ -2115,10 +2221,12 @@ onUnmounted(() => {
           </div>
         </header>
 
+        <div class="flex min-h-0 flex-1 overflow-hidden">
+        <div class="relative flex min-w-0 flex-1 flex-col">
         <div
           ref="conversationScrollRef"
           data-testid="conversation-stream"
-          class="min-w-0 flex-1 overflow-y-auto px-4 pb-28 pt-5 sm:px-8"
+          class="min-w-0 flex-1 overflow-y-auto px-4 pb-44 pt-5 sm:px-8"
           @scroll.passive="handleConversationScroll"
         >
           <div class="mx-auto max-w-3xl space-y-6">
@@ -2258,7 +2366,7 @@ onUnmounted(() => {
 
         <div
           data-testid="followup-composer-dock"
-          class="pointer-events-none absolute inset-x-0 bottom-0 z-20 px-4 pb-5 pt-2 sm:px-8 print:hidden"
+          class="pointer-events-none absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-background via-background/95 to-transparent px-4 pb-4 pt-7 sm:px-8 print:hidden"
         >
           <div class="pointer-events-auto mx-auto max-w-3xl">
             <ChatComposer ref="followupComposerRef"
@@ -2266,6 +2374,7 @@ onUnmounted(() => {
               v-model:skill-id="followupSkillId"
               v-model:mode="followupMode"
               v-model:agent-id="selectedAgentId"
+              v-model:preview-agent-id="previewAgentId"
               :skills="bridge.skills.value"
               :agent-options="agentOptions"
               :config-label="hasActiveCatalog ? modelConfigLabel(catalog, modelId, effortId) : undefined"
@@ -2288,11 +2397,35 @@ onUnmounted(() => {
               @cancel="handleCancelSession"
             >
               <template #engine-config>
-                <ModelSelector v-if="hasActiveCatalog" :catalog="catalog" :model-id="modelId" :effort-id="effortId" :busy="catalogBusy" :error="catalogError || preferenceError" @model="handleSelectAgentModel(activeAgentKey, $event)" @effort="handleSelectAgentEffort(activeAgentKey, $event)" @refresh="refreshCatalog" />
-              <button v-if="preferenceError" type="button" class="text-xs text-destructive" @click="savePreference().catch(() => {})">偏好保存失败，点击重试</button>
+                <ModelSelector
+                  v-if="hasPreviewCatalog"
+                  :catalog="agentModels[previewAgentKey].catalog"
+                  :model-id="previewAgentKey === activeAgentKey ? agentModels[previewAgentKey].modelId : undefined"
+                  :effort-id="previewAgentKey === activeAgentKey ? agentModels[previewAgentKey].effortId : undefined"
+                  :busy="agentModels[previewAgentKey].busy"
+                  :error="agentModels[previewAgentKey].error || preferenceError"
+                  @model="handleCommitComposerModel(previewAgentKey, $event)"
+                  @effort="handleCommitComposerEffort(previewAgentKey, $event)"
+                  @refresh="refreshCatalogFor(previewAgentKey, true)"
+                />
+                <button v-if="preferenceError" type="button" class="text-xs text-destructive" @click="savePreference().catch(() => {})">偏好保存失败，点击重试</button>
               </template>
             </ChatComposer>
           </div>
+        </div>
+        </div>
+        <ResearchContext
+          inline
+          :toc="reportToc"
+          :active-toc-id="activeTocId"
+          :markets="activeReportView?.markets"
+          :single-symbol="activeReportView?.singleSymbol"
+          :requested-ticker="activeReportView?.requestedTicker"
+          :sources="activeReportView?.sources"
+          :position="activePositionHighlight"
+          @jump="jumpToTocItem"
+          @select-citation="openCitationFromSource({ source: $event, evidence: null })"
+        />
         </div>
       </div>
     </main>
@@ -2320,7 +2453,7 @@ onUnmounted(() => {
       side="right"
       title="Trace · 研究运行明细"
       :description="drawerTurn ? '第 ' + drawerTurn.turnIndex + ' 轮研究' : '当前会话的运行记录'"
-      class="overflow-y-auto sm:max-w-xl"
+      class="overflow-y-auto sm:max-w-3xl lg:max-w-[980px]"
     >
       <div data-testid="process-evidence-drawer" :data-turn-id="drawerTurn?.id" class="space-y-5">
         <StageTimeline

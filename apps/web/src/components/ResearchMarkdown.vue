@@ -33,6 +33,35 @@ const sourcesById = computed(
 const missing = computed(() => new Set(props.missingCitations));
 
 const EVIDENCE_ID_PATTERN = /^ev_[0-9a-f]{8}$/;
+const CJK_PUNCT_LEADING_SPACE_RE = /^[ \t]+(?=[。，；：！？、])/;
+
+function normalizeMarkdownCitations(raw: string): string {
+  const lines = raw.split(/\r?\n/);
+  let inFence = false;
+  return lines
+    .map((line) => {
+      if (line.trimStart().startsWith("```")) {
+        inFence = !inFence;
+        return line;
+      }
+      if (inFence) return line;
+      // Preserve inline code spans while normalizing angle-bracketed <ev_...> tags and stray CJK punctuation spaces
+      return line
+        .split(/(`[^`]*`)/g)
+        .map((segment, idx) => {
+          if (idx % 2 === 1) return segment;
+          return segment
+            .replace(/<\s*(ev_[0-9a-f]{8})\s*>/gi, "[$1]")
+            .replace(/(\[(?:\s*ev_[0-9a-f]{8}\s*[,;]?)+\])[ \t]+([。，；：！？、])/gi, "$1$2")
+            .replace(/[ \t]+(\[(?:\s*ev_[0-9a-f]{8}\s*[,;]?)+\])([。，；：！？、])/gi, "$1$2")
+            .replace(/[ \t]+([。，；：！？、])/g, "$1");
+        })
+        .join("");
+    })
+    .join("\n");
+}
+
+const normalizedContent = computed(() => normalizeMarkdownCitations(props.content));
 
 function citation(token: string) {
   const source = sourcesById.value.get(token);
@@ -68,8 +97,9 @@ function citation(token: string) {
 function textWithCitations(text: string) {
   const children = [];
   let offset = 0;
-  for (const match of text.matchAll(/\[([^\[\]]+)\]/g)) {
-    const tokens = (match[1] ?? "")
+  for (const match of text.matchAll(/\[([^\[\]]+)\]|<\s*(ev_[0-9a-f]{8})\s*>/gi)) {
+    const rawTokens = match[1] ?? match[2] ?? "";
+    const tokens = rawTokens
       .split(/[,;]/)
       .map((value) => value.trim())
       .filter(Boolean);
@@ -83,10 +113,23 @@ function textWithCitations(text: string) {
       )
     )
       continue;
-    children.push(text.slice(offset, match.index), ...Array.from(new Set(tokens), citation));
-    offset = match.index + match[0].length;
+    let before = text.slice(offset, match.index);
+    const afterStart = match.index + match[0].length;
+    const afterPeek = text.slice(afterStart);
+    if (offset > 0) {
+      before = before.replace(CJK_PUNCT_LEADING_SPACE_RE, "");
+    }
+    if (/^[ \t]*[。，；：！？、]/.test(afterPeek)) {
+      before = before.replace(/[ \t]+$/, "");
+    }
+    children.push(before, ...Array.from(new Set(tokens), citation));
+    offset = afterStart;
   }
-  children.push(text.slice(offset));
+  let tail = text.slice(offset);
+  if (offset > 0) {
+    tail = tail.replace(CJK_PUNCT_LEADING_SPACE_RE, "");
+  }
+  children.push(tail);
   return children;
 }
 
@@ -285,7 +328,7 @@ onBeforeUnmount(() => removeCustomComponents(customId));
 
 <template>
   <article data-testid="report-body" class="research-markdown min-w-0">
-    <MarkdownRender :content="content" :final="final" :custom-id="customId" :is-dark="isDark"
+    <MarkdownRender :content="normalizedContent" :final="final" :custom-id="customId" :is-dark="isDark"
       :custom-markdown-it="configureMarkdown" :parse-options="parseOptions" html-policy="escape"
       :render-code-blocks-as-pre="true" :show-tooltips="false" :fade="false" :typewriter="false"
       :batch-rendering="false" :defer-nodes-until-visible="false" :node-virtual="false" />

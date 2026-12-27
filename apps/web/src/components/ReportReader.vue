@@ -24,7 +24,11 @@ import {
   triggerPrintPdf,
 } from "@/utils/export-report";
 import { formatDateTime } from "@/utils/format";
-import { extractQuickSummary } from "@/utils/report-helpers";
+import {
+  extractQuickSummary,
+  hasLegacyPlainLanguageNote,
+  stripLegacyPlainLanguageNote,
+} from "@/utils/report-helpers";
 import {
   type CitationAuditResult,
   type CitationSource,
@@ -53,6 +57,7 @@ interface Props {
   bundle: ReportBundle;
   prompt?: string | null;
   plan?: boolean;
+  plainLanguage?: boolean;
   ticker?: string | null;
   agentId?: string | null;
   processEvidenceCount?: number | null;
@@ -63,6 +68,7 @@ interface Props {
 
 const props = withDefaults(defineProps<Props>(), {
   prompt: null,
+  plainLanguage: false,
   ticker: null,
   agentId: null,
   processEvidenceCount: null,
@@ -95,19 +101,33 @@ const unusedRecords = computed<EvidenceRecord[]>(() =>
     .filter((item): item is EvidenceRecord => item !== undefined),
 );
 
+const showPlainLanguageBadge = computed(
+  () =>
+    props.plainLanguage === true ||
+    hasLegacyPlainLanguageNote(props.prompt ?? "") ||
+    hasLegacyPlainLanguageNote(props.bundle.title ?? ""),
+);
+
 const safeReportTitle = computed(() => {
   const raw = props.bundle.title ?? "Anchor 金融研究报告";
-  return sanitizeDisplayText(raw) || "Anchor 金融研究报告";
+  return stripLegacyPlainLanguageNote(sanitizeDisplayText(raw)) || "Anchor 金融研究报告";
 });
+
+function normalizeCompareText(value: string): string {
+  return stripLegacyPlainLanguageNote(sanitizeDisplayText(value))
+    .replace(/[.…，。！？、：；\s]+/g, "")
+    .toLowerCase();
+}
 
 const isDuplicatePromptTitle = computed(() => {
   if (!props.prompt) return false;
-  const cleanPrompt = sanitizeDisplayText(props.prompt).trim();
-  const cleanTitle = safeReportTitle.value.replace(/[.…]+$/, "").trim();
+  const cleanPrompt = normalizeCompareText(props.prompt);
+  const cleanTitle = normalizeCompareText(safeReportTitle.value);
   if (!cleanPrompt || !cleanTitle) return false;
   return (
-    cleanPrompt === safeReportTitle.value.trim() ||
-    (cleanTitle.length >= 8 && cleanPrompt.startsWith(cleanTitle))
+    cleanPrompt === cleanTitle ||
+    (cleanTitle.length >= 6 && cleanPrompt.startsWith(cleanTitle)) ||
+    (cleanPrompt.length >= 6 && cleanTitle.startsWith(cleanPrompt))
   );
 });
 
@@ -236,7 +256,13 @@ function humanAgentName(agentId: string): string {
             {{ safeTicker }}
           </Badge>
 
-          <Badge v-if="plan" variant="outline">研究计划 · 非研究报告</Badge>
+          <Badge
+            v-if="plan"
+            variant="secondary"
+            class="border border-border/60 bg-muted/60 font-medium text-muted-foreground"
+          >
+            研究计划 · 非研究报告
+          </Badge>
           <Badge v-else-if="audit.sources.length === 0" variant="outline" data-testid="citation-audit-badge">历史证据不足 · 非有效研究</Badge>
           <Badge
             v-else-if="audit.missingCitations.length > 0"
@@ -247,13 +273,23 @@ function humanAgentName(agentId: string): string {
             <AlertTriangle class="h-3 w-3" />
             发现 {{ audit.missingCitations.length }} 处未核验引用
           </Badge>
-          <span
+          <button
             v-else
+            type="button"
             data-testid="citation-audit-badge"
-            class="inline-flex items-center gap-1.5 text-xs text-muted-foreground"
+            class="inline-flex items-center gap-1.5 rounded-md px-1 py-0.5 text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            @click="jumpToSources"
           >
-            <CheckCircle2 class="h-3.5 w-3.5 text-emerald-600/80" />
+            <CheckCircle2 class="h-3.5 w-3.5 text-primary/80" />
             <span>{{ audit.sources.length }} 条引用已匹配</span>
+          </button>
+
+          <span
+            v-if="showPlainLanguageBadge"
+            data-testid="report-plain-language-badge"
+            class="inline-flex items-center rounded-full border border-primary/25 bg-primary/[0.08] px-2 py-0.5 text-[11px] font-medium text-primary"
+          >
+            大白话
           </span>
 
           <button
@@ -280,11 +316,12 @@ function humanAgentName(agentId: string): string {
               class="h-8 px-2.5 text-xs"
               @click="copyMarkdown"
             >
-              <Check v-if="copied" class="h-3.5 w-3.5 text-emerald-600" />
+              <Check v-if="copied" class="h-3.5 w-3.5 text-primary" />
               <Copy v-else class="h-3.5 w-3.5" />
               {{ copied ? "已复制" : "复制" }}
             </Button>
             <Button
+              v-if="!plan"
               variant="ghost"
               size="sm"
               data-testid="export-html-btn"
@@ -296,6 +333,7 @@ function humanAgentName(agentId: string): string {
               HTML
             </Button>
             <Button
+              v-if="!plan"
               variant="ghost"
               size="sm"
               data-testid="export-markdown-btn"
@@ -307,6 +345,7 @@ function humanAgentName(agentId: string): string {
               MD
             </Button>
             <Button
+              v-if="!plan"
               variant="ghost"
               size="sm"
               data-testid="export-pdf-btn"
@@ -352,16 +391,7 @@ function humanAgentName(agentId: string): string {
         <p class="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-muted-foreground tabular-nums">
           <span v-if="safeGeneratedAt">{{ safeGeneratedAt }}</span>
           <span v-if="agentId">· {{ humanAgentName(agentId) }}</span>
-          <button
-            v-if="audit.sources.length > 0"
-            type="button"
-            data-testid="header-sources-link"
-            class="inline-flex items-center gap-0.5 font-medium text-primary/90 transition-colors hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            @click="jumpToSources"
-          >
-            · {{ audit.sources.length }} 条已核验来源 ↗
-          </button>
-          <span v-else-if="!plan">· 0 条来源</span>
+          <span v-if="!plan && audit.sources.length === 0">· 0 条来源</span>
           <span v-if="processEvidenceCount !== null" class="sr-only">本轮新增 {{ processEvidenceCount }} 条 · 冻结账本 {{ bundle.frozenEvidence.length }} 条</span>
         </p>
       </header>
@@ -395,18 +425,18 @@ function humanAgentName(agentId: string): string {
         v-if="quickSummary"
         id="section-summary"
         data-testid="quick-summary-card"
-        class="border-l-2 border-primary/65 bg-muted/30 py-3.5 pl-4 pr-4"
+        class="mercury-surface mercury-enter relative overflow-hidden p-5 sm:p-6"
       >
         <div class="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-primary">
-          <Sparkles class="h-3 w-3" />
+          <Sparkles class="h-3.5 w-3.5" />
           <span>核心速览</span>
         </div>
-        <p v-if="quickSummary.headline" class="mt-1.5 text-sm leading-relaxed text-foreground">
+        <p v-if="quickSummary.headline" class="mt-2 text-sm leading-relaxed text-foreground sm:text-[15px]">
           {{ sanitizeDisplayText(quickSummary.headline) }}
         </p>
-        <ul v-if="quickSummary.bullets.length" class="mt-2 space-y-1.5 text-[13.5px] leading-relaxed text-foreground/90">
-          <li v-for="(item, idx) in quickSummary.bullets" :key="idx" class="flex items-start gap-2">
-            <span class="mt-2 h-1 w-1 shrink-0 rounded-full bg-primary/70" />
+        <ul v-if="quickSummary.bullets.length" class="mt-2.5 space-y-2 text-[13.5px] leading-relaxed text-foreground/90">
+          <li v-for="(item, idx) in quickSummary.bullets" :key="idx" class="flex items-start gap-2.5">
+            <span class="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-primary/70" />
             <span>{{ sanitizeDisplayText(item) }}</span>
           </li>
         </ul>
@@ -418,9 +448,9 @@ function humanAgentName(agentId: string): string {
       <AnalystsOverview v-if="view.structured" id="section-analysts" :dimensions="view.dimensions" :specialists="view.specialists" :sources="view.sources" @select-citation="handleSourceClick" @open-report="openReport" />
       <BullBearDebate v-if="view.structured" id="section-debate" :debate="view.debate" :sources="view.sources" @select-citation="handleSourceClick" />
       <RiskExecutionPanel v-if="view.structured" id="section-risk" :risk="view.riskExecution" :risk-calculations="view.riskCalculations" :sources="view.sources" @select-citation="handleSourceClick" />
-      <button v-if="view.structured" ref="reportToggle" type="button" data-testid="full-report-toggle" :aria-expanded="reportOpen" class="flex w-full items-center justify-between rounded-lg border bg-card px-4 py-3 text-sm font-semibold hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="reportOpen = !reportOpen">
+      <button v-if="view.structured" ref="reportToggle" type="button" data-testid="full-report-toggle" :aria-expanded="reportOpen" class="mercury-surface flex w-full items-center justify-between px-5 py-3.5 text-sm font-semibold transition-colors hover:border-primary/25 hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="reportOpen = !reportOpen">
         <span class="flex items-center gap-2"><FileText class="h-4 w-4 text-primary" />完整研报</span>
-        <ChevronDown class="h-4 w-4 text-muted-foreground" :class="{ 'rotate-180': reportOpen }" />
+        <ChevronDown class="h-4 w-4 text-muted-foreground transition-transform duration-200" :class="{ 'rotate-180': reportOpen }" />
       </button>
       <div v-if="reportOpen" class="space-y-6">
         <ResearchMarkdown

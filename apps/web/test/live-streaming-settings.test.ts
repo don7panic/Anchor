@@ -1080,17 +1080,18 @@ describe("Live streaming markdown & zero-spinner agy settings", () => {
     // Top horizontal card strip is removed.
     expect(wrapper.find('[data-testid="top-sources-strip"]').exists()).toBe(false);
 
-    // Header has clickable link to sources.
-    const headerLink = wrapper.get('[data-testid="header-sources-link"]');
-    expect(headerLink.text()).toContain("3 条已核验来源");
+    // Toolbar has clickable citation-audit-badge to jump to sources (no duplicate header-sources-link).
+    expect(wrapper.find('[data-testid="header-sources-link"]').exists()).toBe(false);
+    const citationBadge = wrapper.get('[data-testid="citation-audit-badge"]');
+    expect(citationBadge.text()).toContain("3 条引用已匹配");
 
     // Bottom ReportReferences is collapsed by default.
     const toggle = wrapper.get('[data-testid="sources-section-toggle"]');
     expect(toggle.attributes("aria-expanded")).toBe("false");
     expect(wrapper.get('[data-testid="sources-section-content"]').isVisible()).toBe(false);
 
-    // Clicking header link expands bottom references and displays Chinese business names only.
-    await headerLink.trigger("click");
+    // Clicking toolbar citation badge expands bottom references and displays Chinese business names only.
+    await citationBadge.trigger("click");
     await nextTick();
     expect(toggle.attributes("aria-expanded")).toBe("true");
     const sourcesContent = wrapper.get('[data-testid="sources-section-content"]');
