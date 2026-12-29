@@ -11,6 +11,7 @@ import {
   verdictSchema,
 } from "@anchor/shared";
 import { INDICATORS } from "../mcp/compute/limits.js";
+import { CONTROLLED_QUOTE_SOURCES } from "../mcp/providers/market-router.js";
 import { marketEvidenceSnapshot } from "./market-snapshot.js";
 
 const TOP_LEVEL_OVERVIEW_KEYS = new Set([
@@ -112,7 +113,7 @@ function matchesMetric(
 ): boolean {
   if (!record.rawPayload || typeof record.rawPayload !== "object") return false;
   const payload = record.rawPayload as Record<string, unknown>;
-  if (record.kind === "data" && record.source === "yahoo:quote") {
+  if (record.kind === "data" && CONTROLLED_QUOTE_SOURCES.has(record.source)) {
     const snapshot = marketEvidenceSnapshot(record);
     if (snapshot?.kind !== "quote") return false;
     const units: Record<string, string> = {

@@ -2,7 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   type CreateSessionRequest,
   type CreateTurnRequest,
+  type DatasourceConfig,
+  type FreeMarketSource,
   type ListSkillsResponse,
+  type MarketProvider,
+  type MarketQuote,
+  type MarketSearchResult,
   type SessionDetailResponse,
   type SessionTurn,
   type SpecialistStatusEvent,
@@ -11,10 +16,19 @@ import {
   createSessionRequestSchema,
   createTurnRequestSchema,
   createTurnResponseSchema,
+  datasourceConfigSchema,
   evidenceKindSchema,
   evidenceRecordSchema,
+  freeMarketSourceSchema,
   listSkillsResponseSchema,
+  marketCurrencySchema,
+  marketProviderSchema,
+  marketQuoteResponseSchema,
+  marketQuoteSchema,
+  marketSearchResultSchema,
+  marketSnapshotSchema,
   researchModeSchema,
+  riskExecutionSchema,
   sessionDetailResponseSchema,
   sessionStatusSchema,
   sessionTurnSchema,
@@ -582,6 +596,276 @@ describe("Phase 2 shared contracts (TC-P2-SHARED-01..03)", () => {
       expect(batchResumedResp.resumed).toBe(true);
       expect(batchResumedResp.answers).toHaveLength(1);
       expect(batchResumedResp.turn?.status).toBe("RUNNING");
+    });
+  });
+
+  describe("Free market data sources shared schema extensions", () => {
+    it("validates marketProviderSchema, USDT currency, and optional provider on market schemas", () => {
+      const providers: MarketProvider[] = [
+        "yahoo",
+        "tencent",
+        "sina",
+        "eastmoney",
+        "okx",
+        "binance",
+      ];
+      for (const provider of providers) {
+        expect(marketProviderSchema.parse(provider)).toBe(provider);
+      }
+      expect(marketProviderSchema.safeParse("auto").success).toBe(false);
+      expect(marketProviderSchema.safeParse("unknown").success).toBe(false);
+      expect(marketProviderSchema.safeParse("").success).toBe(false);
+
+      for (const curr of ["USD", "CNY", "HKD", "USDT"]) {
+        expect(marketCurrencySchema.parse(curr)).toBe(curr);
+      }
+      for (const badCurr of ["US", "usdt", "USDC", "ABCDE", ""]) {
+        expect(marketCurrencySchema.safeParse(badCurr).success).toBe(false);
+      }
+
+      const legacyQuote: MarketQuote = {
+        symbol: "AAPL",
+        name: "Apple Inc.",
+        price: 210.5,
+        currency: "USD",
+        changePercent: 1.25,
+        asOf: "2026-12-29T14:00:00Z",
+      };
+      expect(marketQuoteSchema.parse(legacyQuote)).toEqual(legacyQuote);
+
+      const usdtQuote: MarketQuote = {
+        symbol: "BTC-USD",
+        name: "Bitcoin",
+        price: 95000.5,
+        currency: "USDT",
+        changePercent: -0.42,
+        asOf: "2026-12-29T14:00:00Z",
+        provider: "okx",
+      };
+      expect(marketQuoteSchema.parse(usdtQuote)).toEqual(usdtQuote);
+      expect(
+        marketQuoteResponseSchema.parse({
+          symbol: "BTC-USD",
+          quote: usdtQuote,
+        }).quote?.currency,
+      ).toBe("USDT");
+
+      expect(
+        marketQuoteResponseSchema.safeParse({
+          symbol: "BTC-USDT",
+          quote: usdtQuote,
+        }).success,
+      ).toBe(false);
+
+      expect(
+        marketQuoteSchema.safeParse({
+          ...usdtQuote,
+          provider: "invalid_source",
+        }).success,
+      ).toBe(false);
+
+      const searchResultWithProvider: MarketSearchResult = {
+        symbol: "600519.SS",
+        name: "贵州茅台",
+        exchange: "SSE",
+        provider: "eastmoney",
+      };
+      expect(marketSearchResultSchema.parse(searchResultWithProvider)).toEqual(
+        searchResultWithProvider,
+      );
+      expect(
+        marketSearchResultSchema.parse({
+          symbol: "0700.HK",
+          name: "Tencent Holdings",
+        }),
+      ).toEqual({
+        symbol: "0700.HK",
+        name: "Tencent Holdings",
+      });
+      expect(
+        marketSearchResultSchema.safeParse({
+          symbol: "600519.SS",
+          provider: "auto",
+        }).success,
+      ).toBe(false);
+    });
+
+    it("supports USDT currency and unadjusted priceBasis in evidence market snapshots and risk execution", () => {
+      const usdtQuoteSnapshot = marketSnapshotSchema.parse({
+        kind: "quote",
+        symbol: "BTC-USD",
+        currency: "USDT",
+        asOf: "2026-12-29T14:00:00Z",
+        evidenceId: "ev_a1b2c3d4",
+        quote: {
+          price: 95200.25,
+          changePercent: 2.1,
+        },
+      });
+      expect(usdtQuoteSnapshot.currency).toBe("USDT");
+
+      const usdtHistorySnapshot = marketSnapshotSchema.parse({
+        kind: "history",
+        symbol: "BTC-USD",
+        currency: "USDT",
+        asOf: "2026-12-29T00:00:00Z",
+        evidenceId: "ev_11223344",
+        priceBasis: "provider_close",
+        series: [
+          { date: "2026-12-27", close: 93000 },
+          { date: "2026-12-28", close: 94500 },
+        ],
+      });
+      expect(usdtHistorySnapshot.kind).toBe("history");
+      if (usdtHistorySnapshot.kind === "history") {
+        expect(usdtHistorySnapshot.priceBasis).toBe("provider_close");
+      }
+
+      const sinaUnadjustedHistory = marketSnapshotSchema.parse({
+        kind: "history",
+        symbol: "AAPL",
+        currency: "USD",
+        asOf: "2026-12-29",
+        evidenceId: "ev_55667788",
+        priceBasis: "unadjusted",
+        series: [
+          { date: "2026-12-26", close: 208.1 },
+          { date: "2026-12-29", close: 210.5 },
+        ],
+      });
+      expect(sinaUnadjustedHistory.kind).toBe("history");
+      if (sinaUnadjustedHistory.kind === "history") {
+        expect(sinaUnadjustedHistory.priceBasis).toBe("unadjusted");
+      }
+
+      expect(
+        marketSnapshotSchema.safeParse({
+          kind: "history",
+          symbol: "AAPL",
+          currency: "USD",
+          asOf: "2026-12-29",
+          evidenceId: "ev_55667788",
+          priceBasis: "split_dividend_adjusted",
+          series: [{ date: "2026-12-29", close: 210.5 }],
+        }).success,
+      ).toBe(false);
+
+      expect(
+        marketSnapshotSchema.safeParse({
+          kind: "quote",
+          symbol: "BTC-USD",
+          currency: "USDT1",
+          asOf: "2026-12-29T14:00:00Z",
+          evidenceId: "ev_a1b2c3d4",
+          quote: { price: 95200.25 },
+        }).success,
+      ).toBe(false);
+
+      const riskWithUsdt = riskExecutionSchema.parse({
+        scenarios: [
+          {
+            profile: "balanced",
+            stopPrice: 88000,
+            stopPriceCurrency: "USDT",
+            assumptions: "Stop below recent support",
+            evidenceIds: ["ev_a1b2c3d4"],
+          },
+        ],
+      });
+      expect(riskWithUsdt.scenarios[0]?.stopPriceCurrency).toBe("USDT");
+
+      expect(
+        riskExecutionSchema.safeParse({
+          scenarios: [
+            {
+              profile: "balanced",
+              stopPrice: 88000,
+              stopPriceCurrency: "usdt",
+              assumptions: "Invalid lowercase currency",
+              evidenceIds: ["ev_a1b2c3d4"],
+            },
+          ],
+        }).success,
+      ).toBe(false);
+    });
+
+    it("supports optional freeMarketSources in datasourceConfigSchema while staying backward-compatible", () => {
+      const legacyConfig: DatasourceConfig = {
+        yahoo: { enabled: true },
+        longport: {
+          enabled: false,
+          configured: false,
+          masked: "",
+        },
+      };
+      expect(datasourceConfigSchema.parse(legacyConfig)).toEqual(legacyConfig);
+
+      const freeSources: FreeMarketSource[] = [
+        {
+          id: "tencent",
+          name: "腾讯行情",
+          enabled: true,
+          markets: ["A 股", "港股"],
+          capabilities: ["quote", "history"],
+          description: "A 股与港股实时报价及双列复权日线",
+        },
+        {
+          id: "eastmoney",
+          name: "东方财富",
+          enabled: true,
+          markets: ["A 股", "港股", "美股"],
+          capabilities: ["quote", "history", "search", "fund_flow"],
+        },
+        {
+          id: "sina",
+          name: "新浪财经",
+          enabled: true,
+          markets: ["美股"],
+          capabilities: ["history"],
+          description: "美股日线兜底（不复权）",
+        },
+        {
+          id: "okx",
+          name: "OKX",
+          enabled: true,
+          markets: ["加密货币"],
+        },
+      ];
+
+      const extendedConfig = datasourceConfigSchema.parse({
+        ...legacyConfig,
+        freeMarketSources: freeSources,
+      });
+      expect(extendedConfig.freeMarketSources).toHaveLength(4);
+      expect(extendedConfig.freeMarketSources?.[0]?.id).toBe("tencent");
+
+      expect(
+        freeMarketSourceSchema.safeParse({
+          id: "",
+          name: "腾讯行情",
+          enabled: true,
+          markets: ["A 股"],
+        }).success,
+      ).toBe(false);
+
+      expect(
+        freeMarketSourceSchema.safeParse({
+          id: "tencent",
+          name: "腾讯行情",
+          enabled: true,
+          markets: [""],
+        }).success,
+      ).toBe(false);
+
+      expect(
+        freeMarketSourceSchema.safeParse({
+          id: "tencent",
+          name: "腾讯行情",
+          enabled: true,
+          markets: ["A 股"],
+          description: "",
+        }).success,
+      ).toBe(false);
     });
   });
 });

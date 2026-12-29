@@ -2,6 +2,7 @@ import YahooFinance from "yahoo-finance2";
 import { ExtendedCookieJar } from "yahoo-finance2/lib/cookieJar";
 import { DataSourceError } from "./data-source-error.js";
 import { type ParquetPriceRow, ParquetPriceStore } from "./parquet-price-store.js";
+import type { MarketProviderId } from "./symbol-normalizer.js";
 
 export { DataSourceError };
 
@@ -104,7 +105,9 @@ export interface YahooPriceHistoryOptions extends YahooProviderOptions {
 }
 
 export interface YahooQuoteResult {
+  provider?: MarketProviderId | undefined;
   ticker: string;
+  upstreamSymbol?: string | undefined;
   shortName: string | null;
   longName: string | null;
   price: number;
@@ -121,7 +124,9 @@ export interface YahooQuoteResult {
 }
 
 export interface YahooPriceHistoryResult {
+  provider?: MarketProviderId | undefined;
   ticker: string;
+  upstreamSymbol?: string | undefined;
   range: YahooPriceRange;
   interval: YahooPriceInterval;
   currency: string | null;
@@ -132,12 +137,13 @@ export interface YahooPriceHistoryResult {
   lows: (number | null)[];
   volumes: (number | null)[];
   perYear: number;
-  priceBasis?: "provider_close";
+  priceBasis?: "provider_close" | "unadjusted" | undefined;
+  volumeUnit?: "shares" | undefined;
   exchangeTimezone?: string | null;
   marketDate?: string | null;
   instrumentType?: string | null;
   status?: BarStatus[];
-  adjusted?: YahooAdjustedHistory;
+  adjusted?: YahooAdjustedHistory | undefined;
   marketTimeKnown: boolean;
   marketSymbolKnown: boolean;
   asOf: string;

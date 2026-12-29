@@ -20,11 +20,21 @@ export function pricePrecision(value: number): number {
 export function formatPrice(value: number | null | undefined, currency?: string | null): string {
   if (!isFiniteNumber(value)) return MISSING;
   const digits = pricePrecision(value);
-  if (!currency) return formatNumber(value, digits);
+  const trimmedCurrency = currency?.trim();
+  if (!trimmedCurrency) return formatNumber(value, digits);
+  const upperCurrency = trimmedCurrency.toUpperCase();
+  if (upperCurrency === "USDT") {
+    const sign = value < 0 ? "-" : "";
+    const formatted = new Intl.NumberFormat("zh-CN", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: digits,
+    }).format(Math.abs(value));
+    return `${sign}USDT ${formatted}`;
+  }
   try {
     return new Intl.NumberFormat("zh-CN", {
       style: "currency",
-      currency,
+      currency: upperCurrency,
       currencyDisplay: "code",
       minimumFractionDigits: 2,
       maximumFractionDigits: digits,

@@ -455,6 +455,7 @@ const MULTIPLE_KEYS = new Set([
 const PRICE_BASIS_LABELS: Record<string, string> = {
   provider_close: "原始收盘价",
   split_dividend_adjusted: "复权收盘价",
+  unadjusted: "不复权收盘价",
   unknown: "未知",
 };
 

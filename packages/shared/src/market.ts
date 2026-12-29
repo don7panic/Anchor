@@ -14,11 +14,24 @@ const publicName = z
   .max(200)
   .regex(/^[\p{L}\p{N}\p{M} .,&'’()\-]+$/u);
 
+export const marketProviderSchema = z.enum([
+  "yahoo",
+  "tencent",
+  "sina",
+  "eastmoney",
+  "okx",
+  "binance",
+]);
+export type MarketProvider = z.infer<typeof marketProviderSchema>;
+
+export const marketCurrencySchema = z.string().regex(/^(?:[A-Z]{3}|USDT)$/);
+
 export const marketSearchResultSchema = z
   .object({
     symbol: marketSymbolSchema,
     name: publicName.optional(),
     exchange: publicName.optional(),
+    provider: marketProviderSchema.optional(),
   })
   .strict();
 export const marketSearchResponseSchema = z
@@ -34,9 +47,10 @@ export const marketQuoteSchema = z
     symbol: marketSymbolSchema,
     name: publicName.optional(),
     price: z.number().finite().positive(),
-    currency: z.string().regex(/^[A-Z]{3}$/),
+    currency: marketCurrencySchema,
     changePercent: z.number().finite().nullable(),
     asOf: z.string().datetime({ offset: true }),
+    provider: marketProviderSchema.optional(),
   })
   .strict();
 export const marketQuoteResponseSchema = z

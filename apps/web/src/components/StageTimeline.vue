@@ -52,6 +52,8 @@ const emit = defineEmits<{
 const TOOL_DISPLAY_LABELS: Record<string, string> = {
   yahoo_quote: "获取实时行情快照",
   yahoo_price_history: "拉取历史价格序列",
+  yahoo_find_instrument: "检索证券标的",
+  eastmoney_fund_flow: "获取东方财富主力资金流",
   longport_financial_report_key_metrics: "检索 Longbridge 财务报表指标",
   longport_filings: "查询 Longbridge 监管公告",
   quant_dcf: "执行 DCF 估值计算",
@@ -74,6 +76,18 @@ const TOOL_DISPLAY_LABELS: Record<string, string> = {
 const SOURCE_GROUP_LABELS: Record<string, string> = {
   "yahoo:quote": "Yahoo 行情",
   "yahoo:price_history": "Yahoo 历史价格",
+  "yahoo:find_instrument": "Yahoo 证券检索",
+  "tencent:quote": "腾讯行情",
+  "tencent:price_history": "腾讯历史价格",
+  "eastmoney:quote": "东方财富行情",
+  "eastmoney:price_history": "东方财富历史价格",
+  "eastmoney:fund_flow": "东方财富主力资金流",
+  "eastmoney:find_instrument": "东方财富证券检索",
+  "sina:price_history": "新浪美股日线",
+  "okx:quote": "OKX 行情",
+  "okx:price_history": "OKX 历史价格",
+  "binance:quote": "Binance 行情",
+  "binance:price_history": "Binance 历史价格",
   "longport:financial_report": "Longbridge 财报",
   "longport:filings": "Longbridge 公告",
   "quant:calc": "财务与估值计算",
@@ -177,7 +191,10 @@ const researchPhases = computed(() => {
   const streaming = props.hasLiveStream === true;
 
   const isDataTool = (name: string) =>
-    name.startsWith("yahoo_") || name.startsWith("longport_") || name.startsWith("sec_");
+    name.startsWith("yahoo_") ||
+    name.startsWith("longport_") ||
+    name.startsWith("sec_") ||
+    name.startsWith("eastmoney_");
   const isAnalysisTool = (name: string) =>
     name.startsWith("quant_") || name === "run_agent" || name === "run_agents";
 

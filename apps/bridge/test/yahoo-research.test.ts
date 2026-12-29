@@ -124,6 +124,11 @@ it("records bounded research search, news and actions through run-scoped HTTP MC
   const server = new AnchorMcpHttpServer({
     repository,
     yahooProviderOptions: { client, now: () => new Date(collectedAt) },
+    providers: {
+      marketRouter: {
+        searchEastmoneySymbols: vi.fn().mockResolvedValue([]),
+      },
+    },
     maxToolCalls: 30,
   });
   try {
@@ -515,6 +520,11 @@ it("projects R1 adjustment classifications, instrument fallbacks, timezone and n
   const mcpServer = new AnchorMcpHttpServer({
     repository,
     yahooProviderOptions: { client, now: () => new Date(collectedAt) },
+    providers: {
+      marketRouter: {
+        searchEastmoneySymbols: vi.fn().mockResolvedValue([]),
+      },
+    },
     onEvidenceRecorded: append,
   });
   const runManager = new RunManager({ repository, mcpServer });

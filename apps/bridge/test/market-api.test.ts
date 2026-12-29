@@ -2,8 +2,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { datasourceConfigSchema, marketQuoteResponseSchema } from "@anchor/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type AnchorBridgeInstance, startAnchorBridge } from "../src/index.js";
+import * as cnHkProviders from "../src/mcp/providers/cn-hk-providers.js";
+import * as cryptoRest from "../src/mcp/providers/crypto-rest.js";
+import { FREE_MARKET_SOURCE_DESCRIPTORS } from "../src/mcp/providers/market-router.js";
 import * as yahoo from "../src/mcp/providers/yahoo.js";
 import { MARKET_TIMEOUT_MS, withMarketDeadline } from "../src/server/market-view.js";
 
@@ -53,9 +57,10 @@ const quote: yahoo.YahooQuoteResult = {
 };
 
 describe("read-only market API", () => {
-  it("protects both routes and rejects invalid inputs before querying Yahoo", async () => {
+  it("protects both routes and rejects invalid inputs before querying upstream", async () => {
     const search = vi.spyOn(yahoo, "searchYahooSymbols");
-    const quote = vi.spyOn(yahoo, "fetchYahooQuote");
+    const emSearch = vi.spyOn(cnHkProviders, "searchEastmoneySymbols");
+    const fetchQuote = vi.spyOn(yahoo, "fetchYahooQuote");
     const { base, cookie, get } = await start();
     for (const route of ["/api/market/search?q=AAPL", "/api/market/quote?symbol=AAPL"]) {
       const unauthorized = await fetch(base + route);
@@ -87,7 +92,8 @@ describe("read-only market API", () => {
       expect((await get(route)).status).toBe(400);
     }
     expect(search).not.toHaveBeenCalled();
-    expect(quote).not.toHaveBeenCalled();
+    expect(emSearch).not.toHaveBeenCalled();
+    expect(fetchQuote).not.toHaveBeenCalled();
   });
 
   it("projects only bounded public instrument fields and verified quote data", async () => {
@@ -104,14 +110,18 @@ describe("read-only market API", () => {
       { isYahooFinance: false, symbol: "OTHER" },
       { isYahooFinance: true, symbol: "bad/url" },
     ]);
+    const emSearch = vi.spyOn(cnHkProviders, "searchEastmoneySymbols").mockResolvedValue([]);
     const fetchQuote = vi.spyOn(yahoo, "fetchYahooQuote").mockResolvedValue(quote);
     const { get } = await start();
     const response = await get("/api/market/search?q=Apple");
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(await response.json()).toEqual({
-      results: [{ symbol: "AAPL", name: "Apple Inc.", exchange: "NASDAQ" }, { symbol: "MSFT" }],
+      results: [
+        { symbol: "AAPL", name: "Apple Inc.", exchange: "NASDAQ", provider: "yahoo" },
+        { symbol: "MSFT", provider: "yahoo" },
+      ],
     });
-    expect(search).toHaveBeenCalledWith("Apple", expect.any(AbortSignal));
+    expect(search).toHaveBeenCalledWith("Apple", expect.any(AbortSignal), undefined, true);
     expect(await (await get("/api/market/quote?symbol=AAPL")).json()).toEqual({
       symbol: "AAPL",
       quote: {
@@ -121,6 +131,7 @@ describe("read-only market API", () => {
         currency: "USD",
         changePercent: -1.25,
         asOf: quote.asOf,
+        provider: "yahoo",
       },
     });
     for (const bad of [
@@ -137,6 +148,7 @@ describe("read-only market API", () => {
       });
     }
     search.mockResolvedValueOnce([]);
+    emSearch.mockResolvedValueOnce([]);
     expect(await (await get("/api/market/search?q=Nothing")).json()).toEqual({ results: [] });
     expect(await (await get("/api/market/search?q=%E8%8B%B1%E4%BC%9F%E8%BE%BE")).json()).toEqual({
       results: [{ symbol: "NVDA", name: "NVIDIA Corporation", exchange: "NASDAQ" }],
@@ -149,6 +161,132 @@ describe("read-only market API", () => {
     expect(failed.status).toBe(502);
     expect(await failed.text()).not.toContain("SECRET_UPSTREAM_PAYLOAD");
     expect(bridge?.repository.listSessions()).toEqual([]);
+  });
+
+  it("EV-07: routes BTC-USD to OKX (USDT) and 600519.SH to Tencent (CNY) with strict symbol identity", async () => {
+    const okxSpy = vi.spyOn(cryptoRest, "fetchOkxQuote").mockResolvedValue({
+      ticker: "BTC-USD",
+      upstreamSymbol: "BTC-USDT",
+      provider: "okx",
+      shortName: "BTC-USDT",
+      longName: null,
+      price: 95_123.5,
+      currency: "USDT",
+      changePercent: 2.35,
+      marketCap: null,
+      marketSymbolKnown: true,
+      marketTimeKnown: true,
+      asOf: "2026-12-29T12:00:00.000Z",
+      sourceUrl: "https://www.okx.com/trade-spot/btc-usdt",
+    });
+    const tencentSpy = vi.spyOn(cnHkProviders, "fetchTencentQuote").mockResolvedValue({
+      ticker: "600519.SS",
+      upstreamSymbol: "sh600519",
+      provider: "tencent",
+      shortName: "贵州茅台",
+      longName: null,
+      price: 1520.5,
+      currency: "CNY",
+      changePercent: 1.12,
+      marketCap: null,
+      marketSymbolKnown: true,
+      marketTimeKnown: true,
+      asOf: "2026-12-29T07:00:00.000Z",
+      sourceUrl: "https://gu.qq.com/sh600519",
+    });
+
+    const { get } = await start();
+
+    const btcRes = await get("/api/market/quote?symbol=BTC-USD");
+    expect(btcRes.status).toBe(200);
+    const btcJson = marketQuoteResponseSchema.parse(await btcRes.json());
+    expect(btcJson).toEqual({
+      symbol: "BTC-USD",
+      quote: {
+        symbol: "BTC-USD",
+        name: "BTC-USDT",
+        price: 95_123.5,
+        currency: "USDT",
+        changePercent: 2.35,
+        asOf: "2026-12-29T12:00:00.000Z",
+        provider: "okx",
+      },
+    });
+    expect(okxSpy).toHaveBeenCalledWith(
+      "BTC-USD",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+
+    const cnRes = await get("/api/market/quote?symbol=600519.SH");
+    expect(cnRes.status).toBe(200);
+    const cnJson = marketQuoteResponseSchema.parse(await cnRes.json());
+    expect(cnJson).toEqual({
+      symbol: "600519.SH",
+      quote: {
+        symbol: "600519.SH",
+        name: "贵州茅台",
+        price: 1520.5,
+        currency: "CNY",
+        changePercent: 1.12,
+        asOf: "2026-12-29T07:00:00.000Z",
+        provider: "tencent",
+      },
+    });
+    expect(tencentSpy).toHaveBeenCalledWith(
+      "600519.SS",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+  });
+
+  it("routes 6-digit code and non-alias Chinese searches to Eastmoney with Yahoo fallback", async () => {
+    const emSearch = vi
+      .spyOn(cnHkProviders, "searchEastmoneySymbols")
+      .mockResolvedValueOnce([{ symbol: "600519.SS", name: "贵州茅台", exchange: "SSE" }])
+      .mockRejectedValueOnce(new Error("eastmoney 429"));
+    const yahooSearch = vi.spyOn(yahoo, "searchYahooSymbols").mockResolvedValueOnce([
+      {
+        isYahooFinance: true,
+        symbol: "600519.SS",
+        shortname: "Kweichow Moutai",
+        exchDisp: "Shanghai",
+      },
+    ]);
+
+    const { get } = await start();
+
+    const first = await get("/api/market/search?q=600519");
+    expect(first.status).toBe(200);
+    expect(await first.json()).toEqual({
+      results: [{ symbol: "600519.SS", name: "贵州茅台", exchange: "SSE", provider: "eastmoney" }],
+    });
+    expect(emSearch).toHaveBeenCalledWith(
+      "600519",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+
+    const fallback = await get("/api/market/search?q=%E8%8C%85%E5%8F%B0");
+    expect(fallback.status).toBe(200);
+    expect(await fallback.json()).toEqual({
+      results: [
+        { symbol: "600519.SS", name: "Kweichow Moutai", exchange: "Shanghai", provider: "yahoo" },
+      ],
+    });
+    expect(yahooSearch).toHaveBeenCalledWith("茅台", expect.any(AbortSignal), undefined, true);
+  });
+
+  it("exposes read-only freeMarketSources descriptors in GET /api/datasources with zero secrets", async () => {
+    const { get } = await start();
+    const res = await get("/api/datasources");
+    expect(res.status).toBe(200);
+    const body = datasourceConfigSchema.parse(await res.json());
+    expect(body.freeMarketSources).toEqual([...FREE_MARKET_SOURCE_DESCRIPTORS]);
+    expect(body.freeMarketSources?.map((s) => s.id)).toEqual([
+      "tencent",
+      "eastmoney",
+      "sina",
+      "okx",
+      "binance",
+    ]);
   });
 
   it("enforces a deadline and aborts the upstream request", async () => {

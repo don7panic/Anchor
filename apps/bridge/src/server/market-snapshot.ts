@@ -5,6 +5,15 @@ import {
   citationsOf,
   marketSnapshotSchema,
 } from "@anchor/shared";
+import {
+  CONTROLLED_PRICE_HISTORY_SOURCES,
+  CONTROLLED_QUOTE_SOURCES,
+} from "../mcp/providers/market-router.js";
+import {
+  type MarketProviderId,
+  expectedMarketTitle,
+  expectedMarketUrl,
+} from "../mcp/providers/symbol-normalizer.js";
 
 function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -20,9 +29,13 @@ function optionalNumber(value: unknown, minimum?: number): number | undefined {
     : undefined;
 }
 
-/** Project only the native Yahoo contract. Request title, response ticker and URL must agree. */
+/** Project only controlled native market contracts. Request title, response ticker and URL must agree. */
 export function marketEvidenceSnapshot(record: EvidenceRecord): MarketSnapshot | undefined {
-  if (record.kind !== "data" || !["yahoo:quote", "yahoo:price_history"].includes(record.source))
+  if (
+    record.kind !== "data" ||
+    (!CONTROLLED_QUOTE_SOURCES.has(record.source) &&
+      !CONTROLLED_PRICE_HISTORY_SOURCES.has(record.source))
+  )
     return undefined;
   const payload = object(record.rawPayload);
   if (
@@ -33,9 +46,17 @@ export function marketEvidenceSnapshot(record: EvidenceRecord): MarketSnapshot |
   )
     return undefined;
   const symbol = payload.ticker;
-  const history = record.source === "yahoo:price_history";
-  const expectedTitle = `Yahoo Finance ${history ? "Price History: " : "Quote: "}${symbol}`;
-  const expectedUrl = `https://finance.yahoo.com/quote/${encodeURIComponent(symbol)}${history ? "/history" : ""}`;
+  const history = CONTROLLED_PRICE_HISTORY_SOURCES.has(record.source);
+  const provider = record.source.slice(0, record.source.indexOf(":")) as MarketProviderId;
+  const kind = history ? "price_history" : "quote";
+  let expectedTitle: string;
+  let expectedUrl: string;
+  try {
+    expectedTitle = expectedMarketTitle(provider, kind, symbol);
+    expectedUrl = expectedMarketUrl(provider, symbol, kind);
+  } catch {
+    return undefined;
+  }
   if (
     record.title !== expectedTitle ||
     record.url !== expectedUrl ||
@@ -145,11 +166,15 @@ export function marketEvidenceSnapshot(record: EvidenceRecord): MarketSnapshot |
         ];
       });
     }
+    const priceBasis =
+      payload.priceBasis === "provider_close" || payload.priceBasis === "unadjusted"
+        ? payload.priceBasis
+        : undefined;
     candidate = {
       ...base,
       kind: "history",
       series,
-      ...(payload.priceBasis === "provider_close" ? { priceBasis: "provider_close" } : {}),
+      ...(priceBasis ? { priceBasis } : {}),
       ...(marketDate ? { marketDate } : {}),
       ...(adjustedSeries ? { adjustedSeries } : {}),
     };
@@ -159,7 +184,7 @@ export function marketEvidenceSnapshot(record: EvidenceRecord): MarketSnapshot |
         ...base,
         kind: "history",
         series,
-        priceBasis: "provider_close",
+        ...(priceBasis ? { priceBasis } : {}),
         ...(marketDate ? { marketDate } : {}),
       };
   }
@@ -201,7 +226,7 @@ export function frozenMarketSnapshots(bundle: ReportBundle): MarketSnapshot[] {
       const transitivelyCitedHistory =
         !directlyCited &&
         record.kind === "data" &&
-        record.source === "yahoo:price_history" &&
+        CONTROLLED_PRICE_HISTORY_SOURCES.has(record.source) &&
         transitiveHistoryIds.has(record.evidenceId);
       if (!directlyCited && !transitivelyCitedHistory) return [];
       const snapshot = marketEvidenceSnapshot(record);

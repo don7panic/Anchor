@@ -30,6 +30,19 @@ export interface RiskCalculationView {
 export type Quote = Extract<MarketSnapshot, { kind: "quote" }>;
 export type History = Extract<MarketSnapshot, { kind: "history" }>;
 
+const CONTROLLED_PRICE_HISTORY_SOURCES = new Set([
+  "yahoo:price_history",
+  "tencent:price_history",
+  "eastmoney:price_history",
+  "sina:price_history",
+  "okx:price_history",
+  "binance:price_history",
+]);
+
+export function isPriceHistorySource(source: string | undefined): boolean {
+  return typeof source === "string" && CONTROLLED_PRICE_HISTORY_SOURCES.has(source);
+}
+
 export const DIMENSIONS = [
   { value: "fundamentals", label: "基本面" },
   { value: "technical", label: "技术面" },
@@ -141,10 +154,10 @@ export function researchReportView(
   const snapshots = valid
     ? (bundle.marketSnapshots ?? []).filter((snapshot) => {
         if (byId.get(snapshot.evidenceId)?.kind === "data") return true;
-        // Allow same-session frozen Yahoo price history even if the report only cited derived quant metrics.
+        // Allow same-session frozen controlled price history even if the report only cited derived quant metrics.
         if (snapshot.kind !== "history") return false;
         const frozenRecord = frozenDataById.get(snapshot.evidenceId);
-        if (!frozenRecord || frozenRecord.source !== "yahoo:price_history") return false;
+        if (!frozenRecord || !isPriceHistorySource(frozenRecord.source)) return false;
         return citedMarketSymbols.has(snapshot.symbol) || derivedInputIds.has(snapshot.evidenceId);
       })
     : [];
@@ -181,7 +194,7 @@ export function researchReportView(
       typeof historyId === "string" &&
       Array.isArray(payload?.inputEvidenceIds) &&
       payload.inputEvidenceIds.includes(historyId) &&
-      records.get(historyId)?.source === "yahoo:price_history"
+      isPriceHistorySource(records.get(historyId)?.source)
         ? snapshots.find(
             (snapshot): snapshot is History =>
               snapshot.kind === "history" &&

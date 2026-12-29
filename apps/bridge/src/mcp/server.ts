@@ -37,6 +37,16 @@ import {
 } from "./passthrough-proxy.js";
 import { DataSourceError } from "./providers/data-source-error.js";
 import {
+  DEFAULT_FUND_FLOW_DAYS,
+  EASTMONEY_FUND_FLOW_SOURCE,
+  type EastmoneyFundFlowOptions,
+  type EastmoneyFundFlowResult,
+  type FundFlowPeriod,
+  MAX_FUND_FLOW_DAYS,
+  MIN_FUND_FLOW_DAYS,
+  fetchEastmoneyFundFlow,
+} from "./providers/eastmoney-fund-flow.js";
+import {
   ALL_MACRO_SERIES_IDS,
   MARKET_PRESET_NAMES,
   type MacroSeriesOptions,
@@ -47,6 +57,21 @@ import {
   fetchMacroSeries,
   fetchYahooMarketView,
 } from "./providers/market-macro.js";
+import {
+  CONTROLLED_FIND_INSTRUMENT_SOURCES,
+  CONTROLLED_PRICE_HISTORY_SOURCES,
+  CONTROLLED_QUOTE_SOURCES,
+  INSTRUMENT_SEARCH_SOURCES,
+  type InstrumentSearchSource,
+  MARKET_DATA_SOURCES,
+  type MarketRouterProviders,
+  type PriceHistoryDataSource,
+  QUOTE_DATA_SOURCES,
+  type QuoteDataSource,
+  fetchRoutedPriceHistory,
+  fetchRoutedQuote,
+  searchRoutedInstruments,
+} from "./providers/market-router.js";
 import {
   type PredictionMarketSearchOptions,
   type PredictionMarketSearchResult,
@@ -61,6 +86,7 @@ import {
   type SecStatementsResult,
   fetchSecStatements,
 } from "./providers/sec-edgar.js";
+import { expectedMarketTitle } from "./providers/symbol-normalizer.js";
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const isDateString = (value: unknown): value is string => {
   if (typeof value !== "string" || !ISO_DATE_RE.test(value)) return false;
@@ -74,7 +100,6 @@ const isUnitString = (value: unknown): value is string =>
 import { compsRequest, fetchYahooComps, yahooCompsTitle } from "./providers/yahoo-comps.js";
 import {
   fetchYahooCorporateActions,
-  fetchYahooInstruments,
   fetchYahooNews,
   validActionWindow,
 } from "./providers/yahoo-research.js";
@@ -87,15 +112,11 @@ import {
   summaryTicker,
   yahooSummaryTitle,
 } from "./providers/yahoo-summary.js";
-import {
-  type YahooPriceHistoryOptions,
-  type YahooPriceHistoryResult,
-  type YahooPriceInterval,
-  type YahooPriceRange,
-  type YahooProviderOptions,
-  type YahooQuoteResult,
-  fetchYahooPriceHistory,
-  fetchYahooQuote,
+import type {
+  YahooPriceHistoryOptions,
+  YahooPriceInterval,
+  YahooPriceRange,
+  YahooProviderOptions,
 } from "./providers/yahoo.js";
 import {
   ID as EVIDENCE_ID_RE,
@@ -121,6 +142,7 @@ const DEDUP_CACHEABLE_TOOLS: ReadonlySet<string> = new Set([
   "yahoo_estimates",
   "yahoo_comps",
   "yahoo_news",
+  "eastmoney_fund_flow",
   "longport_financial_report",
   "longport_financial_report_latest",
   "longport_filings",
@@ -277,6 +299,8 @@ export type RunAgentHandler = (request: RunAgentRequest) => Promise<RunAgentResu
 export interface BuiltinDataProviders {
   yahooQuote?: (ticker: string, options?: YahooProviderOptions) => Promise<unknown>;
   yahooPriceHistory?: (ticker: string, options?: YahooPriceHistoryOptions) => Promise<unknown>;
+  marketRouter?: MarketRouterProviders | undefined;
+  eastmoneyFundFlow?: (options: EastmoneyFundFlowOptions) => Promise<EastmoneyFundFlowResult>;
   marketView?: (options?: MarketViewOptions) => Promise<unknown>;
   macroSeries?: (options: MacroSeriesOptions) => Promise<unknown>;
   predictionMarkets?: (options: PredictionMarketSearchOptions) => Promise<unknown>;
@@ -450,11 +474,20 @@ const BUILTIN_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "yahoo_quote",
     description:
-      "Fetch latest market quote from Yahoo Finance. Automatically persisted to the session evidence ledger as ev_<8hex>.",
+      'Fetch latest market quote with automatic multi-market routing (Tencent/Eastmoney/Yahoo for A-shares & HK equities, Yahoo for US equities, OKX/Binance/Yahoo for crypto). Optional "source" overrides routing without silent fallback. Automatically persisted to the session evidence ledger as ev_<8hex>.',
     inputSchema: {
       type: "object",
       properties: {
-        ticker: { type: "string", description: "Stock ticker symbol (e.g. AAPL, MSFT, 0700.HK)." },
+        ticker: {
+          type: "string",
+          description: "Stock or crypto ticker symbol (e.g. AAPL, 600519.SH, 0700.HK, BTC-USD).",
+        },
+        source: {
+          type: "string",
+          enum: [...QUOTE_DATA_SOURCES],
+          description:
+            'Optional data source override (default "auto"). Explicit source disables fallback.',
+        },
       },
       required: ["ticker"],
     },
@@ -462,11 +495,14 @@ const BUILTIN_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "yahoo_price_history",
     description:
-      'Fetch Yahoo Finance provider OHLCV plus independent split/dividend-adjusted research bars at "adjusted" (dates, closes, highs, lows, status, coverage, currency, interval, perYear). Use {"ref":"ev_<8hex>","path":"adjusted"} for risk, portfolios and indicators or matching adjusted.dates/adjusted.closes slices. Null adjusted prices are gaps; incomplete bars are excluded; coverage remains unknown. Original closes are for chart/quote comparisons. Automatically persisted as ev_<8hex>.',
+      'Fetch market OHLCV plus independent split/dividend-adjusted research bars at "adjusted" (dates, closes, highs, lows, status, coverage, currency, interval, perYear) with automatic multi-market routing (Tencent/Eastmoney/Yahoo for A/HK, Yahoo/Sina for US daily, OKX/Binance/Yahoo for crypto). Note: Sina US fallback is unadjusted (for price/chart reference only, not adjusted return/risk calculations) and OKX/Binance crypto bars are denominated in USDT. Use {"ref":"ev_<8hex>","path":"adjusted"} for risk, portfolios and indicators. Automatically persisted as ev_<8hex>.',
     inputSchema: {
       type: "object",
       properties: {
-        ticker: { type: "string", description: "Stock ticker symbol (e.g. AAPL)." },
+        ticker: {
+          type: "string",
+          description: "Stock or crypto ticker symbol (e.g. AAPL, 600519.SH, 0700.HK, BTC-USD).",
+        },
         range: {
           type: "string",
           enum: ["5d", "1mo", "3mo", "6mo", "1y", "2y", "5y", "10y", "ytd", "max"],
@@ -474,6 +510,12 @@ const BUILTIN_TOOLS: readonly McpToolDefinition[] = [
         interval: {
           type: "string",
           enum: ["1d", "5d", "1wk", "1mo", "3mo"],
+        },
+        source: {
+          type: "string",
+          enum: [...MARKET_DATA_SOURCES],
+          description:
+            'Optional data source override (default "auto"). Explicit source disables fallback.',
         },
       },
       required: ["ticker"],
@@ -502,11 +544,45 @@ const BUILTIN_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "yahoo_find_instrument",
     description:
-      "Search Yahoo Finance instrument identity (up to 12 candidates); verify the exchange and symbol before fetching financial data. Search results are observed at collection time, coverage unknown. Automatically recorded as evidence.",
+      "Search instrument identity (up to 12 candidates) with automatic routing (Eastmoney for Chinese names and 6-digit A-share codes, Yahoo for English/global symbols). Verify exchange and symbol before fetching financial data. Search results are observed at collection time, coverage unknown. Automatically recorded as evidence.",
     inputSchema: {
       type: "object",
-      properties: { query: { type: "string", minLength: 1, maxLength: 80 } },
+      properties: {
+        query: { type: "string", minLength: 1, maxLength: 80 },
+        source: {
+          type: "string",
+          enum: [...INSTRUMENT_SEARCH_SOURCES],
+          description: 'Optional search source override (default "auto").',
+        },
+      },
       required: ["query"],
+    },
+  },
+  {
+    name: "eastmoney_fund_flow",
+    description:
+      "Fetch free Eastmoney A-share (SH/SZ/BJ) and HK equity capital flow (main, super-large, large, medium, small net inflows and summary). Supports A-share and HK equity symbols only. Automatically persisted as ev_<8hex>.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ticker: {
+          type: "string",
+          maxLength: 32,
+          description: "A-share or HK equity symbol (e.g. 600519.SH, 000001.SZ, 0700.HK).",
+        },
+        period: {
+          type: "string",
+          enum: ["daily", "min"],
+          description: 'Capital flow cadence: "daily" (default) or "min".',
+        },
+        days: {
+          type: "integer",
+          minimum: MIN_FUND_FLOW_DAYS,
+          maximum: MAX_FUND_FLOW_DAYS,
+          description: `Number of recent points to return (${MIN_FUND_FLOW_DAYS}–${MAX_FUND_FLOW_DAYS}, default ${DEFAULT_FUND_FLOW_DAYS}).`,
+        },
+      },
+      required: ["ticker"],
     },
   },
   {
@@ -2073,6 +2149,8 @@ export class AnchorMcpHttpServer {
         return await this.handleYahooSummary(run, rawArgs, "ownership");
       case "yahoo_comps":
         return await this.handleYahooComps(run, rawArgs);
+      case "eastmoney_fund_flow":
+        return await this.handleEastmoneyFundFlow(run, rawArgs);
       case "markets":
         return await this.handleMarkets(run, rawArgs);
       case "prediction_markets":
@@ -2990,21 +3068,72 @@ export class AnchorMcpHttpServer {
       };
     }
 
+    let source: QuoteDataSource | undefined;
+    if (rawArgs.source !== undefined) {
+      if (
+        typeof rawArgs.source !== "string" ||
+        !(QUOTE_DATA_SOURCES as readonly string[]).includes(rawArgs.source)
+      ) {
+        return {
+          result: textResult(
+            {
+              error: `Invalid source "${String(rawArgs.source)}". Expected one of: ${QUOTE_DATA_SOURCES.join(", ")}.`,
+              code: "INVALID_ARGUMENTS",
+            },
+            true,
+          ),
+          failed: true,
+          errorMessage: "Invalid source",
+        };
+      }
+      source = rawArgs.source as QuoteDataSource;
+    }
+
+    if (
+      this.options.providers?.yahooQuote &&
+      !this.options.providers.marketRouter &&
+      (source === undefined || source === "yahoo")
+    ) {
+      try {
+        const payload = await this.options.providers.yahooQuote(
+          ticker,
+          this.options.yahooProviderOptions,
+        );
+        return this.recordAndFormatDataTool(
+          run,
+          "yahoo_quote",
+          "yahoo:quote",
+          `Yahoo Finance Quote: ${ticker.toUpperCase()}`,
+          payload,
+        );
+      } catch (error) {
+        return this.recordDataGap(run, "yahoo_quote", "yahoo:quote", rawArgs, error);
+      }
+    }
+
     try {
-      const fn =
-        this.options.providers?.yahooQuote ??
-        ((t: string, opts?: YahooProviderOptions): Promise<YahooQuoteResult> =>
-          fetchYahooQuote(t, opts));
-      const payload = await fn(ticker, this.options.yahooProviderOptions);
+      const routed = await fetchRoutedQuote(ticker, {
+        ...this.options.yahooProviderOptions,
+        ...(source !== undefined ? { source } : {}),
+        ...(this.options.providers?.marketRouter
+          ? { providers: this.options.providers.marketRouter }
+          : {}),
+      });
       return this.recordAndFormatDataTool(
         run,
         "yahoo_quote",
-        "yahoo:quote",
-        `Yahoo Finance Quote: ${ticker.toUpperCase()}`,
-        payload,
+        routed.source,
+        routed.title,
+        routed.quote,
       );
     } catch (error) {
-      return this.recordDataGap(run, "yahoo_quote", "yahoo:quote", rawArgs, error);
+      const gapSource =
+        source && source !== "auto"
+          ? `${source}:quote`
+          : error instanceof DataSourceError && CONTROLLED_QUOTE_SOURCES.has(error.source)
+            ? error.source
+            : "yahoo:quote";
+      return this.recordDataGap(run, "yahoo_quote", gapSource, rawArgs, error);
     }
   }
 
@@ -3054,25 +3183,81 @@ export class AnchorMcpHttpServer {
       interval = rawArgs.interval as YahooPriceInterval;
     }
 
+    let source: PriceHistoryDataSource | undefined;
+    if (rawArgs.source !== undefined) {
+      if (
+        typeof rawArgs.source !== "string" ||
+        !(MARKET_DATA_SOURCES as readonly string[]).includes(rawArgs.source)
+      ) {
+        return {
+          result: textResult(
+            {
+              error: `Invalid source "${String(rawArgs.source)}". Expected one of: ${MARKET_DATA_SOURCES.join(", ")}.`,
+              code: "INVALID_ARGUMENTS",
+            },
+            true,
+          ),
+          failed: true,
+          errorMessage: "Invalid source",
+        };
+      }
+      source = rawArgs.source as PriceHistoryDataSource;
+    }
+
+    if (
+      this.options.providers?.yahooPriceHistory &&
+      !this.options.providers.marketRouter &&
+      (source === undefined || source === "yahoo")
+    ) {
+      try {
+        const payload = await this.options.providers.yahooPriceHistory(ticker, {
+          ...this.options.yahooProviderOptions,
+          ...(range !== undefined ? { range } : {}),
+          ...(interval !== undefined ? { interval } : {}),
+        });
+        return this.recordAndFormatDataTool(
+          run,
+          "yahoo_price_history",
+          "yahoo:price_history",
+          `Yahoo Finance Price History: ${ticker.toUpperCase()}`,
+          payload,
+        );
+      } catch (error) {
+        return this.recordDataGap(
+          run,
+          "yahoo_price_history",
+          "yahoo:price_history",
+          rawArgs,
+          error,
+        );
+      }
+    }
+
     try {
-      const fn =
-        this.options.providers?.yahooPriceHistory ??
-        ((t: string, opts?: YahooPriceHistoryOptions): Promise<YahooPriceHistoryResult> =>
-          fetchYahooPriceHistory(t, opts));
-      const payload = await fn(ticker, {
+      const routed = await fetchRoutedPriceHistory(ticker, {
         ...this.options.yahooProviderOptions,
         ...(range !== undefined ? { range } : {}),
         ...(interval !== undefined ? { interval } : {}),
+        ...(source !== undefined ? { source } : {}),
+        ...(this.options.providers?.marketRouter
+          ? { providers: this.options.providers.marketRouter }
+          : {}),
       });
       return this.recordAndFormatDataTool(
         run,
         "yahoo_price_history",
-        "yahoo:price_history",
-        `Yahoo Finance Price History: ${ticker.toUpperCase()}`,
-        payload,
+        routed.source,
+        routed.title,
+        routed.history,
       );
     } catch (error) {
-      return this.recordDataGap(run, "yahoo_price_history", "yahoo:price_history", rawArgs, error);
+      const gapSource =
+        source && source !== "auto"
+          ? `${source}:price_history`
+          : error instanceof DataSourceError && CONTROLLED_PRICE_HISTORY_SOURCES.has(error.source)
+            ? error.source
+            : "yahoo:price_history";
+      return this.recordDataGap(run, "yahoo_price_history", gapSource, rawArgs, error);
     }
   }
 
@@ -3089,22 +3274,144 @@ export class AnchorMcpHttpServer {
         errorMessage: "Invalid query",
       };
     }
-    const news = toolName === "yahoo_news";
-    const source = news ? "yahoo:news" : "yahoo:find_instrument";
+    if (toolName === "yahoo_news") {
+      try {
+        const payload = await fetchYahooNews(query.data, this.options.yahooProviderOptions);
+        return this.recordAndFormatDataTool(
+          run,
+          toolName,
+          "yahoo:news",
+          "Yahoo Finance News Metadata",
+          payload,
+        );
+      } catch (error) {
+        return this.recordDataGap(run, toolName, "yahoo:news", { query: query.data }, error);
+      }
+    }
+
+    let source: InstrumentSearchSource | undefined;
+    if (rawArgs.source !== undefined) {
+      if (
+        typeof rawArgs.source !== "string" ||
+        !(INSTRUMENT_SEARCH_SOURCES as readonly string[]).includes(rawArgs.source)
+      ) {
+        return {
+          result: textResult(
+            {
+              error: `Invalid source "${String(rawArgs.source)}". Expected one of: ${INSTRUMENT_SEARCH_SOURCES.join(", ")}.`,
+              code: "INVALID_ARGUMENTS",
+            },
+            true,
+          ),
+          failed: true,
+          errorMessage: "Invalid source",
+        };
+      }
+      source = rawArgs.source as InstrumentSearchSource;
+    }
+
     try {
-      const payload = await (news ? fetchYahooNews : fetchYahooInstruments)(
-        query.data,
-        this.options.yahooProviderOptions,
-      );
+      const routed = await searchRoutedInstruments(query.data, {
+        ...this.options.yahooProviderOptions,
+        includeLocalAliases: false,
+        ...(source !== undefined ? { source } : {}),
+        ...(this.options.providers?.marketRouter
+          ? { providers: this.options.providers.marketRouter }
+          : {}),
+      });
       return this.recordAndFormatDataTool(
         run,
         toolName,
-        source,
-        news ? "Yahoo Finance News Metadata" : "Yahoo Finance Instrument Search",
-        payload,
+        routed.source,
+        routed.title,
+        routed.payload,
       );
     } catch (error) {
-      return this.recordDataGap(run, toolName, source, { query: query.data }, error);
+      const gapSource =
+        source && source !== "auto"
+          ? `${source}:find_instrument`
+          : error instanceof DataSourceError && CONTROLLED_FIND_INSTRUMENT_SOURCES.has(error.source)
+            ? error.source
+            : "yahoo:find_instrument";
+      return this.recordDataGap(
+        run,
+        toolName,
+        gapSource,
+        { query: query.data, ...(source !== undefined ? { source } : {}) },
+        error,
+      );
+    }
+  }
+
+  private async handleEastmoneyFundFlow(
+    run: RunContext,
+    rawArgs: Record<string, unknown>,
+  ): Promise<InternalToolExecution> {
+    const tool = "eastmoney_fund_flow";
+    const source = EASTMONEY_FUND_FLOW_SOURCE;
+    const ticker = typeof rawArgs.ticker === "string" ? rawArgs.ticker.trim() : "";
+    const period = rawArgs.period;
+    const days = rawArgs.days;
+
+    const validTicker = ticker.length > 0 && ticker.length <= 32;
+    const validPeriod = period === undefined || period === "daily" || period === "min";
+    const validDays =
+      days === undefined ||
+      (typeof days === "number" &&
+        Number.isInteger(days) &&
+        days >= MIN_FUND_FLOW_DAYS &&
+        days <= MAX_FUND_FLOW_DAYS);
+
+    if (!validTicker || !validPeriod || !validDays) {
+      return {
+        result: textResult(
+          {
+            error: `Invalid eastmoney_fund_flow arguments: expected ticker (1–32 chars), optional period ("daily"|"min"), and optional days (${MIN_FUND_FLOW_DAYS}–${MAX_FUND_FLOW_DAYS}).`,
+            code: "INVALID_ARGUMENTS",
+          },
+          true,
+        ),
+        failed: true,
+        errorMessage: "Invalid eastmoney_fund_flow arguments",
+      };
+    }
+
+    try {
+      const provider =
+        this.options.providers?.eastmoneyFundFlow ??
+        ((opts: EastmoneyFundFlowOptions): Promise<EastmoneyFundFlowResult> =>
+          fetchEastmoneyFundFlow(opts));
+      const result = await provider({
+        ticker,
+        ...(period !== undefined ? { period: period as FundFlowPeriod } : {}),
+        ...(days !== undefined ? { days } : {}),
+        now: this.now,
+      });
+
+      if (result.coverage.empty || result.rows.length === 0) {
+        return this.recordDataGap(
+          run,
+          tool,
+          source,
+          rawArgs,
+          new DataSourceError({
+            source,
+            message: `Eastmoney fund flow returned no readable data points for "${result.ticker}" (${result.coverage.gapReason ?? "empty_klines"}).`,
+            guidance:
+              "东方财富未返回该标的的有效主力资金流记录（可能停牌、新上市或暂无资金流覆盖）。",
+          }),
+        );
+      }
+
+      return this.recordAndFormatDataTool(
+        run,
+        tool,
+        source,
+        expectedMarketTitle("eastmoney", "fund_flow", result.ticker),
+        result,
+      );
+    } catch (error) {
+      return this.recordDataGap(run, tool, source, rawArgs, error);
     }
   }
 
