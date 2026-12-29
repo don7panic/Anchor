@@ -42,6 +42,10 @@
    * `macro_series` 在 BLS 与 Treasury 之外扩展 13 个免 Key 白名单 FRED 序列（`GDPC1`、`PAYEMS`、`ICSA`、`PCEPILFE`、`CPILFESL`、`T10YIE`、`T5YIE`、`DFF`、`SOFR`、`T10Y2Y`、`BAMLH0A0HYM2`、`BAMLC0A0CM`、`VIXCLS`），固定请求 `https://fred.stlouisfed.org/graph/fredgraph.csv?id=<ID>`、`redirect: "error"`、15 秒超时与 10 MiB 响应上限，过滤 `"."`/非有限值并按输出窗口记录 `missingPeriods`。本地磁盘 TTL 缓存目录为 `ANCHOR_MARKET_DATA_DIR/macro`（缺省 `~/.anchor/market-data/macro`，`NODE_ENV === "test"` 默认禁用），采用 `.tmp` + `rename` 原子写入（TTL：daily 6h / weekly 24h / monthly & quarterly 72h），损坏 JSON 降级为实时拉取。
    * `markets` 预设扩展至 7 组（新增 `vix_term_structure`、`cross_asset`、`commodities`、`global_indices`），其中 `vix_term_structure` 基于 `^VIX` 与 `^VIX3M` 计算 `termStructure`（`contango`/`backwardation`/`flat`/`unknown` 及 5 点曲线）。
    * 出 Bridge 的 `evidence-view.ts` 对 `macro:series` 核验 `seriesId` 对应的 `source`/`frequency`/`unit`、合法 UTC 日期与精确 FRED CSV URL；对 `yahoo:markets` 执行 `yahooMarketsView` 严格白名单投影（`sampleScope.kind` 限 `user_symbols`/7 组预设/`yahoo_screener:<safe>`、`rows` 上限 50、固定 `https://finance.yahoo.com/markets/` 及 `termStructure` 4 态校验），剔除所有未知自由文本。
+12. **免费多市场数据源与零依赖受控 HTTP 路由**：
+   * A/港股（腾讯 `qt.gtimg.cn`/`web.ifzq.gtimg.cn`、东方财富 `push2`/`push2his`/`searchapi`）、美股日线兜底（新浪 `stock.finance.sina.com.cn`）、加密货币现货（OKX V5 `www.okx.com`、Binance V3 `api.binance.com`）与 A/港股资金流（`eastmoney_fund_flow`）全部采用零新增第三方依赖的受控 `safe-fetch.ts`（HTTPS 域名白名单、`redirect: "error"`、`AbortSignal` 超时联动、4 MiB 响应上限、原生 `TextDecoder("gb18030")`）与全局共享 per-host 串行 `rate-limiter.ts`。
+   * `market-router.ts` 按市场提供 `source: "auto"` 降级链与显式 `source` 指定（加密单源 3.5 秒超时快速降级 Yahoo）；`ParquetPriceStore` 按 `provider` 子目录隔离并同目录 `.tmp` 原子写入（仅 `yahoo` 只读兼容旧路径）。
+   * 复权与币种不变量：腾讯/东财 K 线提供双列口径（不复权 `closes` + 后复权 `adjusted`）并排除盘中未收盘柱；新浪美股日线诚实标注 `priceBasis: "unadjusted"` 且 `price-inputs.ts` 禁止其进入复权收益/风险计算；OKX/Binance 如实标注 `currency: "USDT"` 且与 `USD` 严格隔离。`evidence-view.ts`、`market-snapshot.ts`、`research-overview.ts` 统一复用受控源集合与官方 HTTPS `publicUrl` 白名单投影。
 
 ---
 
