@@ -921,6 +921,59 @@ function main(): void {
           return { stopReason: "end_turn" as const };
         }
 
+        if (scenario === "free-market-sources") {
+          const history = await callMcpTool(
+            mcpClient,
+            "yahoo_price_history",
+            { ticker: "600519.SS", range: "1mo", interval: "1d", source: "tencent" },
+            capture,
+          );
+          const fundFlow = await callMcpTool(
+            mcpClient,
+            "eastmoney_fund_flow",
+            { ticker: "600519.SS", period: "daily", days: 5 },
+            capture,
+          );
+          const cryptoQuote = await callMcpTool(
+            mcpClient,
+            "yahoo_quote",
+            { ticker: "BTC-USD", source: "okx" },
+            capture,
+          );
+
+          const hCite = history.evidenceId ? `[${history.evidenceId}]` : "";
+          const fCite = fundFlow.evidenceId ? `[${fundFlow.evidenceId}]` : "";
+          const cCite = cryptoQuote.evidenceId ? `[${cryptoQuote.evidenceId}]` : "";
+          const report = [
+            "# 多市场免费数据源研究报告",
+            "",
+            `贵州茅台（600519.SS）近期历史走势稳定 ${hCite}，主力资金呈现净流入 ${fCite}。`,
+            `同期比特币现货行情参考 OKX USDT 报价 ${cCite}。`,
+          ].join("\n");
+          const overview = JSON.stringify({
+            version: 1,
+            verdict: {
+              rating: "hold",
+              summary: "多市场免费数据源取证完成，腾讯历史行情、东财主力资金流与 OKX 报价已核验。",
+              evidenceIds: [history.evidenceId, fundFlow.evidenceId, cryptoQuote.evidenceId].filter(
+                (id): id is string => Boolean(id),
+              ),
+            },
+          });
+
+          await client.notify("session/update", {
+            sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: {
+                type: "text",
+                text: `<anchor-final>${report}</anchor-final><anchor-overview>${overview}</anchor-overview>`,
+              },
+            },
+          });
+          return { stopReason: "end_turn" as const };
+        }
+
         // Default scenario: "complete"
         await client.notify("session/update", {
           sessionId,

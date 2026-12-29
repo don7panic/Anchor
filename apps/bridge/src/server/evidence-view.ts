@@ -1,4 +1,15 @@
-import type { EvidenceRecord, ReportBundle, WorkbenchEvent } from "@anchor/shared";
+import {
+  type EvidenceRecord,
+  type ReportBundle,
+  type WorkbenchEvent,
+  marketSearchQuerySchema,
+  marketSymbolSchema,
+} from "@anchor/shared";
+import { EASTMONEY_SEARCH_SOURCE_URL } from "../mcp/providers/cn-hk-providers.js";
+import {
+  EASTMONEY_FUND_FLOW_SOURCE,
+  MAX_FUND_FLOW_DAYS,
+} from "../mcp/providers/eastmoney-fund-flow.js";
 import {
   FRED_SERIES,
   MACRO_SERIES_META,
@@ -32,38 +43,51 @@ const sourceView = (value: unknown) => {
   };
 };
 
+const quoteDataFields: readonly string[] = [
+  "price",
+  "changePercent",
+  "marketCap",
+  "currency",
+  "asOf",
+  "trailingPE",
+  "fiftyTwoWeekLow",
+  "fiftyTwoWeekHigh",
+];
+
+const priceHistoryDataFields: readonly string[] = [
+  "currency",
+  "dates",
+  "closes",
+  "opens",
+  "highs",
+  "lows",
+  "volumes",
+  "asOf",
+  "priceBasis",
+  "adjusted",
+  "status",
+  "interval",
+  "perYear",
+  "marketDate",
+  "coverage",
+  "missingAdjustedDates",
+  "missingObservationDates",
+  "possibleGapDates",
+  "excludedDates",
+];
+
 const dataFields: Record<string, readonly string[]> = {
-  "yahoo:quote": [
-    "price",
-    "changePercent",
-    "marketCap",
-    "currency",
-    "asOf",
-    "trailingPE",
-    "fiftyTwoWeekLow",
-    "fiftyTwoWeekHigh",
-  ],
-  "yahoo:price_history": [
-    "currency",
-    "dates",
-    "closes",
-    "opens",
-    "highs",
-    "lows",
-    "volumes",
-    "asOf",
-    "priceBasis",
-    "adjusted",
-    "status",
-    "interval",
-    "perYear",
-    "marketDate",
-    "coverage",
-    "missingAdjustedDates",
-    "missingObservationDates",
-    "possibleGapDates",
-    "excludedDates",
-  ],
+  "yahoo:quote": quoteDataFields,
+  "tencent:quote": quoteDataFields,
+  "eastmoney:quote": quoteDataFields,
+  "okx:quote": quoteDataFields,
+  "binance:quote": quoteDataFields,
+  "yahoo:price_history": priceHistoryDataFields,
+  "tencent:price_history": priceHistoryDataFields,
+  "eastmoney:price_history": priceHistoryDataFields,
+  "sina:price_history": priceHistoryDataFields,
+  "okx:price_history": priceHistoryDataFields,
+  "binance:price_history": priceHistoryDataFields,
   "yahoo:markets": [
     "view",
     "sampleScope",
@@ -226,7 +250,7 @@ const computeFields = [
 ];
 const numericString = /^-?\d{1,22}(?:\.\d{1,16})?%?$/;
 const dateString = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?$/;
-const units = /^(?:USD|HKD|CNY|EUR|JPY|GBP|SGD|CAD|AUD|shares|USD\/shares|pure)$/;
+const units = /^(?:USD|USDT|HKD|CNY|EUR|JPY|GBP|SGD|CAD|AUD|shares|USD\/shares|pure)$/;
 const dateFields = new Set([
   "asOf",
   "dates",
@@ -253,7 +277,7 @@ function project(value: unknown, fields: readonly string[], depth = 0, field = "
   if (field === "alignmentDroppedDates") return typeof value === "boolean" ? value : undefined;
   if (field === "priceBasis")
     return typeof value === "string" &&
-      ["provider_close", "split_dividend_adjusted", "unknown"].includes(value)
+      ["provider_close", "unadjusted", "split_dividend_adjusted", "unknown"].includes(value)
       ? value
       : undefined;
   if (field === "interval")
@@ -1045,10 +1069,343 @@ function publicUrl(url: string | null | undefined): string | null {
       /^\/event\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)?$/.test(parsed.pathname)
     )
       return parsed.href;
+    if (parsed.pathname.includes("..")) return null;
+    if (parsed.hostname === "gu.qq.com" && /^\/(?:sh|sz|hk)[a-z0-9]{4,8}$/i.test(parsed.pathname))
+      return parsed.href;
+    if (
+      parsed.hostname === "quote.eastmoney.com" &&
+      /^\/(?:center\/|(?:[a-z]{2}\d{6}|hk\/\d{5}|us\/[A-Za-z0-9._-]+)\.html)$/.test(parsed.pathname)
+    )
+      return parsed.href;
+    if (parsed.hostname === "data.eastmoney.com" && /^\/zjlx\/\d{6}\.html$/.test(parsed.pathname))
+      return parsed.href;
+    if (
+      parsed.hostname === "stock.finance.sina.com.cn" &&
+      /^\/usstock\/quotes\/[A-Za-z0-9._-]+\.html$/.test(parsed.pathname)
+    )
+      return parsed.href;
+    if (parsed.hostname === "www.okx.com" && /^\/trade-spot\/[a-z0-9-]+$/.test(parsed.pathname))
+      return parsed.href;
+    if (parsed.hostname === "www.binance.com" && /^\/en\/trade\/[A-Z0-9_]+$/.test(parsed.pathname))
+      return parsed.href;
   } catch {
     /* no public link */
   }
   return null;
+}
+
+const FUND_FLOW_TICKER_RE = /^(?:\d{6}\.(?:SS|SZ|BJ)|\d{4,5}\.HK)$/;
+const FUND_FLOW_SECID_RE = /^(?:[01]\.\d{6}|116\.\d{5})$/;
+const FUND_FLOW_MIN_TIME_RE = /^(\d{4}-\d{2}-\d{2})(?: (\d{2}):(\d{2})(?::(\d{2}))?)?$/;
+const FUND_FLOW_GAP_REASONS = new Set<string | null>([null, "empty_klines", "all_rows_malformed"]);
+const EASTMONEY_SEARCH_GAPS = new Set([
+  "search_coverage_unknown",
+  "invalid_or_missing_fields",
+  "result_limit",
+]);
+const SAFE_MARKET_KINDS = new Set([
+  "a_share",
+  "hk_equity",
+  "us_equity",
+  "crypto",
+  "index_or_other",
+]);
+
+function isValidFundFlowTime(value: unknown, period: "daily" | "min"): value is string {
+  if (typeof value !== "string") return false;
+  if (period === "daily") return isDate(value);
+  const match = FUND_FLOW_MIN_TIME_RE.exec(value);
+  if (!match?.[1] || !isDate(match[1])) return false;
+  if (match[2] !== undefined && match[3] !== undefined) {
+    const hour = Number(match[2]);
+    const minute = Number(match[3]);
+    const second = match[4] !== undefined ? Number(match[4]) : 0;
+    if (hour > 23 || minute > 59 || second > 59) return false;
+  }
+  return true;
+}
+
+function safeInstrumentLabel(value: unknown): string | null {
+  if (
+    typeof value !== "string" ||
+    value.length > 200 ||
+    value.trim().length === 0 ||
+    /[<>\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(value)
+  ) {
+    return null;
+  }
+  const trimmed = value.trim();
+  return /^[\p{L}\p{N}\p{M} .,&'’()/+%\-]+$/u.test(trimmed) &&
+    !trimmed.startsWith("/") &&
+    !trimmed.includes("//")
+    ? trimmed
+    : null;
+}
+
+function eastmoneyFundFlowView(rawPayload: unknown): Record<string, unknown> | null {
+  if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) return null;
+  const raw = rawPayload as Record<string, unknown>;
+  if (raw.provider !== undefined && raw.provider !== "eastmoney") return null;
+
+  const ticker =
+    typeof raw.ticker === "string" && FUND_FLOW_TICKER_RE.test(raw.ticker) ? raw.ticker : null;
+  const secid =
+    typeof raw.secid === "string" && FUND_FLOW_SECID_RE.test(raw.secid) ? raw.secid : null;
+  const currency = raw.currency === "CNY" || raw.currency === "HKD" ? raw.currency : null;
+  const period = raw.period === "daily" || raw.period === "min" ? raw.period : null;
+  const days =
+    typeof raw.days === "number" &&
+    Number.isInteger(raw.days) &&
+    raw.days >= 1 &&
+    raw.days <= MAX_FUND_FLOW_DAYS
+      ? raw.days
+      : null;
+  const asOf = macroTimestamp(raw.asOf);
+  const verifiedUrl = typeof raw.sourceUrl === "string" ? publicUrl(raw.sourceUrl) : null;
+  const validSourceUrl =
+    verifiedUrl !== null &&
+    (verifiedUrl.startsWith("https://data.eastmoney.com/zjlx/") ||
+      verifiedUrl.startsWith("https://quote.eastmoney.com/hk/"))
+      ? verifiedUrl
+      : null;
+
+  if (
+    !ticker ||
+    !secid ||
+    !currency ||
+    !period ||
+    days === null ||
+    !asOf ||
+    !validSourceUrl ||
+    !Array.isArray(raw.rows)
+  ) {
+    return null;
+  }
+
+  const rows: Array<Record<string, unknown>> = [];
+  for (const entry of raw.rows.slice(0, MAX_FUND_FLOW_DAYS)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const row = entry as Record<string, unknown>;
+    if (!isValidFundFlowTime(row.time, period)) continue;
+    const mainNetInflow =
+      typeof row.mainNetInflow === "number" && Number.isFinite(row.mainNetInflow)
+        ? row.mainNetInflow
+        : null;
+    const smallNetInflow =
+      typeof row.smallNetInflow === "number" && Number.isFinite(row.smallNetInflow)
+        ? row.smallNetInflow
+        : null;
+    const mediumNetInflow =
+      typeof row.mediumNetInflow === "number" && Number.isFinite(row.mediumNetInflow)
+        ? row.mediumNetInflow
+        : null;
+    const largeNetInflow =
+      typeof row.largeNetInflow === "number" && Number.isFinite(row.largeNetInflow)
+        ? row.largeNetInflow
+        : null;
+    const superLargeNetInflow =
+      typeof row.superLargeNetInflow === "number" && Number.isFinite(row.superLargeNetInflow)
+        ? row.superLargeNetInflow
+        : null;
+    if (
+      mainNetInflow === null ||
+      smallNetInflow === null ||
+      mediumNetInflow === null ||
+      largeNetInflow === null ||
+      superLargeNetInflow === null
+    ) {
+      continue;
+    }
+
+    const mainNetInflowPct =
+      row.mainNetInflowPct === undefined ? null : finiteOrNull(row.mainNetInflowPct);
+    const smallNetInflowPct =
+      row.smallNetInflowPct === undefined ? null : finiteOrNull(row.smallNetInflowPct);
+    const mediumNetInflowPct =
+      row.mediumNetInflowPct === undefined ? null : finiteOrNull(row.mediumNetInflowPct);
+    const largeNetInflowPct =
+      row.largeNetInflowPct === undefined ? null : finiteOrNull(row.largeNetInflowPct);
+    const superLargeNetInflowPct =
+      row.superLargeNetInflowPct === undefined ? null : finiteOrNull(row.superLargeNetInflowPct);
+    const close = row.close === undefined ? null : finiteOrNull(row.close);
+    const changePct = row.changePct === undefined ? null : finiteOrNull(row.changePct);
+    if (
+      mainNetInflowPct === undefined ||
+      smallNetInflowPct === undefined ||
+      mediumNetInflowPct === undefined ||
+      largeNetInflowPct === undefined ||
+      superLargeNetInflowPct === undefined ||
+      close === undefined ||
+      changePct === undefined
+    ) {
+      continue;
+    }
+
+    rows.push({
+      time: row.time,
+      mainNetInflow,
+      smallNetInflow,
+      mediumNetInflow,
+      largeNetInflow,
+      superLargeNetInflow,
+      mainNetInflowPct,
+      smallNetInflowPct,
+      mediumNetInflowPct,
+      largeNetInflowPct,
+      superLargeNetInflowPct,
+      close,
+      changePct,
+    });
+  }
+
+  if (!raw.summary || typeof raw.summary !== "object" || Array.isArray(raw.summary)) return null;
+  const s = raw.summary as Record<string, unknown>;
+  const latestMainNetInflow =
+    s.latestMainNetInflow === undefined ? null : finiteOrNull(s.latestMainNetInflow);
+  const averageMainNetInflow =
+    s.averageMainNetInflow === undefined ? null : finiteOrNull(s.averageMainNetInflow);
+  const latestTime =
+    s.latestTime === null || s.latestTime === undefined
+      ? null
+      : isValidFundFlowTime(s.latestTime, period)
+        ? s.latestTime
+        : undefined;
+  if (
+    typeof s.pointCount !== "number" ||
+    !Number.isInteger(s.pointCount) ||
+    s.pointCount < 0 ||
+    typeof s.totalMainNetInflow !== "number" ||
+    !Number.isFinite(s.totalMainNetInflow) ||
+    typeof s.totalSmallNetInflow !== "number" ||
+    !Number.isFinite(s.totalSmallNetInflow) ||
+    typeof s.totalMediumNetInflow !== "number" ||
+    !Number.isFinite(s.totalMediumNetInflow) ||
+    typeof s.totalLargeNetInflow !== "number" ||
+    !Number.isFinite(s.totalLargeNetInflow) ||
+    typeof s.totalSuperLargeNetInflow !== "number" ||
+    !Number.isFinite(s.totalSuperLargeNetInflow) ||
+    latestMainNetInflow === undefined ||
+    averageMainNetInflow === undefined ||
+    latestTime === undefined ||
+    typeof s.positiveMainDays !== "number" ||
+    !Number.isInteger(s.positiveMainDays) ||
+    s.positiveMainDays < 0 ||
+    typeof s.negativeMainDays !== "number" ||
+    !Number.isInteger(s.negativeMainDays) ||
+    s.negativeMainDays < 0
+  ) {
+    return null;
+  }
+
+  const projected: Record<string, unknown> = {
+    provider: "eastmoney",
+    ticker,
+    secid,
+    currency,
+    period,
+    days,
+    rows,
+    summary: {
+      pointCount: s.pointCount,
+      totalMainNetInflow: s.totalMainNetInflow,
+      totalSmallNetInflow: s.totalSmallNetInflow,
+      totalMediumNetInflow: s.totalMediumNetInflow,
+      totalLargeNetInflow: s.totalLargeNetInflow,
+      totalSuperLargeNetInflow: s.totalSuperLargeNetInflow,
+      latestMainNetInflow,
+      latestTime,
+      averageMainNetInflow,
+      positiveMainDays: s.positiveMainDays,
+      negativeMainDays: s.negativeMainDays,
+    },
+    asOf,
+    sourceUrl: validSourceUrl,
+  };
+
+  if (raw.coverage && typeof raw.coverage === "object" && !Array.isArray(raw.coverage)) {
+    const c = raw.coverage as Record<string, unknown>;
+    if (
+      c.source === EASTMONEY_FUND_FLOW_SOURCE &&
+      typeof c.requestedDays === "number" &&
+      Number.isInteger(c.requestedDays) &&
+      c.requestedDays >= 1 &&
+      c.requestedDays <= MAX_FUND_FLOW_DAYS &&
+      typeof c.returnedPoints === "number" &&
+      Number.isInteger(c.returnedPoints) &&
+      c.returnedPoints >= 0 &&
+      typeof c.droppedMalformedRows === "number" &&
+      Number.isInteger(c.droppedMalformedRows) &&
+      c.droppedMalformedRows >= 0 &&
+      typeof c.empty === "boolean" &&
+      (c.gapReason === null ||
+        (typeof c.gapReason === "string" && FUND_FLOW_GAP_REASONS.has(c.gapReason)))
+    ) {
+      projected.coverage = {
+        source: EASTMONEY_FUND_FLOW_SOURCE,
+        requestedDays: c.requestedDays,
+        returnedPoints: c.returnedPoints,
+        droppedMalformedRows: c.droppedMalformedRows,
+        empty: c.empty,
+        gapReason: c.gapReason,
+      };
+    }
+  }
+
+  return projected;
+}
+
+function eastmoneyFindInstrumentView(rawPayload: unknown): Record<string, unknown> | null {
+  if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) return null;
+  const raw = rawPayload as Record<string, unknown>;
+  const collectedAt = macroTimestamp(raw.collectedAt);
+  const query = marketSearchQuerySchema.safeParse(raw.query);
+  if (!collectedAt || !query.success || !Array.isArray(raw.results)) return null;
+  if (
+    raw.sourceUrl !== undefined &&
+    publicUrl(String(raw.sourceUrl)) !== EASTMONEY_SEARCH_SOURCE_URL
+  ) {
+    return null;
+  }
+
+  const results: Array<Record<string, unknown>> = [];
+  const seen = new Set<string>();
+  for (const entry of raw.results.slice(0, 12)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const item = entry as Record<string, unknown>;
+    const sym = marketSymbolSchema.safeParse(item.symbol);
+    if (!sym.success || sym.data === "." || sym.data === ".." || seen.has(sym.data)) continue;
+    seen.add(sym.data);
+    const name = safeInstrumentLabel(item.name);
+    const exchange = safeInstrumentLabel(item.exchange);
+    const market =
+      typeof item.market === "string" && SAFE_MARKET_KINDS.has(item.market)
+        ? item.market
+        : undefined;
+    results.push({
+      symbol: sym.data,
+      name,
+      exchange,
+      ...(market !== undefined ? { market } : {}),
+    });
+  }
+
+  const gaps = Array.isArray(raw.gaps)
+    ? raw.gaps
+        .filter((v): v is string => typeof v === "string" && EASTMONEY_SEARCH_GAPS.has(v))
+        .slice(0, EASTMONEY_SEARCH_GAPS.size)
+    : [];
+
+  return {
+    provider: "eastmoney",
+    query: query.data,
+    collectedAt,
+    asOf: collectedAt,
+    asOfBasis: "collection_time",
+    limit: 12,
+    sourceUrl: EASTMONEY_SEARCH_SOURCE_URL,
+    results,
+    gaps: [...new Set(["search_coverage_unknown", ...gaps])],
+  };
 }
 
 const MAX_AGENT_REPORT_BYTES = 64 * 1024;
@@ -1259,19 +1616,24 @@ export function evidenceView(record: EvidenceRecord): EvidenceRecord {
   const research =
     record.kind === "data" &&
     ["yahoo:find_instrument", "yahoo:news", "yahoo:corporate_actions"].includes(record.source);
+  const eastmoneySearch = record.kind === "data" && record.source === "eastmoney:find_instrument";
   const projected = research
     ? projectYahooResearch(record.source, record.rawPayload)
-    : record.kind === "data" && record.source === "macro:series"
-      ? macroSeriesView(record.rawPayload)
-      : record.kind === "data" && record.source === "sec:statements"
-        ? secStatementsView(record.rawPayload)
-        : record.kind === "data" && record.source === "yahoo:markets"
-          ? yahooMarketsView(record.rawPayload)
-          : record.kind === "data" && record.source === "polymarket:prediction_markets"
-            ? predictionMarketView(record.rawPayload)
-            : fields
-              ? (project(record.rawPayload, fields) ?? null)
-              : null;
+    : eastmoneySearch
+      ? eastmoneyFindInstrumentView(record.rawPayload)
+      : record.kind === "data" && record.source === EASTMONEY_FUND_FLOW_SOURCE
+        ? eastmoneyFundFlowView(record.rawPayload)
+        : record.kind === "data" && record.source === "macro:series"
+          ? macroSeriesView(record.rawPayload)
+          : record.kind === "data" && record.source === "sec:statements"
+            ? secStatementsView(record.rawPayload)
+            : record.kind === "data" && record.source === "yahoo:markets"
+              ? yahooMarketsView(record.rawPayload)
+              : record.kind === "data" && record.source === "polymarket:prediction_markets"
+                ? predictionMarketView(record.rawPayload)
+                : fields
+                  ? (project(record.rawPayload, fields) ?? null)
+                  : null;
   const raw = record.rawPayload as Record<string, unknown> | null;
   const dcfInputs =
     record.kind === "compute" && record.source === "quant:dcf" && raw?.dcfInputs !== undefined
@@ -1294,7 +1656,7 @@ export function evidenceView(record: EvidenceRecord): EvidenceRecord {
       : undefined;
   return {
     ...record,
-    ...(research &&
+    ...((research || eastmoneySearch) &&
     projected &&
     typeof projected === "object" &&
     "asOf" in projected &&

@@ -488,4 +488,189 @@ describe("AR-03 optional report metadata", () => {
     expect(res?.verdict?.risks).toBeUndefined();
     expect(res?.riskExecution?.rules).toBeUndefined();
   });
+
+  it("EV-06: supports multi-source USDT/CNY snapshots, transitive history citations, and multi-source quote metrics", () => {
+    const tencentQuote: EvidenceRecord = {
+      ...quote,
+      evidenceId: "ev_1111aaaa",
+      source: "tencent:quote",
+      title: "Tencent Finance Quote: 600519.SS",
+      url: "https://gu.qq.com/sh600519",
+      asOf: "2026-12-19T07:00:00.000Z",
+      rawPayload: {
+        ticker: "600519.SS",
+        shortName: "贵州茅台",
+        marketTimeKnown: true,
+        marketSymbolKnown: true,
+        price: 1520.5,
+        currency: "CNY",
+        asOf: "2026-12-19T07:00:00.000Z",
+        changePercent: 1.12,
+      },
+    };
+    const tencentHistory: EvidenceRecord = {
+      ...history,
+      evidenceId: "ev_2222bbbb",
+      source: "tencent:price_history",
+      title: "Tencent Finance Price History: 600519.SS",
+      url: "https://gu.qq.com/sh600519",
+      asOf: "2026-12-19T07:00:00.000Z",
+      rawPayload: {
+        ticker: "600519.SS",
+        marketTimeKnown: true,
+        marketSymbolKnown: true,
+        currency: "CNY",
+        asOf: "2026-12-19T07:00:00.000Z",
+        interval: "1d",
+        priceBasis: "provider_close",
+        dates: ["2026-12-18", "2026-12-19"],
+        closes: [1500, 1520.5],
+        volumes: [100_000, 120_000],
+      },
+    };
+    const okxQuote: EvidenceRecord = {
+      ...quote,
+      evidenceId: "ev_3333cccc",
+      source: "okx:quote",
+      title: "OKX Quote: BTC-USD",
+      url: "https://www.okx.com/trade-spot/btc-usdt",
+      asOf: "2026-12-19T12:00:00.000Z",
+      rawPayload: {
+        ticker: "BTC-USD",
+        marketTimeKnown: true,
+        marketSymbolKnown: true,
+        price: 95_000,
+        currency: "USDT",
+        asOf: "2026-12-19T12:00:00.000Z",
+        changePercent: 2.5,
+      },
+    };
+    const sinaHistory: EvidenceRecord = {
+      ...history,
+      evidenceId: "ev_4444dddd",
+      source: "sina:price_history",
+      title: "Sina Finance Price History: AAPL",
+      url: "https://stock.finance.sina.com.cn/usstock/quotes/AAPL.html",
+      asOf: "2026-12-19T21:00:00.000Z",
+      rawPayload: {
+        ticker: "AAPL",
+        marketTimeKnown: true,
+        marketSymbolKnown: true,
+        currency: "USD",
+        asOf: "2026-12-19T21:00:00.000Z",
+        interval: "1d",
+        priceBasis: "unadjusted",
+        dates: ["2026-12-18", "2026-12-19"],
+        closes: [240, 242],
+      },
+    };
+    const riskCompute: EvidenceRecord = {
+      ...quote,
+      evidenceId: "ev_5555eeee",
+      kind: "compute",
+      source: "quant:risk",
+      title: "Risk Metrics",
+      url: null,
+      asOf: "2026-12-19T12:05:00.000Z",
+      rawPayload: {
+        inputEvidenceIds: [tencentHistory.evidenceId],
+        riskPriceHistoryEvidenceId: tencentHistory.evidenceId,
+        volatility_pct: 18.5,
+      },
+    };
+
+    // Individual snapshots validate strictly
+    expect(marketEvidenceSnapshot(tencentQuote)).toMatchObject({
+      kind: "quote",
+      symbol: "600519.SS",
+      currency: "CNY",
+      name: "贵州茅台",
+      quote: { price: 1520.5, changePercent: 1.12 },
+    });
+    expect(marketEvidenceSnapshot(okxQuote)).toMatchObject({
+      kind: "quote",
+      symbol: "BTC-USD",
+      currency: "USDT",
+      quote: { price: 95_000, changePercent: 2.5 },
+    });
+    expect(marketEvidenceSnapshot(sinaHistory)).toMatchObject({
+      kind: "history",
+      symbol: "AAPL",
+      currency: "USD",
+      priceBasis: "unadjusted",
+    });
+
+    // Reject mismatched title or URL on new controlled sources
+    expect(
+      marketEvidenceSnapshot({ ...tencentQuote, url: "https://finance.yahoo.com/quote/600519.SS" }),
+    ).toBeUndefined();
+    expect(
+      marketEvidenceSnapshot({ ...okxQuote, title: "Yahoo Finance Quote: BTC-USD" }),
+    ).toBeUndefined();
+
+    // Transitive citation: report cites tencentQuote, okxQuote, and riskCompute (NOT tencentHistory directly)
+    const multiBundle = bundle(
+      [tencentQuote, tencentHistory, okxQuote, sinaHistory, riskCompute],
+      "Report [ev_1111aaaa] [ev_3333cccc] [ev_4444dddd] [ev_5555eeee]",
+    );
+    const snapshots = frozenMarketSnapshots(multiBundle);
+    expect(snapshots.map((s) => `${s.kind}:${s.symbol}:${s.currency}`)).toEqual([
+      "quote:600519.SS:CNY",
+      "history:600519.SS:CNY",
+      "quote:BTC-USD:USDT",
+      "history:AAPL:USD",
+    ]);
+
+    // matchesMetric accepts tencent:quote (CNY) and okx:quote (USDT), rejects wrong currency (USD for USDT)
+    const multiOverview = {
+      version: 1,
+      analyses: [
+        {
+          dimension: "fundamentals" as const,
+          summary: "Multi-source quotes",
+          evidenceIds: [tencentQuote.evidenceId, okxQuote.evidenceId],
+          metrics: [
+            {
+              label: "price",
+              value: 1520.5,
+              unit: "CNY",
+              asOf: tencentQuote.asOf,
+              evidenceId: tencentQuote.evidenceId,
+            },
+            {
+              label: "price",
+              value: 95_000,
+              unit: "USDT",
+              asOf: okxQuote.asOf,
+              evidenceId: okxQuote.evidenceId,
+            },
+            {
+              label: "price",
+              value: 95_000,
+              unit: "USD",
+              asOf: okxQuote.asOf,
+              evidenceId: okxQuote.evidenceId,
+            },
+          ],
+        },
+      ],
+    };
+    const validated = validatedOverview(multiOverview, multiBundle);
+    expect(validated?.analyses?.[0]?.metrics).toEqual([
+      {
+        label: "price",
+        value: 1520.5,
+        unit: "CNY",
+        asOf: tencentQuote.asOf,
+        evidenceId: tencentQuote.evidenceId,
+      },
+      {
+        label: "price",
+        value: 95_000,
+        unit: "USDT",
+        asOf: okxQuote.asOf,
+        evidenceId: okxQuote.evidenceId,
+      },
+    ]);
+  });
 });

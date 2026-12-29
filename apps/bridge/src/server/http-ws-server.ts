@@ -56,6 +56,7 @@ import type { AnchorRepository } from "../db/repository.js";
 import type { LongbridgeOAuth } from "../mcp/longbridge-oauth.js";
 import type { LongportLifecycle } from "../mcp/longport-lifecycle.js";
 import { syncLongbridgePortfolio } from "../mcp/portfolio-sync.js";
+import { FREE_MARKET_SOURCE_DESCRIPTORS } from "../mcp/providers/market-router.js";
 import type { AnchorMcpHttpServer } from "../mcp/server.js";
 import type { RunManager } from "../orchestrator/run-manager.js";
 import { listSkillSummaries } from "../skills/loader.js";
@@ -752,7 +753,7 @@ export class AnchorHttpWsServer {
         sendJson(res, 200, body);
       } catch (error) {
         sendJson(res, error instanceof MarketTimeoutError ? 504 : 502, {
-          error: "Yahoo Finance 行情查询失败，请稍后重试。",
+          error: "行情数据源查询失败，请稍后重试。",
           errorCode: "DATA_SOURCE_ERROR",
           guidance: "请确认网络连接或稍后重试。",
         });
@@ -1225,7 +1226,10 @@ export class AnchorHttpWsServer {
       config.longport.transport = this.options.longport.transport;
       config.longport.runtime = this.options.longport.status;
     }
-    return config;
+    return {
+      ...config,
+      freeMarketSources: [...FREE_MARKET_SOURCE_DESCRIPTORS],
+    };
   }
 
   private async handleUpdateDatasources(req: IncomingMessage, res: ServerResponse): Promise<void> {

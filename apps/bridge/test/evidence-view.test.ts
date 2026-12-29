@@ -609,3 +609,351 @@ it("TC-A5: preserves Longbridge financial report indicator metadata fields in ev
     ],
   });
 });
+
+it("EV-04: projects multi-source quotes, unadjusted/USDT histories, and enforces official HTTPS publicUrl whitelist", () => {
+  const okxQuote: EvidenceRecord = {
+    ...record,
+    source: "okx:quote",
+    title: "OKX Quote: BTC-USD",
+    url: "https://www.okx.com/trade-spot/btc-usdt",
+    rawPayload: {
+      price: 95_000.25,
+      currency: "USDT",
+      changePercent: 1.5,
+      asOf: "2026-12-29T10:00:00.000Z",
+      secret: "drop-me",
+      freeText: "<script>alert(1)</script>",
+    },
+  };
+  expect(evidenceView(okxQuote)).toMatchObject({
+    url: "https://www.okx.com/trade-spot/btc-usdt",
+    rawPayload: {
+      price: 95_000.25,
+      currency: "USDT",
+      changePercent: 1.5,
+      asOf: "2026-12-29T10:00:00.000Z",
+    },
+  });
+
+  const sinaHistory: EvidenceRecord = {
+    ...record,
+    source: "sina:price_history",
+    title: "Sina Finance Price History: AAPL",
+    url: "https://stock.finance.sina.com.cn/usstock/quotes/AAPL.html",
+    rawPayload: {
+      currency: "USD",
+      priceBasis: "unadjusted",
+      interval: "1d",
+      dates: ["2026-12-28"],
+      closes: [240.5],
+      asOf: "2026-12-28T21:00:00.000Z",
+      leaked: "hidden",
+    },
+  };
+  expect(evidenceView(sinaHistory)).toMatchObject({
+    url: "https://stock.finance.sina.com.cn/usstock/quotes/AAPL.html",
+    rawPayload: {
+      currency: "USD",
+      priceBasis: "unadjusted",
+      interval: "1d",
+      dates: ["2026-12-28"],
+      closes: [240.5],
+      asOf: "2026-12-28T21:00:00.000Z",
+    },
+  });
+
+  const allowedUrls: Array<[string, string]> = [
+    ["tencent:quote", "https://gu.qq.com/sh600519"],
+    ["tencent:price_history", "https://gu.qq.com/hk00700"],
+    ["eastmoney:quote", "https://quote.eastmoney.com/sh600519.html"],
+    ["eastmoney:price_history", "https://quote.eastmoney.com/hk/00700.html"],
+    ["eastmoney:quote", "https://quote.eastmoney.com/us/BRK-B.html"],
+    ["binance:quote", "https://www.binance.com/en/trade/BTC_USDT"],
+    ["binance:price_history", "https://www.binance.com/en/trade/ETH_USDT"],
+  ];
+  for (const [source, url] of allowedUrls) {
+    const view = evidenceView({
+      ...record,
+      source,
+      url,
+      rawPayload: { price: 100, currency: "CNY", secret: "drop" },
+    });
+    expect(view.url).toBe(url);
+    expect(view.rawPayload).not.toHaveProperty("secret");
+  }
+
+  const disallowedUrls = [
+    "http://gu.qq.com/sh600519",
+    "javascript:alert(1)",
+    "https://evil.example/sh600519",
+    "https://gu.qq.com/sh600519?token=1",
+    "https://quote.eastmoney.com/us/../etc.html",
+    "https://stock.finance.sina.com.cn/usstock/quotes/..html",
+    "https://www.okx.com:8443/trade-spot/btc-usdt",
+    "https://user:pass@www.binance.com/en/trade/BTC_USDT",
+    "https://data.eastmoney.com/zjlx/600519.html#frag",
+  ];
+  for (const badUrl of disallowedUrls) {
+    expect(evidenceView({ ...okxQuote, url: badUrl }).url).toBeNull();
+  }
+});
+
+it("EV-04: projects eastmoney:fund_flow with strict whitelist and strips free text / unsafe URLs", () => {
+  const fundFlow: EvidenceRecord = {
+    ...record,
+    source: "eastmoney:fund_flow",
+    title: "Eastmoney Fund Flow: 600519.SS",
+    url: "https://data.eastmoney.com/zjlx/600519.html",
+    rawPayload: {
+      provider: "eastmoney",
+      ticker: "600519.SS",
+      secid: "1.600519",
+      name: "<script>alert(1)</script>贵州茅台",
+      currency: "CNY",
+      period: "daily",
+      days: 30,
+      rows: [
+        {
+          time: "2026-12-28",
+          mainNetInflow: 120_000_000,
+          smallNetInflow: -50_000_000,
+          mediumNetInflow: -70_000_000,
+          largeNetInflow: 40_000_000,
+          superLargeNetInflow: 80_000_000,
+          mainNetInflowPct: 3.2,
+          smallNetInflowPct: -1.1,
+          mediumNetInflowPct: -2.1,
+          largeNetInflowPct: 1.0,
+          superLargeNetInflowPct: 2.2,
+          close: 1520.5,
+          changePct: 1.12,
+          injected: "<img src=x>",
+        },
+        {
+          time: "2026-02-30",
+          mainNetInflow: 1,
+          smallNetInflow: 1,
+          mediumNetInflow: 1,
+          largeNetInflow: 1,
+          superLargeNetInflow: 1,
+        },
+        {
+          time: "2026-12-29",
+          mainNetInflow: Number.NaN,
+          smallNetInflow: 0,
+          mediumNetInflow: 0,
+          largeNetInflow: 0,
+          superLargeNetInflow: 0,
+        },
+      ],
+      summary: {
+        pointCount: 1,
+        totalMainNetInflow: 120_000_000,
+        totalSmallNetInflow: -50_000_000,
+        totalMediumNetInflow: -70_000_000,
+        totalLargeNetInflow: 40_000_000,
+        totalSuperLargeNetInflow: 80_000_000,
+        latestMainNetInflow: 120_000_000,
+        latestTime: "2026-12-28",
+        averageMainNetInflow: 120_000_000,
+        positiveMainDays: 1,
+        negativeMainDays: 0,
+        secretNote: "strip-me",
+      },
+      asOf: "2026-12-29T07:00:00.000Z",
+      sourceUrl: "https://data.eastmoney.com/zjlx/600519.html",
+      coverage: {
+        source: "eastmoney:fund_flow",
+        requestedDays: 30,
+        returnedPoints: 1,
+        droppedMalformedRows: 0,
+        empty: false,
+        gapReason: null,
+        extra: "strip-me",
+      },
+      secretToken: "must-not-leak",
+    },
+  };
+
+  const view = evidenceView(fundFlow);
+  expect(view.url).toBe("https://data.eastmoney.com/zjlx/600519.html");
+  expect(view.rawPayload).toEqual({
+    provider: "eastmoney",
+    ticker: "600519.SS",
+    secid: "1.600519",
+    currency: "CNY",
+    period: "daily",
+    days: 30,
+    rows: [
+      {
+        time: "2026-12-28",
+        mainNetInflow: 120_000_000,
+        smallNetInflow: -50_000_000,
+        mediumNetInflow: -70_000_000,
+        largeNetInflow: 40_000_000,
+        superLargeNetInflow: 80_000_000,
+        mainNetInflowPct: 3.2,
+        smallNetInflowPct: -1.1,
+        mediumNetInflowPct: -2.1,
+        largeNetInflowPct: 1.0,
+        superLargeNetInflowPct: 2.2,
+        close: 1520.5,
+        changePct: 1.12,
+      },
+    ],
+    summary: {
+      pointCount: 1,
+      totalMainNetInflow: 120_000_000,
+      totalSmallNetInflow: -50_000_000,
+      totalMediumNetInflow: -70_000_000,
+      totalLargeNetInflow: 40_000_000,
+      totalSuperLargeNetInflow: 80_000_000,
+      latestMainNetInflow: 120_000_000,
+      latestTime: "2026-12-28",
+      averageMainNetInflow: 120_000_000,
+      positiveMainDays: 1,
+      negativeMainDays: 0,
+    },
+    asOf: "2026-12-29T07:00:00.000Z",
+    sourceUrl: "https://data.eastmoney.com/zjlx/600519.html",
+    coverage: {
+      source: "eastmoney:fund_flow",
+      requestedDays: 30,
+      returnedPoints: 1,
+      droppedMalformedRows: 0,
+      empty: false,
+      gapReason: null,
+    },
+  });
+  expect(JSON.stringify(view.rawPayload)).not.toContain("script");
+  expect(JSON.stringify(view.rawPayload)).not.toContain("must-not-leak");
+
+  // Minute cadence + HK URL also works
+  const hkMin = evidenceView({
+    ...fundFlow,
+    url: "https://quote.eastmoney.com/hk/00700.html",
+    rawPayload: {
+      ...(fundFlow.rawPayload as Record<string, unknown>),
+      ticker: "0700.HK",
+      secid: "116.00700",
+      currency: "HKD",
+      period: "min",
+      rows: [
+        {
+          time: "2026-12-28 10:30",
+          mainNetInflow: 10,
+          smallNetInflow: 1,
+          mediumNetInflow: 2,
+          largeNetInflow: 3,
+          superLargeNetInflow: 4,
+        },
+        {
+          time: "2026-12-28 25:99",
+          mainNetInflow: 10,
+          smallNetInflow: 1,
+          mediumNetInflow: 2,
+          largeNetInflow: 3,
+          superLargeNetInflow: 4,
+        },
+      ],
+      summary: {
+        ...((fundFlow.rawPayload as Record<string, unknown>).summary as Record<string, unknown>),
+        latestTime: "2026-12-28 10:30",
+      },
+      sourceUrl: "https://quote.eastmoney.com/hk/00700.html",
+    },
+  });
+  expect(hkMin.url).toBe("https://quote.eastmoney.com/hk/00700.html");
+  expect((hkMin.rawPayload as { rows: unknown[] }).rows).toHaveLength(1);
+
+  // Spoofed URL or invalid currency rejected
+  expect(
+    evidenceView({
+      ...fundFlow,
+      rawPayload: {
+        ...(fundFlow.rawPayload as Record<string, unknown>),
+        sourceUrl: "https://evil.example/zjlx/600519.html",
+      },
+    }).rawPayload,
+  ).toBeNull();
+  expect(
+    evidenceView({
+      ...fundFlow,
+      rawPayload: {
+        ...(fundFlow.rawPayload as Record<string, unknown>),
+        currency: "USD",
+      },
+    }).rawPayload,
+  ).toBeNull();
+});
+
+it("EV-04: projects eastmoney:find_instrument with strict whitelist and fixed official sourceUrl", () => {
+  const searchRecord: EvidenceRecord = {
+    ...record,
+    source: "eastmoney:find_instrument",
+    title: "Eastmoney Instrument Search",
+    url: "https://quote.eastmoney.com/center/",
+    asOf: "2026-01-01T00:00:00.000Z",
+    rawPayload: {
+      provider: "eastmoney",
+      query: "茅台",
+      collectedAt: "2026-12-29T08:00:00.000Z",
+      asOf: "2026-12-29T08:00:00.000Z",
+      asOfBasis: "collection_time",
+      limit: 12,
+      sourceUrl: "https://quote.eastmoney.com/center/",
+      results: [
+        {
+          symbol: "600519.SS",
+          name: "贵州茅台",
+          exchange: "SSE",
+          market: "a_share",
+          secret: "drop-me",
+        },
+        { symbol: "600519.SS", name: "Duplicate", exchange: "SSE" },
+        { symbol: "0700.HK", name: "<script>bad</script>", exchange: "HKEX", market: "evil" },
+        { symbol: "../evil", name: "Traversal", exchange: "SSE" },
+      ],
+      gaps: ["result_limit", "unknown_gap"],
+      leaked: "hidden",
+    },
+  };
+
+  const view = evidenceView(searchRecord);
+  expect(view.url).toBe("https://quote.eastmoney.com/center/");
+  expect(view.asOf).toBe("2026-12-29T08:00:00.000Z");
+  expect(view.rawPayload).toEqual({
+    provider: "eastmoney",
+    query: "茅台",
+    collectedAt: "2026-12-29T08:00:00.000Z",
+    asOf: "2026-12-29T08:00:00.000Z",
+    asOfBasis: "collection_time",
+    limit: 12,
+    sourceUrl: "https://quote.eastmoney.com/center/",
+    results: [
+      { symbol: "600519.SS", name: "贵州茅台", exchange: "SSE", market: "a_share" },
+      { symbol: "0700.HK", name: null, exchange: "HKEX" },
+    ],
+    gaps: ["search_coverage_unknown", "result_limit"],
+  });
+
+  // Spoofed sourceUrl or XSS query rejected
+  expect(
+    evidenceView({
+      ...searchRecord,
+      rawPayload: {
+        ...(searchRecord.rawPayload as Record<string, unknown>),
+        sourceUrl: "https://evil.example/center/",
+      },
+    }).rawPayload,
+  ).toBeNull();
+  expect(
+    evidenceView({
+      ...searchRecord,
+      rawPayload: {
+        ...(searchRecord.rawPayload as Record<string, unknown>),
+        query: "<script>alert(1)</script>",
+      },
+    }).rawPayload,
+  ).toBeNull();
+});

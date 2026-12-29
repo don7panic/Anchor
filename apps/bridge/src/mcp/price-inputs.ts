@@ -1,4 +1,5 @@
 import { isCalendarDate } from "./compute/dates.js";
+import { CONTROLLED_PRICE_HISTORY_SOURCES } from "./providers/market-router.js";
 import { type ReferenceSource, resolveEvidencePath } from "./references.js";
 
 export function recordOf(value: unknown): Record<string, unknown> | undefined {
@@ -14,7 +15,7 @@ const ALIGNED_DATE = /^\.?dates(\[(?:-?\d+)?:(?:-?\d+)?\])?$/;
 
 export interface PriceInput {
   evidenceId?: string;
-  priceBasis: "split_dividend_adjusted" | "provider_close" | "unknown";
+  priceBasis: "split_dividend_adjusted" | "provider_close" | "unadjusted" | "unknown";
   currency: string | null;
   interval: string | null;
   perYear: number | null;
@@ -37,7 +38,12 @@ function hasPriceProvenance(id: string, source: ReferenceSource): boolean {
     if (!next || visited.has(next)) continue;
     visited.add(next);
     const found = source.payload(next);
-    if (found?.kind === "data" && found.source === "yahoo:price_history") return true;
+    if (
+      found?.kind === "data" &&
+      typeof found.source === "string" &&
+      CONTROLLED_PRICE_HISTORY_SOURCES.has(found.source)
+    )
+      return true;
     if (found?.kind !== "compute") continue;
     const payload = recordOf(found.payload);
     const priceInputs = payload?.priceInputs;
@@ -125,13 +131,20 @@ export function preparePriceInput(
   const id = typeof ref?.ref === "string" ? ref.ref : undefined;
   const found = id ? source.payload(id) : undefined;
   const root = recordOf(found?.payload);
+  const yahoo =
+    found?.kind === "data" &&
+    typeof found.source === "string" &&
+    CONTROLLED_PRICE_HISTORY_SOURCES.has(found.source);
+  const isUnadjustedSource =
+    yahoo && (found?.source === "sina:price_history" || root?.priceBasis === "unadjusted");
+  if (options.returns && isUnadjustedSource) {
+    return {
+      error:
+        "Unadjusted price history (e.g. sina:price_history) cannot be used for adjusted return or risk calculations; use a split/dividend-adjusted price history source.",
+    };
+  }
   const native =
-    found?.source === "yahoo:price_history" &&
-    found.kind === "data" &&
-    root?.priceBasis === "provider_close"
-      ? recordOf(root.adjusted)
-      : undefined;
-  const yahoo = found?.kind === "data" && found.source === "yahoo:price_history";
+    yahoo && root?.priceBasis === "provider_close" ? recordOf(root.adjusted) : undefined;
   const derived = found?.kind === "compute" && id !== undefined && hasPriceProvenance(id, source);
   const priceIsReferenced = Boolean(wholeRef || priceRef?.ref);
   if (!priceIsReferenced && containsPriceReference(input[field], source))
@@ -274,7 +287,12 @@ export function preparePriceInput(
       ? "split_dividend_adjusted"
       : authoritative && (native || aligned) && metadata.priceBasis === "provider_close" && paired
         ? "provider_close"
-        : "unknown";
+        : authoritative &&
+            (isUnadjustedSource || aligned) &&
+            metadata.priceBasis === "unadjusted" &&
+            paired
+          ? "unadjusted"
+          : "unknown";
   const ticker = typeof effective.ticker === "string" ? effective.ticker.toUpperCase() : "";
   if (
     options.returns &&
@@ -297,6 +315,11 @@ export function preparePriceInput(
     return {
       error:
         "Use the adjusted price history for returns and risk; provider_close is for quotes/charts",
+    };
+  if (options.returns && basis === "unadjusted")
+    return {
+      error:
+        "Unadjusted price history (e.g. sina:price_history) cannot be used for adjusted return or risk calculations; use a split/dividend-adjusted price history source.",
     };
   if (
     basis === "split_dividend_adjusted" &&
