@@ -50,7 +50,7 @@ const dateOnly = z
     return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date;
   });
 const observationTime = z.union([dateOnly, z.string().datetime({ offset: true })]);
-const currency = z.string().regex(/^[A-Z]{3}$/);
+const currency = z.string().regex(/^(?:[A-Z]{3}|USDT)$/);
 const claim = z.object({ text, evidenceIds: refs }).strict();
 const claims = z.array(claim).max(20);
 const metric = z
@@ -162,7 +162,7 @@ const quoteSnapshot = marketBase
 const historySnapshot = marketBase
   .extend({
     kind: z.literal("history"),
-    priceBasis: z.literal("provider_close").optional(),
+    priceBasis: z.enum(["provider_close", "unadjusted"]).optional(),
     marketDate: dateOnly.optional(),
     adjustedSeries: z
       .array(

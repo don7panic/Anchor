@@ -112,6 +112,16 @@ export const maskedSecretSchema = z.object({
 });
 export type MaskedSecret = z.infer<typeof maskedSecretSchema>;
 
+export const freeMarketSourceSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  enabled: z.boolean(),
+  markets: z.array(z.string().min(1)),
+  capabilities: z.array(z.string().min(1)).optional(),
+  description: z.string().min(1).optional(),
+});
+export type FreeMarketSource = z.infer<typeof freeMarketSourceSchema>;
+
 export const datasourceConfigSchema = z.object({
   yahoo: z.object({
     enabled: z.boolean(),
@@ -124,6 +134,7 @@ export const datasourceConfigSchema = z.object({
     transport: longportTransportSchema.optional(),
     runtime: longportRuntimeSchema.optional(),
   }),
+  freeMarketSources: z.array(freeMarketSourceSchema).optional(),
 });
 export type DatasourceConfig = z.infer<typeof datasourceConfigSchema>;
 
