@@ -10,6 +10,8 @@ const DEFAULT_FRESHNESS_MS = 6 * 60 * 60 * 1000;
 const WEEKEND_FRESHNESS_MS = 72 * 60 * 60 * 1000;
 const MAX_CLOCK_SKEW_MS = 60 * 1000;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const DEFAULT_PROVIDER = "yahoo";
+const PROVIDER_RE = /^[a-z0-9_-]{1,32}$/;
 
 export interface ParquetPriceRow {
   date: string;
@@ -22,6 +24,9 @@ export interface ParquetPriceRow {
 }
 
 export interface ParquetPriceMetadata {
+  provider?: string | null | undefined;
+  priceBasis?: string | null | undefined;
+  volumeUnit?: string | null | undefined;
   ticker?: string | null | undefined;
   currency?: string | null | undefined;
   exchangeTimezone?: string | null | undefined;
@@ -47,6 +52,7 @@ export interface ReadParquetPriceHistoryResult {
 export interface ParquetPriceStoreOptions {
   cacheDir?: string | null | undefined;
   freshnessMs?: number | undefined;
+  provider?: string | undefined;
 }
 
 export interface UpsertParquetPriceOptions {
@@ -74,6 +80,13 @@ export function resolveParquetCacheDir(cacheDir?: string | null): string | null 
     return trimmed.length > 0 ? path.resolve(trimmed) : null;
   }
   return resolveDefaultParquetCacheDir();
+}
+
+export function sanitizeParquetProvider(provider: string): string {
+  if (typeof provider !== "string" || !PROVIDER_RE.test(provider)) {
+    throw new Error(`Invalid provider for Parquet cache: "${provider}"`);
+  }
+  return provider;
 }
 
 export function sanitizeParquetTicker(ticker: string): string {
@@ -292,6 +305,9 @@ function parseKvMetadata(kvList: KeyValue[] | undefined): ParquetPriceMetadata {
     return undefined;
   };
   return {
+    ...(map.has("anchor:provider") ? { provider: map.get("anchor:provider") || null } : {}),
+    ...(map.has("anchor:priceBasis") ? { priceBasis: map.get("anchor:priceBasis") || null } : {}),
+    ...(map.has("anchor:volumeUnit") ? { volumeUnit: map.get("anchor:volumeUnit") || null } : {}),
     ...(map.has("anchor:ticker") ? { ticker: map.get("anchor:ticker") } : {}),
     ...(map.has("anchor:currency") ? { currency: map.get("anchor:currency") || null } : {}),
     ...(map.has("anchor:exchangeTimezone")
@@ -331,6 +347,9 @@ function serializeKvMetadata(metadata: ParquetPriceMetadata): KeyValue[] {
       entries.push({ key, value: value ? "true" : "false" });
     }
   };
+  pushStr("anchor:provider", metadata.provider);
+  pushStr("anchor:priceBasis", metadata.priceBasis);
+  pushStr("anchor:volumeUnit", metadata.volumeUnit);
   pushStr("anchor:ticker", metadata.ticker);
   pushStr("anchor:currency", metadata.currency);
   pushStr("anchor:exchangeTimezone", metadata.exchangeTimezone);
@@ -349,10 +368,12 @@ function serializeKvMetadata(metadata: ParquetPriceMetadata): KeyValue[] {
 export class ParquetPriceStore {
   readonly cacheDir: string | null;
   readonly freshnessMs: number | undefined;
+  readonly provider: string;
 
   constructor(options: ParquetPriceStoreOptions = {}) {
     this.cacheDir = resolveParquetCacheDir(options.cacheDir);
     this.freshnessMs = options.freshnessMs;
+    this.provider = sanitizeParquetProvider(options.provider ?? DEFAULT_PROVIDER);
   }
 
   isEnabled(): boolean {
@@ -364,10 +385,27 @@ export class ParquetPriceStore {
       throw new Error("ParquetPriceStore is disabled (cacheDir is null)");
     }
     const safeTicker = sanitizeParquetTicker(ticker);
-    const resolvedDir = path.resolve(this.cacheDir);
-    const filePath = path.resolve(resolvedDir, `${safeTicker}.parquet`);
-    if (path.dirname(filePath) !== resolvedDir) {
-      throw new Error(`Resolved parquet path escaped cacheDir for ticker "${ticker}"`);
+    const resolvedRoot = path.resolve(this.cacheDir);
+    const providerDir = path.resolve(resolvedRoot, this.provider);
+    if (path.dirname(providerDir) !== resolvedRoot) {
+      throw new Error(`Resolved provider dir escaped cacheDir for provider "${this.provider}"`);
+    }
+    const filePath = path.resolve(providerDir, `${safeTicker}.parquet`);
+    if (path.dirname(filePath) !== providerDir) {
+      throw new Error(`Resolved parquet path escaped providerDir for ticker "${ticker}"`);
+    }
+    return filePath;
+  }
+
+  private resolveLegacyFilePath(ticker: string): string {
+    if (this.cacheDir === null) {
+      throw new Error("ParquetPriceStore is disabled (cacheDir is null)");
+    }
+    const safeTicker = sanitizeParquetTicker(ticker);
+    const resolvedRoot = path.resolve(this.cacheDir);
+    const filePath = path.resolve(resolvedRoot, `${safeTicker}.parquet`);
+    if (path.dirname(filePath) !== resolvedRoot) {
+      throw new Error(`Resolved legacy parquet path escaped cacheDir for ticker "${ticker}"`);
     }
     return filePath;
   }
@@ -447,13 +485,34 @@ export class ParquetPriceStore {
       return null;
     }
     const safeTicker = sanitizeParquetTicker(ticker);
-    const filePath = this.resolveFilePath(safeTicker);
-    const loaded = await this.readAllRowsAndMetadata(filePath);
+    let filePath = this.resolveFilePath(safeTicker);
+    let loaded = await this.readAllRowsAndMetadata(filePath);
+    if (!loaded && this.provider === DEFAULT_PROVIDER) {
+      const hasPrimary = await stat(filePath).then(
+        () => true,
+        () => false,
+      );
+      if (!hasPrimary) {
+        const legacyPath = this.resolveLegacyFilePath(safeTicker);
+        const legacyLoaded = await this.readAllRowsAndMetadata(legacyPath);
+        if (legacyLoaded) {
+          filePath = legacyPath;
+          loaded = legacyLoaded;
+        }
+      }
+    }
     if (!loaded) {
       return null;
     }
 
     const { rows, metadata, mtimeMs } = loaded;
+    if (
+      metadata.provider !== undefined &&
+      metadata.provider !== null &&
+      metadata.provider !== this.provider
+    ) {
+      return null;
+    }
     const period1Date = computeRangeStartDate(range, now);
     const period2Date = now.toISOString().slice(0, 10);
 
@@ -501,21 +560,47 @@ export class ParquetPriceStore {
     if (this.cacheDir === null) {
       return null;
     }
+    const incomingProvider = options.metadata?.provider;
+    if (
+      incomingProvider !== undefined &&
+      incomingProvider !== null &&
+      incomingProvider !== this.provider
+    ) {
+      throw new Error(
+        `Metadata provider "${incomingProvider}" does not match store provider "${this.provider}"`,
+      );
+    }
+
     const safeTicker = sanitizeParquetTicker(ticker);
     const filePath = this.resolveFilePath(safeTicker);
-    await mkdir(this.cacheDir, { recursive: true });
+    const targetDir = path.dirname(filePath);
+    await mkdir(targetDir, { recursive: true });
 
     const existing = await this.readAllRowsAndMetadata(filePath);
-    const mergedRows = normalizeAndMergeRows(existing?.rows ?? [], rows);
+    const existingProvider = existing?.metadata.provider;
+    const existingMatchesProvider =
+      existingProvider === undefined ||
+      existingProvider === null ||
+      existingProvider === this.provider;
+    const mergedRows = normalizeAndMergeRows(
+      existingMatchesProvider ? (existing?.rows ?? []) : [],
+      rows,
+    );
     if (mergedRows.length === 0) {
       return null;
     }
 
     const mergedMetadata: ParquetPriceMetadata = {
-      ...(existing?.metadata ?? {}),
+      ...(existingMatchesProvider ? (existing?.metadata ?? {}) : {}),
       ...(options.metadata ?? {}),
-      ticker: options.metadata?.ticker ?? existing?.metadata.ticker ?? safeTicker,
-      maxCovered: Boolean(existing?.metadata.maxCovered || options.metadata?.maxCovered),
+      provider: this.provider,
+      ticker:
+        options.metadata?.ticker ??
+        (existingMatchesProvider ? existing?.metadata.ticker : undefined) ??
+        safeTicker,
+      maxCovered: Boolean(
+        (existingMatchesProvider && existing?.metadata.maxCovered) || options.metadata?.maxCovered,
+      ),
     };
 
     const buffer = parquetWriteBuffer({
@@ -567,7 +652,7 @@ export class ParquetPriceStore {
       createdBy: "anchor-bridge",
     });
 
-    const tmpPath = path.join(this.cacheDir, `.${safeTicker}.${process.pid}.${randomUUID()}.tmp`);
+    const tmpPath = path.join(targetDir, `.${safeTicker}.${process.pid}.${randomUUID()}.tmp`);
     try {
       await writeFile(tmpPath, Buffer.from(buffer));
       if (options.updatedAt) {

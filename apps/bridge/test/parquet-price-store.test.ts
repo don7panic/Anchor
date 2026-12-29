@@ -1,4 +1,12 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { asyncBufferFromFile, parquetReadObjects } from "hyparquet";
@@ -11,6 +19,7 @@ import { DataSourceError } from "../src/mcp/providers/data-source-error.js";
 import {
   ParquetPriceStore,
   resolveDefaultParquetCacheDir,
+  sanitizeParquetProvider,
   sanitizeParquetTicker,
 } from "../src/mcp/providers/parquet-price-store.js";
 import { fetchYahooSummary } from "../src/mcp/providers/yahoo-summary.js";
@@ -227,8 +236,9 @@ describe("ParquetPriceStore", () => {
     expect(sanitizeParquetTicker("nvda")).toBe("NVDA");
     expect(sanitizeParquetTicker("0700.hk")).toBe("0700.HK");
     expect(sanitizeParquetTicker("^gspc")).toBe("^GSPC");
-    expect(store.resolveFilePath("0700.HK")).toBe(path.join(dir, "0700.HK.parquet"));
-    expect(store.resolveFilePath("^GSPC")).toBe(path.join(dir, "^GSPC.parquet"));
+    expect(store.provider).toBe("yahoo");
+    expect(store.resolveFilePath("0700.HK")).toBe(path.join(dir, "yahoo", "0700.HK.parquet"));
+    expect(store.resolveFilePath("^GSPC")).toBe(path.join(dir, "yahoo", "^GSPC.parquet"));
 
     for (const bad of [
       "",
@@ -275,8 +285,9 @@ describe("ParquetPriceStore", () => {
       { updatedAt: now, metadata: { currency: "USD", instrumentType: "EQUITY" } },
     );
 
-    expect(filePath).toBe(path.join(dir, "NVDA.parquet"));
-    expect(readdirSync(dir)).toEqual(["NVDA.parquet"]);
+    expect(filePath).toBe(path.join(dir, "yahoo", "NVDA.parquet"));
+    expect(readdirSync(dir)).toEqual(["yahoo"]);
+    expect(readdirSync(path.join(dir, "yahoo"))).toEqual(["NVDA.parquet"]);
 
     // Verify valid Apache Parquet file magic header and footer ("PAR1")
     const rawBytes = readFileSync(filePath as string);
@@ -319,7 +330,8 @@ describe("ParquetPriceStore", () => {
     );
 
     // No orphan temp files remain
-    expect(readdirSync(dir)).toEqual(["NVDA.parquet"]);
+    expect(readdirSync(dir)).toEqual(["yahoo"]);
+    expect(readdirSync(path.join(dir, "yahoo"))).toEqual(["NVDA.parquet"]);
 
     const directRows = await parquetReadObjects({
       file: await asyncBufferFromFile(filePath as string),
@@ -587,6 +599,301 @@ describe("ParquetPriceStore", () => {
 
     const sunday = new Date("2026-12-20T18:00:00Z");
     expect(await store.readPriceHistory("NVDA", "5d", sunday)).toBeNull();
+  });
+
+  it("PQ-01: isolates same ticker across providers in separate subdirectories without overwriting", async () => {
+    const dir = makeTempDir("anchor-parquet-pq01-");
+    const yahooStore = new ParquetPriceStore({ cacheDir: dir, provider: "yahoo" });
+    const tencentStore = new ParquetPriceStore({ cacheDir: dir, provider: "tencent" });
+    const now = new Date("2026-12-22T18:00:00Z");
+
+    const yahooPath = await yahooStore.upsertPriceHistory(
+      "600519.SS",
+      [
+        {
+          date: "2026-12-21",
+          open: 1500,
+          high: 1520,
+          low: 1495,
+          close: 1510,
+          adj_close: 1510,
+          volume: 2_500_000,
+        },
+      ],
+      { updatedAt: now, metadata: { currency: "CNY", instrumentType: "EQUITY" } },
+    );
+
+    const tencentPath = await tencentStore.upsertPriceHistory(
+      "600519.SS",
+      [
+        {
+          date: "2026-12-21",
+          open: 1501,
+          high: 1525,
+          low: 1498,
+          close: 1518,
+          adj_close: 2100.5,
+          volume: 2_510_000,
+        },
+      ],
+      {
+        updatedAt: now,
+        metadata: {
+          currency: "CNY",
+          instrumentType: "EQUITY",
+          priceBasis: "provider_close",
+          volumeUnit: "shares",
+        },
+      },
+    );
+
+    expect(yahooPath).toBe(path.join(dir, "yahoo", "600519.SS.parquet"));
+    expect(tencentPath).toBe(path.join(dir, "tencent", "600519.SS.parquet"));
+    expect(readdirSync(dir).sort()).toEqual(["tencent", "yahoo"]);
+    expect(readdirSync(path.join(dir, "yahoo"))).toEqual(["600519.SS.parquet"]);
+    expect(readdirSync(path.join(dir, "tencent"))).toEqual(["600519.SS.parquet"]);
+
+    const yahooRead = await yahooStore.readPriceHistory("600519.SS", "5d", now);
+    const tencentRead = await tencentStore.readPriceHistory("600519.SS", "5d", now);
+
+    expect(yahooRead?.rows[0]?.close).toBe(1510);
+    expect(yahooRead?.metadata.provider).toBe("yahoo");
+    expect(tencentRead?.rows[0]?.close).toBe(1518);
+    expect(tencentRead?.rows[0]?.adj_close).toBe(2100.5);
+    expect(tencentRead?.metadata.provider).toBe("tencent");
+  });
+
+  it("PQ-02: round-trips provider, priceBasis, and volumeUnit metadata and rejects mismatches", async () => {
+    const dir = makeTempDir("anchor-parquet-pq02-");
+    const tencentStore = new ParquetPriceStore({ cacheDir: dir, provider: "tencent" });
+    const now = new Date("2026-12-22T18:00:00Z");
+
+    await tencentStore.upsertPriceHistory(
+      "600519.SS",
+      [
+        {
+          date: "2026-12-21",
+          open: 1500,
+          high: 1515,
+          low: 1495,
+          close: 1510,
+          adj_close: 2093,
+          volume: 2_500_000,
+        },
+        {
+          date: "2026-12-22",
+          open: 1510,
+          high: 1530,
+          low: 1505,
+          close: 1522,
+          adj_close: 2110,
+          volume: 3_000_000,
+        },
+      ],
+      {
+        updatedAt: now,
+        metadata: {
+          provider: "tencent",
+          priceBasis: "provider_close",
+          volumeUnit: "shares",
+          currency: "CNY",
+        },
+      },
+    );
+
+    const readBack = await tencentStore.readPriceHistory("600519.SS", "5d", now);
+    expect(readBack?.metadata).toMatchObject({
+      provider: "tencent",
+      priceBasis: "provider_close",
+      volumeUnit: "shares",
+      currency: "CNY",
+    });
+
+    // Reject writing metadata whose provider disagrees with store provider
+    await expect(
+      tencentStore.upsertPriceHistory(
+        "600519.SS",
+        [
+          {
+            date: "2026-12-22",
+            open: 1,
+            high: 1,
+            low: 1,
+            close: 1,
+            adj_close: 1,
+            volume: 1,
+          },
+        ],
+        { metadata: { provider: "yahoo" } },
+      ),
+    ).rejects.toThrow(/does not match store provider/);
+
+    // Reading a file whose embedded metadata.provider differs from store.provider is a cache miss
+    const spoofedPath = path.join(dir, "yahoo", "SPOOF.parquet");
+    const yahooStore = new ParquetPriceStore({ cacheDir: dir, provider: "yahoo" });
+    await yahooStore.upsertPriceHistory(
+      "SPOOF",
+      [
+        {
+          date: "2026-12-21",
+          open: 99,
+          high: 100,
+          low: 98,
+          close: 99.5,
+          adj_close: 99.5,
+          volume: 900,
+        },
+        {
+          date: "2026-12-22",
+          open: 100,
+          high: 101,
+          low: 99,
+          close: 100,
+          adj_close: 100,
+          volume: 1000,
+        },
+      ],
+      { updatedAt: now },
+    );
+    // Sanity check: before spoofing, Yahoo reads its own cache cleanly
+    expect(await yahooStore.readPriceHistory("SPOOF", "5d", now)).not.toBeNull();
+    // Overwrite yahoo/SPOOF.parquet with metadata.provider = "tencent"
+    const spoofBuffer = parquetWriteBuffer({
+      columnData: [
+        { name: "date", data: ["2026-12-21", "2026-12-22"], type: "STRING", nullable: false },
+        { name: "open", data: [99, 100], type: "DOUBLE", nullable: true },
+        { name: "high", data: [100, 101], type: "DOUBLE", nullable: true },
+        { name: "low", data: [98, 99], type: "DOUBLE", nullable: true },
+        { name: "close", data: [99.5, 100], type: "DOUBLE", nullable: false },
+        { name: "adj_close", data: [99.5, 100], type: "DOUBLE", nullable: true },
+        { name: "volume", data: [900, 1000], type: "DOUBLE", nullable: true },
+      ],
+      kvMetadata: [{ key: "anchor:provider", value: "tencent" }],
+    });
+    writeFileSync(spoofedPath, Buffer.from(spoofBuffer));
+    utimesSync(spoofedPath, now, now);
+
+    expect(await yahooStore.readPriceHistory("SPOOF", "5d", now)).toBeNull();
+  });
+
+  it("PQ-03: reads legacy root Yahoo cache read-only and never exposes it to other providers", async () => {
+    const dir = makeTempDir("anchor-parquet-pq03-");
+    const now = new Date("2026-12-22T18:00:00Z");
+    const legacyPath = path.join(dir, "AAPL.parquet");
+    const legacyBuffer = parquetWriteBuffer({
+      columnData: [
+        { name: "date", data: ["2026-12-21", "2026-12-22"], type: "STRING", nullable: false },
+        { name: "open", data: [250, 252], type: "DOUBLE", nullable: true },
+        { name: "high", data: [254, 255], type: "DOUBLE", nullable: true },
+        { name: "low", data: [249, 251], type: "DOUBLE", nullable: true },
+        { name: "close", data: [253, 254], type: "DOUBLE", nullable: false },
+        { name: "adj_close", data: [253, 254], type: "DOUBLE", nullable: true },
+        { name: "volume", data: [50_000_000, 48_000_000], type: "DOUBLE", nullable: true },
+      ],
+      kvMetadata: [{ key: "anchor:currency", value: "USD" }],
+    });
+    writeFileSync(legacyPath, Buffer.from(legacyBuffer));
+    utimesSync(legacyPath, now, now);
+    const originalLegacyBytes = readFileSync(legacyPath);
+
+    const yahooStore = new ParquetPriceStore({ cacheDir: dir, provider: "yahoo" });
+    const sinaStore = new ParquetPriceStore({ cacheDir: dir, provider: "sina" });
+
+    // Other provider must NOT read legacy root Yahoo cache
+    expect(await sinaStore.readPriceHistory("AAPL", "5d", now)).toBeNull();
+
+    // Yahoo reads legacy root file when <dir>/yahoo/AAPL.parquet does not exist
+    const legacyHit = await yahooStore.readPriceHistory("AAPL", "5d", now);
+    expect(legacyHit?.filePath).toBe(legacyPath);
+    expect(legacyHit?.rows.map((r) => r.close)).toEqual([253, 254]);
+
+    // Upsert writes to <dir>/yahoo/AAPL.parquet and leaves legacy file untouched
+    const newPath = await yahooStore.upsertPriceHistory(
+      "AAPL",
+      [
+        {
+          date: "2026-12-21",
+          open: 250,
+          high: 254,
+          low: 249,
+          close: 253.5,
+          adj_close: 253.5,
+          volume: 50_000_000,
+        },
+        {
+          date: "2026-12-22",
+          open: 252,
+          high: 256,
+          low: 251,
+          close: 255.5,
+          adj_close: 255.5,
+          volume: 49_000_000,
+        },
+      ],
+      { updatedAt: now },
+    );
+    expect(newPath).toBe(path.join(dir, "yahoo", "AAPL.parquet"));
+    expect(readFileSync(legacyPath).equals(originalLegacyBytes)).toBe(true);
+
+    // Primary path takes precedence over legacy path
+    const primaryHit = await yahooStore.readPriceHistory("AAPL", "5d", now);
+    expect(primaryHit?.filePath).toBe(newPath);
+    expect(primaryHit?.rows.at(-1)?.close).toBe(255.5);
+  });
+
+  it("PQ-03b: does not fall back to legacy root cache when primary Yahoo path exists but is empty/corrupt", async () => {
+    const dir = makeTempDir("anchor-parquet-pq03b-");
+    const now = new Date("2026-12-22T18:00:00Z");
+    const legacyPath = path.join(dir, "MSFT.parquet");
+    const legacyBuffer = parquetWriteBuffer({
+      columnData: [
+        { name: "date", data: ["2026-12-21", "2026-12-22"], type: "STRING", nullable: false },
+        { name: "open", data: [418, 420], type: "DOUBLE", nullable: true },
+        { name: "high", data: [422, 425], type: "DOUBLE", nullable: true },
+        { name: "low", data: [416, 418], type: "DOUBLE", nullable: true },
+        { name: "close", data: [420, 422], type: "DOUBLE", nullable: false },
+        { name: "adj_close", data: [420, 422], type: "DOUBLE", nullable: true },
+        { name: "volume", data: [18_000_000, 20_000_000], type: "DOUBLE", nullable: true },
+      ],
+    });
+    writeFileSync(legacyPath, Buffer.from(legacyBuffer));
+    utimesSync(legacyPath, now, now);
+
+    const yahooStore = new ParquetPriceStore({ cacheDir: dir, provider: "yahoo" });
+    // Sanity check: before creating corrupt primary, legacy root is readable
+    expect((await yahooStore.readPriceHistory("MSFT", "5d", now))?.filePath).toBe(legacyPath);
+
+    const primaryPath = yahooStore.resolveFilePath("MSFT");
+    mkdirSync(path.dirname(primaryPath), { recursive: true });
+    writeFileSync(primaryPath, Buffer.alloc(0));
+
+    expect(await yahooStore.readPriceHistory("MSFT", "5d", now)).toBeNull();
+  });
+
+  it("PQ-04: rejects invalid provider names to prevent path traversal", () => {
+    const dir = makeTempDir("anchor-parquet-pq04-");
+    expect(sanitizeParquetProvider("yahoo")).toBe("yahoo");
+    expect(sanitizeParquetProvider("eastmoney")).toBe("eastmoney");
+    expect(sanitizeParquetProvider("okx_v5-1")).toBe("okx_v5-1");
+
+    for (const bad of [
+      "",
+      "   ",
+      ".",
+      "..",
+      "../evil",
+      "..\\evil",
+      "a/b",
+      "a\\b",
+      "a\0b",
+      "a b",
+      "Yahoo",
+      "a".repeat(33),
+    ]) {
+      expect(() => sanitizeParquetProvider(bad)).toThrow();
+      expect(() => new ParquetPriceStore({ cacheDir: dir, provider: bad })).toThrow();
+      expect(() => new ParquetPriceStore({ cacheDir: null, provider: bad })).toThrow();
+    }
   });
 });
 
