@@ -1,19 +1,11 @@
 // @vitest-environment happy-dom
-import type {
-  DatasourceConfig,
-  EvidenceRecord,
-  PreflightResponse,
-  ReportBundle,
-  WorkbenchEvent,
-} from "@anchor/shared";
+import type { EvidenceRecord, ReportBundle, WorkbenchEvent } from "@anchor/shared";
 import { WORKBENCH_SCHEMA_VERSION } from "@anchor/shared";
 import { mount } from "@vue/test-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { defineComponent, nextTick, ref } from "vue";
 import App from "../src/App.vue";
 import CitationDrawer, { type CitationDisplayItem } from "../src/components/CitationDrawer.vue";
-import DataSourceSettings from "../src/components/DataSourceSettings.vue";
-import OnboardingWizard from "../src/components/OnboardingWizard.vue";
 import RawTraceDrawer from "../src/components/RawTraceDrawer.vue";
 import ReportReader from "../src/components/ReportReader.vue";
 import StageTimeline from "../src/components/StageTimeline.vue";
@@ -442,7 +434,7 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
     expect(printSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("StageTimeline, RawTraceDrawer, OnboardingWizard, and DataSourceSettings render structured state without protocol jargon", async () => {
+  it("StageTimeline and RawTraceDrawer render structured state without protocol jargon", async () => {
     const events: WorkbenchEvent[] = [
       {
         seq: 1,
@@ -501,59 +493,6 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
     await trace.find('[data-testid="raw-trace-toggle"]').trigger("click");
     expect(trace.find('[data-testid="raw-trace-text"]').text()).toContain("raw stream text");
     expect(trace.text()).not.toMatch(/\bACP\b|\bMCP\b/i);
-
-    const preflight: PreflightResponse = {
-      agents: [
-        { id: "agy", name: "agy", available: true, command: "agy" },
-        { id: "codex", name: "codex", available: false, command: "codex" },
-      ],
-      datasources: {
-        yahoo: true,
-        longport: { configured: false },
-      },
-    };
-
-    const onboarding = mount(OnboardingWizard, {
-      props: { open: true, preflight },
-      attachTo: document.body,
-    });
-    mountedWrappers.push(onboarding);
-    await nextTick();
-    const onboardingEl = document.body.querySelector('[data-testid="onboarding-wizard"]');
-    expect(onboardingEl).not.toBeNull();
-    expect(onboardingEl?.querySelector('[data-testid="onboarding-sec-ua-hint"]')).toBeNull();
-    expect(
-      onboardingEl?.querySelector('[data-testid="onboarding-ds-yahoo"]')?.textContent,
-    ).toContain("就绪");
-    expect(
-      onboardingEl?.querySelector('[data-testid="onboarding-ds-longport"]')?.textContent,
-    ).toContain("可选");
-    expect(
-      onboardingEl?.querySelector('[data-testid="onboarding-agent-status-agy"]')?.textContent,
-    ).toBe("就绪");
-    expect(onboardingEl?.textContent ?? "").not.toMatch(/\bACP\b|\bMCP\b/i);
-
-    const dsConfig: DatasourceConfig = {
-      yahoo: { enabled: true },
-      longport: {
-        enabled: true,
-        configured: true,
-        masked: "****",
-        readOnlyAllowlist: ["longport_quote"],
-      },
-    };
-
-    const dsSettings = mount(DataSourceSettings, {
-      props: { open: true, datasources: dsConfig },
-      attachTo: document.body,
-    });
-    mountedWrappers.push(dsSettings);
-    await nextTick();
-    const dsEl = document.body.querySelector('[data-testid="datasource-settings"]');
-    expect(dsEl).not.toBeNull();
-    expect(dsEl?.textContent).toContain("configured (****)");
-    expect(dsEl?.textContent).toContain("仅只读行情白名单、物理屏蔽下单工具");
-    expect(dsEl?.textContent ?? "").not.toMatch(/\bACP\b|\bMCP\b/i);
   });
 
   it("App.vue creates a research session and supports one-click engine switch resume on quota pause", async () => {

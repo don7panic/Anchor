@@ -26,7 +26,6 @@ import ChatComposer, {
 import CitationDrawer, { type CitationDisplayItem } from "@/components/CitationDrawer.vue";
 import ConversationTurn from "@/components/ConversationTurn.vue";
 import ModelSelector from "@/components/ModelSelector.vue";
-import OnboardingWizard from "@/components/OnboardingWizard.vue";
 import RawTraceDrawer from "@/components/RawTraceDrawer.vue";
 import SidebarNav from "@/components/SidebarNav.vue";
 import StageTimeline from "@/components/StageTimeline.vue";
@@ -223,7 +222,6 @@ const datasourceError = ref<string | null>(null);
 const preflightError = ref<string | null>(null);
 
 const citationDrawerOpen = ref(false);
-const onboardingOpen = ref(false);
 const selectedCitation = ref<CitationDisplayItem | null>(null);
 
 interface HomeComposerExposed {
@@ -264,8 +262,16 @@ const previewAgentKey = computed<"codex" | "agy">(() =>
   previewAgentId.value === "agy" ? "agy" : "codex",
 );
 watch(previewAgentKey, (next) => {
-  if (supportsCatalog(next) && agentModels[next].catalog === null && !agentModels[next].busy) {
-    void refreshCatalogFor(next);
+  if (supportsCatalog(next)) {
+    if (agentModels[next].catalog === null && !agentModels[next].busy) {
+      void refreshCatalogFor(next);
+    }
+  } else if (
+    agentModels[next].catalog === null &&
+    !agentModels[next].busy &&
+    selectedAgentId.value !== previewAgentId.value
+  ) {
+    selectedAgentId.value = previewAgentId.value;
   }
 });
 const hasPreviewCatalog = computed(
@@ -964,9 +970,13 @@ watch(
     if (!preferenceLoaded.value) {
       const pref = next.preference ?? DEFAULT_RESEARCH_PREFERENCE;
       selectedAgentId.value = pref.agentId;
-      modelId.value = pref.agentId === "codex" ? pref.modelId : DEFAULT_RESEARCH_PREFERENCE.modelId;
-      effortId.value =
-        pref.agentId === "codex" ? pref.effortId : DEFAULT_RESEARCH_PREFERENCE.effortId;
+      if (pref.agentId === "codex") {
+        agentModels.codex.modelId = pref.modelId;
+        agentModels.codex.effortId = pref.effortId;
+      } else {
+        agentModels.agy.modelId = pref.modelId;
+        agentModels.agy.effortId = pref.effortId;
+      }
       savedPreference = JSON.stringify({
         agentId: pref.agentId,
         modelId: pref.modelId,
@@ -2477,18 +2487,6 @@ onUnmounted(() => {
     <CitationDrawer
       v-model:open="citationDrawerOpen"
       :citation="selectedCitation"
-    />
-
-    <OnboardingWizard
-      v-model:open="onboardingOpen"
-      :preflight="bridge.preflight.value"
-      :loading="bridge.isLoading.value"
-      :error="preflightError"
-      :connection-error="bridge.connectionError.value"
-      @refresh="retryConnection"
-      @toggle-engine="(id, enabled) => toggleEngine(id, enabled)"
-      @open-datasource-settings="onboardingOpen = false; openSettingsTab('mcp')"
-      @continue-to-workbench="onboardingOpen = false"
     />
   </div>
 

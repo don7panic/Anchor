@@ -662,6 +662,73 @@ watch(filteredNavItems, (items) => {
               </article>
             </div>
 
+            <!-- Built-in Free Multi-Market Data Sources (Read-Only Status Cards) -->
+            <section
+              v-if="datasources?.freeMarketSources && datasources.freeMarketSources.length > 0"
+              data-testid="datasource-free-sources-section"
+              class="space-y-3 rounded-xl border border-border/80 bg-card p-5"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p class="text-sm font-semibold text-foreground">免费多市场行情源（内置免密钥）</p>
+                  <p class="mt-0.5 text-xs text-muted-foreground">
+                    免配置开箱即用，按标的所属市场自动路由并在上游波动时自动降级。
+                  </p>
+                </div>
+                <span class="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-primary/10 px-2.5 py-0.5 text-[11px] font-medium text-primary">
+                  免配置 · 自动降级
+                </span>
+              </div>
+
+              <div class="grid gap-2.5 sm:grid-cols-2">
+                <article
+                  v-for="source in datasources.freeMarketSources"
+                  :key="source.id"
+                  :data-testid="`free-market-source-${source.id}`"
+                  class="flex flex-col justify-between gap-2.5 rounded-lg border border-border/60 bg-muted/15 p-3.5"
+                >
+                  <div class="space-y-1.5">
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="truncate text-xs font-semibold text-foreground">{{ source.name }}</span>
+                      <span
+                        class="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium"
+                        :class="
+                          source.enabled
+                            ? 'bg-primary/10 text-primary'
+                            : 'bg-muted text-muted-foreground'
+                        "
+                      >
+                        <span
+                          class="h-1.5 w-1.5 rounded-full"
+                          :class="source.enabled ? 'bg-primary' : 'bg-muted-foreground/50'"
+                        />
+                        {{ source.enabled ? "已启用" : "未启用" }}
+                      </span>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-1">
+                      <span
+                        v-for="market in source.markets"
+                        :key="`${source.id}-m-${market}`"
+                        class="rounded border border-border/70 bg-background px-1.5 py-0.5 text-[10px] text-foreground/80"
+                      >
+                        {{ market }}
+                      </span>
+                      <span
+                        v-for="cap in source.capabilities ?? []"
+                        :key="`${source.id}-c-${cap}`"
+                        class="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground"
+                      >
+                        {{ cap }}
+                      </span>
+                    </div>
+                  </div>
+                  <p v-if="source.description" class="text-[11px] leading-relaxed text-muted-foreground">
+                    {{ source.description }}
+                  </p>
+                </article>
+              </div>
+            </section>
+
             <!-- Flat, Focused Longbridge Configuration Drawer (shown when managing or not yet configured) -->
             <section
               v-if="longportConfigOpen || !datasources?.longport.configured"

@@ -8,6 +8,23 @@ const SOURCE_LABELS: Record<string, string> = {
   "yahoo:summary": "Yahoo 财务与基本面",
   "yahoo:research": "Yahoo 研报与预期",
   "yahoo:comps": "Yahoo 同业估值",
+  "yahoo:find_instrument": "Yahoo 证券检索",
+  tencent: "腾讯行情",
+  "tencent:quote": "腾讯实时行情",
+  "tencent:price_history": "腾讯历史行情",
+  eastmoney: "东方财富",
+  "eastmoney:quote": "东方财富实时行情",
+  "eastmoney:price_history": "东方财富历史行情",
+  "eastmoney:fund_flow": "东方财富主力资金流",
+  "eastmoney:find_instrument": "东方财富证券检索",
+  sina: "新浪财经",
+  "sina:price_history": "新浪美股日线行情",
+  okx: "OKX 行情",
+  "okx:quote": "OKX 实时行情",
+  "okx:price_history": "OKX 历史行情",
+  binance: "Binance 行情",
+  "binance:quote": "Binance 实时行情",
+  "binance:price_history": "Binance 历史行情",
   "longport:financial_report": "Longbridge 财务报表",
   "longport:statements": "Longbridge 财务报表",
   "longport:filings": "Longbridge 监管公告",
@@ -50,9 +67,10 @@ const TOOL_LABELS: Record<string, string> = {
   yahoo_profile: "Yahoo 公司概况",
   yahoo_estimates: "Yahoo 盈利预期",
   yahoo_comps: "Yahoo 同业估值",
-  yahoo_find_instrument: "Yahoo 证券检索",
+  yahoo_find_instrument: "证券标的检索",
   yahoo_news: "Yahoo 财经新闻",
   yahoo_corporate_actions: "Yahoo 公司行动",
+  eastmoney_fund_flow: "东方财富主力资金流",
 };
 
 const YAHOO_TITLE_LABELS: Record<string, string> = {
@@ -67,6 +85,29 @@ const YAHOO_TITLE_LABELS: Record<string, string> = {
   Research: "Yahoo 研报预期",
 };
 
+const MARKET_PROVIDER_TITLE_LABELS: Record<string, Record<string, string>> = {
+  "tencent finance": {
+    Quote: "腾讯实时行情",
+    "Price History": "腾讯历史行情",
+  },
+  eastmoney: {
+    Quote: "东方财富实时行情",
+    "Price History": "东方财富历史行情",
+    "Fund Flow": "东方财富主力资金流",
+  },
+  "sina finance": {
+    "Price History": "新浪美股日线行情",
+  },
+  okx: {
+    Quote: "OKX 实时行情",
+    "Price History": "OKX 历史行情",
+  },
+  binance: {
+    Quote: "Binance 实时行情",
+    "Price History": "Binance 历史行情",
+  },
+};
+
 export function localizeSourceName(source: string): string {
   const clean = sanitizeDisplayText(source).trim();
   if (!clean) return "参考数据源";
@@ -77,6 +118,21 @@ export function localizeSourceName(source: string): string {
   }
   if (clean.startsWith("yahoo:") || clean.startsWith("yahoo_")) {
     return "Yahoo Finance";
+  }
+  if (clean.startsWith("tencent:") || clean.startsWith("tencent_")) {
+    return "腾讯行情";
+  }
+  if (clean.startsWith("eastmoney:") || clean.startsWith("eastmoney_")) {
+    return "东方财富";
+  }
+  if (clean.startsWith("sina:") || clean.startsWith("sina_")) {
+    return "新浪财经";
+  }
+  if (clean.startsWith("okx:") || clean.startsWith("okx_")) {
+    return "OKX 行情";
+  }
+  if (clean.startsWith("binance:") || clean.startsWith("binance_")) {
+    return "Binance 行情";
   }
   if (clean.startsWith("quant:") || clean.startsWith("quant_")) {
     return "量化计算模型";
@@ -114,8 +170,22 @@ export function localizeEvidenceTitle(title: string, source?: string): string {
     return symbol ? `${mappedKind} · ${symbol}` : mappedKind;
   }
 
+  const marketTickerMatch = clean.match(
+    /^(Tencent Finance|Eastmoney|Sina Finance|OKX|Binance)\s+([^:]+):\s*(.+)$/i,
+  );
+  if (marketTickerMatch) {
+    const rawProvider = (marketTickerMatch[1] ?? "").trim().toLowerCase();
+    const rawKind = (marketTickerMatch[2] ?? "").trim();
+    const symbol = (marketTickerMatch[3] ?? "").trim();
+    const mappedKind =
+      MARKET_PROVIDER_TITLE_LABELS[rawProvider]?.[rawKind] ??
+      `${localizeSourceName(rawProvider.split(" ")[0] ?? rawProvider)} ${rawKind}`;
+    return symbol ? `${mappedKind} · ${symbol}` : mappedKind;
+  }
+
   if (clean === "Yahoo Finance News Metadata") return "Yahoo 财经新闻资讯";
   if (clean === "Yahoo Finance Instrument Search") return "Yahoo 证券标的检索";
+  if (clean === "Eastmoney Instrument Search") return "东方财富证券标的检索";
   if (clean === "Yahoo Finance Market View") return "Yahoo 市场概览";
 
   const riskMatch = clean.match(/^Risk Metrics(?:\s*\((.+)\))?$/i);

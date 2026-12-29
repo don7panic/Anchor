@@ -1649,24 +1649,39 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     }
   }
 
-  function probeCatalog(
+  async function probeCatalog(
     modelId?: string,
     agentId: "codex" | "agy" = "codex",
     forceRefresh?: boolean,
   ): Promise<ModelCatalog> {
-    return requestJson(
-      "/api/model-catalog",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          agentId,
-          ...(modelId ? { modelId } : {}),
-          ...(forceRefresh === true ? { forceRefresh: true } : {}),
-        }),
-      },
-      catalogSchema,
-    );
+    const response = await authenticatedFetch("/api/model-catalog", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        agentId,
+        ...(modelId ? { modelId } : {}),
+        ...(forceRefresh === true ? { forceRefresh: true } : {}),
+      }),
+    });
+    const rawText = await response.text();
+    let jsonBody: unknown = undefined;
+    if (rawText.length > 0) {
+      try {
+        jsonBody = JSON.parse(rawText);
+      } catch {
+        jsonBody = rawText;
+      }
+    }
+    if (!response.ok) {
+      const message =
+        isRecord(jsonBody) && typeof jsonBody.message === "string"
+          ? jsonBody.message
+          : isRecord(jsonBody) && typeof jsonBody.error === "string"
+            ? jsonBody.error
+            : `Request failed (${response.status})`;
+      throw new BridgeApiError(message, response.status);
+    }
+    return catalogSchema.parse(jsonBody);
   }
   async function setEngineEnabled(agentId: string, enabled: boolean): Promise<PreflightResponse> {
     const result = await requestJson(

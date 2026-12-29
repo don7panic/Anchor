@@ -278,7 +278,7 @@ test.describe("Anchor Workbench E2E", () => {
         stream: "message",
         text: "Persisted while disconnected",
       });
-      await expect(page.getByTestId("ws-status-badge")).toHaveText("实时流已连接");
+      await expect(page.getByTestId("ws-status-badge")).toHaveCount(0);
       await expect(page.getByTestId("connection-error-banner")).toHaveCount(0);
       await expect(page.getByTestId("session-status-badge")).toContainText("已中断");
       await expect.poll(() => replayedSeqs.filter((seq) => seq === missed.seq).length).toBe(1);
@@ -405,7 +405,7 @@ test.describe("Anchor Workbench E2E", () => {
 
       // State 3 (Report Reader): transitions automatically upon completion
       await expect(page.getByTestId("report-reader")).toBeVisible();
-      await expect(page.getByTestId("ws-status-badge")).toHaveText("实时流已连接");
+      await expect(page.getByTestId("ws-status-badge")).toHaveCount(0);
       await expect(page.getByTestId("session-status-badge")).toContainText("已完成");
       await expect(page.getByTestId("citation-audit-badge")).toContainText("1 条引用已匹配");
       await expect(page.getByTestId("process-evidence-drawer")).toHaveCount(0);
@@ -510,8 +510,6 @@ test.describe("Anchor Workbench E2E", () => {
       await expect(page.getByTestId("turn-process-toggle")).toContainText("已调用 1 次工具");
       const appearance = page.getByTestId("appearance-settings");
       const composer = page.getByTestId("followup-composer-dock");
-      const bull = appearance.locator(".text-bull");
-      const bear = appearance.locator(".text-bear");
       for (const theme of ["light", "dark"] as const) {
         await page.getByTestId("open-onboarding-btn").click();
         await page.getByTestId("settings-tab-appearance").click();
@@ -522,23 +520,21 @@ test.describe("Anchor Workbench E2E", () => {
         );
         await settleTheme(page);
         if (theme === "dark") await expect(page.locator("html")).toHaveClass(/dark/);
-        const bullColor = await bull.evaluate((el) => getComputedStyle(el).color);
-        const bearColor = await bear.evaluate((el) => getComputedStyle(el).color);
-        expect(bullColor).not.toBe(bearColor);
-        await expectReadable(bull);
-        await expectReadable(bear);
-        await appearance.getByTestId("red-up-switch").click();
+        const cnOption = appearance.getByTestId("red-up-option-cn");
+        const usOption = appearance.getByTestId("red-up-option-us");
+        await expect(cnOption).toHaveAttribute("aria-pressed", "true");
+        await expectReadable(cnOption.locator("span", { hasText: "+2.48%" }));
+        await expectReadable(cnOption.locator("span", { hasText: "−1.25%" }));
+        await usOption.click();
         await expect(page.locator("html")).toHaveAttribute("data-red-up", "false");
+        await expect(usOption).toHaveAttribute("aria-pressed", "true");
         await settleTheme(page);
-        await expect(bull).toHaveCSS("color", bearColor);
-        await expect(bear).toHaveCSS("color", bullColor);
-        await expectReadable(bull);
-        await expectReadable(bear);
-        await appearance.getByTestId("red-up-switch").click();
+        await expectReadable(usOption.locator("span", { hasText: "+2.48%" }));
+        await expectReadable(usOption.locator("span", { hasText: "−1.25%" }));
+        await cnOption.click();
         await expect(page.locator("html")).toHaveAttribute("data-red-up", "true");
         await page.keyboard.press("Escape");
         for (const control of [
-          page.getByTestId("ws-status-badge"),
           page.getByTestId("citation-audit-badge"),
           page.getByTestId("export-markdown-btn"),
           page.getByTestId("open-process-drawer-btn"),
@@ -1611,16 +1607,16 @@ test.describe("Anchor Workbench E2E", () => {
       expect(homeText).not.toMatch(/\b(ACP|MCP|stdio|JSON-RPC|Streamable HTTP)\b/i);
 
       // 2. Switch to Plan mode, submit research question -> Turn 1 completes with plan + Execute Plan button
+      await page.getByTestId("mode-toggle-plan").click();
+      await expect(page.getByTestId("mode-toggle-plan")).toHaveAttribute("aria-pressed", "true");
       const homeSettingsBtn = page
         .getByTestId("advanced-research-settings")
         .locator("button")
         .first();
       await homeSettingsBtn.click();
-      await page.getByTestId("mode-toggle-plan").click();
-      await expect(page.getByTestId("mode-toggle-plan")).toHaveAttribute("aria-pressed", "true");
       await page.getByRole("option", { name: /Antigravity/ }).click();
       await homeSettingsBtn.click();
-      await expect(page.getByTestId("active-plan-mode-chip")).toBeVisible();
+      await expect(page.getByTestId("mode-toggle-plan")).toHaveAttribute("aria-pressed", "true");
       await page
         .getByTestId("research-prompt-input")
         .fill("请制定 AAPL 深度基本面、量化指标与风险研究计划");
@@ -1947,7 +1943,9 @@ test.describe("Anchor Workbench E2E", () => {
       await expect(turn1).toHaveAttribute("data-turn-status", "PAUSED_QUOTA");
       await expect(turn1.getByTestId("timeline-evidence-count")).toHaveText("2 条证据");
       await expect(page.getByTestId("quota-resume-banner")).toBeVisible();
-      await expect(page.getByTestId("resume-switch-agent-btn")).toContainText("切换至 codex");
+      await expect(page.getByTestId("resume-switch-agent-btn")).toContainText(
+        "切换至 Codex CLI (Mock)",
+      );
       await turn1.getByTestId("turn-trace-btn").click();
       await expect(page.getByTestId("timeline-quota-alert")).toBeVisible();
       await page.keyboard.press("Escape");
@@ -2142,8 +2140,8 @@ test.describe("AR07 R06 market navigation and follow-up", () => {
       const apple = page.getByTestId("watchlist-symbol-AAPL");
       await expect(apple).toContainText("337.76");
       await expect(apple).toContainText("+2.75%");
-      await expect(apple).toContainText("截止");
-      await expect(apple).toContainText("26/12/20");
+      await expect(apple).toContainText("12/20");
+      await expect(apple).toHaveAttribute("title", /截止.*2026-12-20/);
       await expect(apple).toContainText("市场报价");
 
       await page.getByTestId("watchlist-add").click();
@@ -2162,18 +2160,18 @@ test.describe("AR07 R06 market navigation and follow-up", () => {
       await appearance.getByTestId("theme-dark").click();
       await settleTheme(page);
       await expect(page.locator("html")).toHaveClass(/dark/);
-      const previewBull = appearance.locator(".text-bull");
-      const previewBear = appearance.locator(".text-bear");
-      const bullColor = await previewBull.evaluate((element) => getComputedStyle(element).color);
-      const bearColor = await previewBear.evaluate((element) => getComputedStyle(element).color);
-      expect(bullColor).not.toBe(bearColor);
-      await appearance.getByTestId("red-up-switch").click();
-      await settleTheme(page);
-      await expect(previewBull).toHaveCSS("color", bearColor);
-      await expect(previewBear).toHaveCSS("color", bullColor);
       await page.keyboard.press("Escape");
       const bull = apple.locator(".text-bull");
       const bear = microsoft.locator(".text-bear");
+      const bullColor = await bull.evaluate((element) => getComputedStyle(element).color);
+      const bearColor = await bear.evaluate((element) => getComputedStyle(element).color);
+      expect(bullColor).not.toBe(bearColor);
+      await page.getByTestId("open-onboarding-btn").click();
+      await page.getByTestId("settings-tab-appearance").click();
+      await appearance.getByTestId("red-up-option-us").click();
+      await expect(page.locator("html")).toHaveAttribute("data-red-up", "false");
+      await settleTheme(page);
+      await page.keyboard.press("Escape");
       await expect(bull).toHaveCSS("color", bearColor);
       await expect(bear).toHaveCSS("color", bullColor);
       await expectReadable(bull);
@@ -2181,7 +2179,7 @@ test.describe("AR07 R06 market navigation and follow-up", () => {
       await page.screenshot({ path: "/tmp/anchor-ar07-screenshots/watchlist-1440-dark.png" });
       await page.getByTestId("open-onboarding-btn").click();
       await page.getByTestId("settings-tab-appearance").click();
-      await appearance.getByTestId("red-up-switch").click();
+      await appearance.getByTestId("red-up-option-cn").click();
       await appearance.getByTestId("theme-light").click();
       await settleTheme(page);
       await page.keyboard.press("Escape");
@@ -2221,9 +2219,9 @@ test.describe("AR07 R06 market navigation and follow-up", () => {
       await input.fill("Apple valuation archive");
       await expect(page.getByText(/标的搜索暂不可用/)).toBeVisible();
       await page.getByTestId(`command-session-${old.id}`).click();
-      await expect(page.getByRole("heading", { name: old.title })).toBeVisible();
+      await expect(page.getByTestId("conversation-header")).toContainText(old.title);
       await page.getByTestId(`session-item-${recent.id}`).click();
-      await expect(page.getByRole("heading", { name: recent.title })).toBeVisible();
+      await expect(page.getByTestId("conversation-header")).toContainText(recent.title);
       await apple.click();
       await expect(page.getByTestId("research-ticker-input")).toHaveValue("AAPL");
 
@@ -2235,6 +2233,7 @@ test.describe("AR07 R06 market navigation and follow-up", () => {
       mock.quoteFails = false;
       await page.getByRole("button", { name: "刷新自选行情" }).click();
       await expect(apple).toContainText("337.76");
+      await microsoft.hover();
       await page.getByRole("button", { name: "移除 MSFT 自选" }).click();
       await page.reload();
       await expect(microsoft).toHaveCount(0);
@@ -2378,7 +2377,7 @@ test.describe("AR07 R06 market navigation and follow-up", () => {
       await expect(turn2.getByTestId("turn-skill-chip")).toContainText("dcf-valuation");
       await turn2.getByTestId("full-report-toggle").click();
       await expect(turn2.getByTestId("report-body")).toContainText("Prior context loaded: true");
-      await dock.getByTestId("reevaluate-btn").click();
+      await page.getByTestId("reevaluate-btn").click();
       await expect(prompt).toBeFocused();
       await expect(prompt).toHaveValue(/重新评估此前研究结论.*估值有哪些主要变量/);
       const dockSettingsBtn = dock
@@ -2529,11 +2528,11 @@ test("AR07 R1: late history cannot override latest navigation, home or new resea
     await expect(page.getByTestId(`session-item-${fast.id}`)).toBeVisible();
     const releaseSwitch = await clickSlow();
     await page.getByTestId(`session-item-${fast.id}`).click();
-    await expect(page.getByRole("heading", { name: fast.title })).toBeVisible();
+    await expect(page.getByTestId("conversation-header")).toContainText(fast.title);
     await releaseSwitch();
-    await expect(page.getByRole("heading", { name: fast.title })).toBeVisible();
+    await expect(page.getByTestId("conversation-header")).toContainText(fast.title);
     await page.reload();
-    await expect(page.getByRole("heading", { name: fast.title })).toBeVisible();
+    await expect(page.getByTestId("conversation-header")).toContainText(fast.title);
 
     const releaseHome = await clickSlow();
     await page.getByTestId("new-research-btn").click();
@@ -2569,14 +2568,10 @@ test("AR07 R1: late history cannot override latest navigation, home or new resea
     releasePreference.resolve();
     const firstTurn = page.getByTestId("conversation-turn-1");
     await expect(firstTurn).toHaveAttribute("data-turn-status", "COMPLETED");
-    await expect(
-      page.getByTestId("conversation-header").getByRole("heading", { name: "NVDA 研究分析" }),
-    ).toBeVisible();
+    await expect(page.getByTestId("conversation-header")).toContainText("NVDA 研究分析");
     await page.reload();
     await expect(firstTurn).toHaveAttribute("data-turn-status", "COMPLETED");
-    await expect(
-      page.getByTestId("conversation-header").getByRole("heading", { name: "NVDA 研究分析" }),
-    ).toBeVisible();
+    await expect(page.getByTestId("conversation-header")).toContainText("NVDA 研究分析");
     expect(bridge.repository.listSessions()).toHaveLength(3);
   } finally {
     releasePreference.resolve();
@@ -2638,7 +2633,7 @@ test("AR07 R2: failed history load preserves running research WebSocket", async 
     releaseQuote.resolve();
     await expect(turn).toHaveAttribute("data-turn-status", "COMPLETED");
     await expect(page.getByTestId("citation-audit-badge")).toContainText("1 条引用已匹配");
-    await expect(page.getByTestId("ws-status-badge")).toHaveText("实时流已连接");
+    await expect(page.getByTestId("ws-status-badge")).toHaveCount(0);
     await page.reload();
     await expect(turn).toHaveAttribute("data-turn-status", "COMPLETED");
     await expect(page.getByTestId("conversation-header")).toContainText("AAPL 研究分析");
@@ -2765,6 +2760,222 @@ test("TC-E2E-ASK-01: ask_user clarification card, reload recovery, and auto-resu
       "href",
       "https://finance.yahoo.com/quote/AAPL",
     );
+  } finally {
+    await bridge.close();
+    ws.cleanup();
+  }
+});
+
+test("TC-E2E-FREE-01: free market data sources settings cards and multi-source citation provenance", async ({
+  page,
+}) => {
+  const ws = createTempWorkspace("anchor-e2e-free-sources-");
+  const profiles = createMockAgentProfiles();
+  const bridge = await startAnchorBridge({
+    port: 0,
+    dbPath: ws.dbPath,
+    credentialsPath: ws.credentialsPath,
+    discoveryHomeDir: ws.tempDir,
+    webDistDir: WEB_DIST_DIR,
+    agentProfiles: profiles,
+    detectAgents: createDetectAgents(profiles),
+    stdioShimCommand: process.execPath,
+    stdioShimArgs: [SHIM_SCRIPT_PATH],
+    providers: {
+      marketRouter: {
+        fetchTencentPriceHistory: async () => ({
+          ticker: "600519.SS",
+          provider: "tencent",
+          upstreamSymbol: "sh600519",
+          range: "1mo",
+          interval: "1d",
+          currency: "CNY",
+          instrumentType: "EQUITY",
+          exchangeTimezone: "Asia/Shanghai",
+          priceBasis: "provider_close",
+          volumeUnit: "shares",
+          marketTimeKnown: true,
+          marketSymbolKnown: true,
+          asOf: "2026-12-19T07:00:00.000Z",
+          sourceUrl: "https://gu.qq.com/sh600519",
+          dates: ["2026-12-18", "2026-12-19"],
+          opens: [1500, 1512],
+          highs: [1525, 1538],
+          lows: [1495, 1508],
+          closes: [1510, 1530],
+          volumes: [2100000, 2450000],
+          adjusted: {
+            priceBasis: "split_dividend_adjusted",
+            dates: ["2026-12-18", "2026-12-19"],
+            opens: [1500, 1512],
+            highs: [1525, 1538],
+            lows: [1495, 1508],
+            closes: [1510, 1530],
+            statuses: ["final", "provisional"],
+            coverage: {
+              complete: null,
+              missingAdjustedDates: [],
+              possibleGapDates: [],
+              excludedDates: [],
+            },
+          },
+        }),
+        fetchOkxQuote: async () => ({
+          ticker: "BTC-USD",
+          provider: "okx",
+          upstreamSymbol: "BTC-USDT",
+          shortName: "Bitcoin",
+          currency: "USDT",
+          price: 95250.5,
+          changePercent: 2.35,
+          marketTimeKnown: true,
+          marketSymbolKnown: true,
+          asOf: "2026-12-19T12:00:00.000Z",
+          sourceUrl: "https://www.okx.com/trade-spot/btc-usdt",
+        }),
+      },
+      eastmoneyFundFlow: async () => ({
+        provider: "eastmoney",
+        ticker: "600519.SS",
+        secid: "1.600519",
+        period: "daily",
+        days: 5,
+        currency: "CNY",
+        asOf: "2026-12-19T07:00:00.000Z",
+        sourceUrl: "https://data.eastmoney.com/zjlx/600519.html",
+        rows: [
+          {
+            time: "2026-12-18",
+            mainNetInflow: 120000000,
+            superLargeNetInflow: 80000000,
+            largeNetInflow: 40000000,
+            mediumNetInflow: -30000000,
+            smallNetInflow: -90000000,
+            mainNetInflowPct: 3.1,
+            superLargeNetInflowPct: 2.1,
+            largeNetInflowPct: 1.0,
+            mediumNetInflowPct: -0.8,
+            smallNetInflowPct: -2.3,
+            close: 1510,
+            changePct: 0.67,
+          },
+          {
+            time: "2026-12-19",
+            mainNetInflow: 185000000,
+            superLargeNetInflow: 110000000,
+            largeNetInflow: 75000000,
+            mediumNetInflow: -45000000,
+            smallNetInflow: -140000000,
+            mainNetInflowPct: 4.5,
+            superLargeNetInflowPct: 2.7,
+            largeNetInflowPct: 1.8,
+            mediumNetInflowPct: -1.1,
+            smallNetInflowPct: -3.4,
+            close: 1530,
+            changePct: 1.32,
+          },
+        ],
+        summary: {
+          pointCount: 2,
+          totalMainNetInflow: 305000000,
+          totalSuperLargeNetInflow: 190000000,
+          totalLargeNetInflow: 115000000,
+          totalMediumNetInflow: -75000000,
+          totalSmallNetInflow: -230000000,
+          latestMainNetInflow: 185000000,
+          averageMainNetInflow: 152500000,
+          latestTime: "2026-12-19",
+          positiveMainDays: 2,
+          negativeMainDays: 0,
+        },
+        coverage: {
+          empty: false,
+        },
+      }),
+    },
+    createRunner: (options) =>
+      new AcpSessionRunner({
+        ...options,
+        extraEnv: { ...options.extraEnv, MOCK_ACP_SCENARIO: "free-market-sources" },
+      }),
+  });
+
+  try {
+    await mockMarketRest(page);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(bridge.baseUrl);
+
+    // 1. Verify free multi-market data sources cards on Settings -> Connectors tab
+    await page.getByTestId("open-onboarding-btn").click();
+    await page.getByTestId("settings-tab-mcp").click();
+    await expect(page.getByTestId("datasource-settings")).toBeVisible();
+    const freeSection = page.getByTestId("datasource-free-sources-section");
+    await expect(freeSection).toBeVisible();
+    await expect(freeSection).toContainText("免配置");
+    await expect(freeSection).toContainText("自动降级");
+    for (const id of ["tencent", "eastmoney", "sina", "okx", "binance"]) {
+      await expect(freeSection.getByTestId(`free-market-source-${id}`)).toBeVisible();
+    }
+    await expect(freeSection).toContainText("腾讯行情");
+    await expect(freeSection).toContainText("东方财富");
+    await expect(freeSection).toContainText("新浪财经");
+    await expect(freeSection).toContainText("OKX");
+    await expect(freeSection).toContainText("Binance");
+
+    // 2. Navigate back to home and run a research session using Tencent, Eastmoney fund flow, and OKX
+    await page.goto(bridge.baseUrl);
+    await page
+      .getByTestId("research-prompt-input")
+      .fill("分析贵州茅台走势与主力资金流，并参考比特币现货行情");
+    await page.getByTestId("research-ticker-input").fill("600519.SS");
+    await page.getByTestId("start-research-btn").click();
+
+    await expect(page.getByTestId("conversation-turn-1")).toHaveAttribute(
+      "data-turn-status",
+      "COMPLETED",
+    );
+    await expect(page.getByTestId("session-status-badge")).toContainText("已完成");
+
+    // Verify StageTimeline localized tool name ("获取东方财富主力资金流")
+    await page.getByTestId("turn-process-toggle").click();
+    await expect(page.getByTestId("stage-timeline")).toContainText("获取东方财富主力资金流");
+
+    // Expand full report and inspect all 3 citations in CitationDrawer
+    await expect(page.getByTestId("report-reader")).toBeVisible();
+    await expect(page.getByTestId("citation-audit-badge")).toContainText("3 条引用已匹配");
+    await page.getByTestId("full-report-toggle").click();
+    await expect(page.getByTestId("report-body")).toContainText("多市场免费数据源研究报告");
+
+    // Citation 1: Tencent price history
+    await page.getByTestId("citation-badge-1").click();
+    await expect(page.getByTestId("citation-drawer")).toBeVisible();
+    await expect(page.getByTestId("citation-source")).toContainText("腾讯历史行情");
+    await expect(page.getByTestId("citation-safe-link")).toHaveAttribute(
+      "href",
+      "https://gu.qq.com/sh600519",
+    );
+    await page.keyboard.press("Escape");
+
+    // Citation 2: Eastmoney fund flow
+    await page.getByTestId("citation-badge-2").click();
+    await expect(page.getByTestId("citation-drawer")).toBeVisible();
+    await expect(page.getByTestId("citation-source")).toContainText("东方财富主力资金流");
+    await expect(page.getByTestId("citation-safe-link")).toHaveAttribute(
+      "href",
+      "https://data.eastmoney.com/zjlx/600519.html",
+    );
+    await expect(page.getByTestId("citation-values")).toContainText("600519.SS");
+    await page.keyboard.press("Escape");
+
+    // Citation 3: OKX quote (USDT)
+    await page.getByTestId("citation-badge-3").click();
+    await expect(page.getByTestId("citation-drawer")).toBeVisible();
+    await expect(page.getByTestId("citation-source")).toContainText("OKX 实时行情");
+    await expect(page.getByTestId("citation-safe-link")).toHaveAttribute(
+      "href",
+      "https://www.okx.com/trade-spot/btc-usdt",
+    );
+    await expect(page.getByTestId("citation-values")).toContainText("USDT 95,250.50");
   } finally {
     await bridge.close();
     ws.cleanup();
