@@ -1574,6 +1574,81 @@ function secStatementsView(rawPayload: unknown): unknown {
   };
 }
 
+const QUANT_CALC_METRIC_RULES: ReadonlyArray<readonly [RegExp, string]> = [
+  // 估值倍数
+  [/\b(?:forward_?pe|fwd_?pe)\b/, "远期市盈率 (Forward PE)"],
+  [/\bpe(?:_?ratio)?\b|\bprice\s*\/\s*(?:diluted_?)?eps\b/, "市盈率 (PE)"],
+  [/\bpb(?:_?ratio)?\b|\bprice\s*\/\s*(?:bvps|book_?value)\b/, "市净率 (PB)"],
+  [/\bps(?:_?ratio)?\b|\b(?:market_?cap|price)\s*\/\s*(?:rev|revenue|sales)\b/, "市销率 (PS)"],
+  [/\bev_?ebitda\b|\bev\s*\/\s*ebitda\b/, "企业价值倍数 (EV/EBITDA)"],
+  [/\bpeg\b/, "市盈增长比 (PEG)"],
+  // 盈利能力与回报
+  [/\broe\b|\bnet_?income\s*\/\s*(?:avg_?)?(?:shareholders_?)?equity\b/, "净资产收益率 (ROE)"],
+  [/\broa\b|\bnet_?income\s*\/\s*(?:avg_?)?(?:total_?)?assets\b/, "总资产收益率 (ROA)"],
+  [/\broic\b/, "投入资本回报率 (ROIC)"],
+  [/\bgross_?(?:profit|margin)\b|\b(?:rev|revenue)\b.*\b(?:cogs|cost_?of_?rev)\b/, "毛利率"],
+  [/\boperating_?(?:income|profit|margin)\b|\bebit\s*\/\s*(?:rev|revenue)\b/, "营业利润率"],
+  [/\bnet_?(?:profit_?)?margin\b|\bnet_?income\s*\/\s*(?:rev|revenue)\b/, "净利率"],
+  [/\bebitda_?margin\b|\bebitda\s*\/\s*(?:rev|revenue)\b/, "EBITDA 利润率"],
+  // 成长性
+  [
+    /\b(?:rev|revenue|sales)\b.*\b(?:growth|yoy|qoq|cagr)\b|\(\s*rev\w*\s*-\s*rev\w*\s*\)\s*\/\s*rev\w*/,
+    "营收增速",
+  ],
+  [
+    /\b(?:net_?income|profit|earnings|eps)\b.*\b(?:growth|yoy|qoq|cagr)\b|\(\s*(?:ni|net_?income|eps)\w*\s*-\s*(?:ni|net_?income|eps)\w*\s*\)\s*\/\s*(?:ni|net_?income|eps)\w*/,
+    "利润增速",
+  ],
+  // 现金流与资产负债
+  [/\bfcf_?yield\b|\bfcf\s*\/\s*market_?cap\b/, "自由现金流收益率"],
+  [/\bfcf_?margin\b|\bfcf\s*\/\s*(?:rev|revenue)\b/, "自由现金流利润率"],
+  [
+    /\bfcf\b|\boperating_?cash_?flow\s*-\s*(?:abs\s*\()?\s*capex\b|\bocf\s*-\s*capex\b/,
+    "自由现金流 (FCF)",
+  ],
+  [/\bnet_?debt\b|\b(?:total_?)?debt\s*-\s*cash\b/, "净债务"],
+  [/\bdebt_?to_?equity\b|\b(?:total_?)?debt\s*\/\s*equity\b/, "资产负债率 / 债务权益比"],
+  [/\binterest_?coverage\b|\bebit\s*\/\s*interest\b/, "利息保障倍数"],
+  [/\bcurrent_?ratio\b|\bcurrent_?assets\s*\/\s*current_?liabilities\b/, "流动比率"],
+  // 组合、估值空间与价格区间
+  [
+    /\b(?:upside|downside)\b|\b(?:target|intrinsic|fair)\w*\s*-\s*(?:price|spot|close)\b/,
+    "估值涨跌空间",
+  ],
+  [/\bweight\b|\bmarket_?value\s*\/\s*total\w*\b/, "持仓权重测算"],
+  [/\bspread\b|\b10y\b.*\b(?:2y|3m)\b/, "利差测算"],
+  [/\bdrawdown\b|\b(?:close|price)\s*-\s*high\w*\b/, "区间回撤 / 距离高点"],
+  [/\bdividend_?yield\b|\bdiv\w*\s*\/\s*price\b/, "股息率"],
+  [/\bcagr\b|\bpow\s*\(|(?:\^|\*\*)\s*\(\s*1\s*\//, "复合年化增速 (CAGR)"],
+];
+
+const ALLOWED_QUANT_CALC_METRIC_LABELS: ReadonlySet<string> = new Set(
+  QUANT_CALC_METRIC_RULES.map(([, label]) => label),
+);
+
+export function inferQuantCalcMetricLabel(rawPayload: unknown): string | undefined {
+  if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
+    return undefined;
+  }
+  const raw = rawPayload as Record<string, unknown>;
+  if (
+    typeof raw.metricLabel === "string" &&
+    ALLOWED_QUANT_CALC_METRIC_LABELS.has(raw.metricLabel)
+  ) {
+    return raw.metricLabel;
+  }
+  if (typeof raw.expression !== "string" || raw.expression.trim().length === 0) {
+    return undefined;
+  }
+  const expr = raw.expression.toLowerCase();
+  for (const [pattern, label] of QUANT_CALC_METRIC_RULES) {
+    if (pattern.test(expr)) {
+      return label;
+    }
+  }
+  return undefined;
+}
+
 export function evidenceView(record: EvidenceRecord): EvidenceRecord {
   if (record.kind === "agent_report") {
     return {
@@ -1640,12 +1715,23 @@ export function evidenceView(record: EvidenceRecord): EvidenceRecord {
       ? dcfInputsView(raw.dcfInputs, raw.inputEvidenceIds)
       : null;
   const rsi = rsiObservations(record);
-  const payload =
+  const calcMetricLabel =
+    record.kind === "compute" && record.source === "quant:calc"
+      ? inferQuantCalcMetricLabel(record.rawPayload)
+      : undefined;
+  const basePayload =
     rsi.length && projected && typeof projected === "object" && !Array.isArray(projected)
       ? { ...projected, results: rsi }
       : dcfInputs && projected && typeof projected === "object"
         ? { ...projected, dcfInputs }
         : projected;
+  const payload =
+    calcMetricLabel &&
+    basePayload !== null &&
+    typeof basePayload === "object" &&
+    !Array.isArray(basePayload)
+      ? { ...basePayload, metricLabel: calcMetricLabel }
+      : basePayload;
   // Only a risk computation may expose the server-recorded price-series reference.
   const historyId =
     record.kind === "compute" &&
