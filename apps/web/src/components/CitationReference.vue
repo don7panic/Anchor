@@ -29,6 +29,16 @@ const SOURCE_LABELS: Record<string, string> = {
   "longport:statements": "Longbridge 财务报表",
   "longport:filings": "Longbridge 监管公告",
   longport: "Longbridge 数据源",
+  sec: "SEC 监管数据",
+  "sec:statements": "SEC 财务报表",
+  "sec:filings": "SEC 监管公告",
+  "sec:facts": "SEC 财务数据",
+  "sec:submissions": "SEC 申报文件",
+  edgar: "SEC EDGAR 监管数据",
+  "edgar:filings": "SEC EDGAR 监管公告",
+  "edgar:statements": "SEC EDGAR 财务报表",
+  fred: "美联储经济数据 (FRED)",
+  fmp: "FMP 财务数据",
   "quant:calc": "量化指标计算",
   "quant:wacc": "WACC 资本成本模型",
   "quant:dcf": "DCF 现金流估值模型",
@@ -116,6 +126,21 @@ export function localizeSourceName(source: string): string {
   if (clean.startsWith("longport:") || clean.startsWith("longport_")) {
     return "Longbridge 数据源";
   }
+  if (clean.startsWith("sec:") || clean.startsWith("sec_")) {
+    return "SEC 监管数据";
+  }
+  if (clean.startsWith("edgar:") || clean.startsWith("edgar_")) {
+    return "SEC EDGAR 监管数据";
+  }
+  if (clean.startsWith("fred:") || clean.startsWith("fred_")) {
+    return "美联储经济数据 (FRED)";
+  }
+  if (clean.startsWith("fmp:") || clean.startsWith("fmp_")) {
+    return "FMP 财务数据";
+  }
+  if (clean.startsWith("web:") || clean.startsWith("web_") || clean.startsWith("search:")) {
+    return "公开网络检索";
+  }
   if (clean.startsWith("yahoo:") || clean.startsWith("yahoo_")) {
     return "Yahoo Finance";
   }
@@ -140,6 +165,7 @@ export function localizeSourceName(source: string): string {
   if (clean.startsWith("polymarket:")) return "Polymarket 预测市场";
   if (clean.startsWith("macro:")) return "宏观经济数据";
   if (clean.startsWith("specialist:")) return "专项深度分析";
+  if (/^[a-z0-9-]+[:_][a-z0-9_:-]+$/i.test(clean)) return "外部数据源";
   return clean;
 }
 

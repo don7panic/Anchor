@@ -52,10 +52,27 @@ const emit = defineEmits<{
 const TOOL_DISPLAY_LABELS: Record<string, string> = {
   yahoo_quote: "获取实时行情快照",
   yahoo_price_history: "拉取历史价格序列",
+  yahoo_profile: "获取公司概况与估值快照",
+  yahoo_estimates: "获取盈利预期与分析师评级",
   yahoo_find_instrument: "检索证券标的",
+  yahoo_news: "检索相关市场新闻资讯",
+  yahoo_corporate_actions: "查询分红与拆股公司行动",
+  yahoo_comps: "拉取同业可比公司估值",
+  yahoo_ownership: "查询机构持股与内部人交易",
+  markets: "获取跨市场指数与大类资产快照",
+  prediction_markets: "检索预测市场隐含概率",
+  macro_series: "拉取宏观经济与利率时间序列",
+  screen: "执行行业财务指标筛选",
+  use_skill: "加载专项投研分析框架",
   eastmoney_fund_flow: "获取东方财富主力资金流",
   longport_financial_report_key_metrics: "检索 Longbridge 财务报表指标",
+  longport_financial_report: "查询 Longbridge 财务报表",
+  longport_financial_report_latest: "获取 Longbridge 最新财报",
   longport_filings: "查询 Longbridge 监管公告",
+  sec_statements: "查询 SEC 财务报表",
+  sec_filings: "查询 SEC 监管公告",
+  sec_facts: "获取 SEC 财务数据",
+  sec_submissions: "查询 SEC 申报文件",
   quant_dcf: "执行 DCF 估值计算",
   quant_calc: "计算核心财务与估值指标",
   quant_risk: "计算收益率与风险回撤",
@@ -90,6 +107,10 @@ const SOURCE_GROUP_LABELS: Record<string, string> = {
   "binance:price_history": "Binance 历史价格",
   "longport:financial_report": "Longbridge 财报",
   "longport:filings": "Longbridge 公告",
+  "sec:statements": "SEC 财务报表",
+  "sec:filings": "SEC 监管公告",
+  "sec:facts": "SEC 财务数据",
+  "sec:submissions": "SEC 申报文件",
   "quant:calc": "财务与估值计算",
   "quant:dcf": "DCF 估值",
   "quant:risk": "风险回撤",
@@ -103,7 +124,7 @@ const SOURCE_GROUP_LABELS: Record<string, string> = {
 };
 
 const INTERNAL_TOOLS = new Set(["list_evidence", "get_evidence"]);
-const COLLAPSED_STEP_LIMIT = 6;
+const COLLAPSED_STEP_LIMIT = 16;
 
 const stepsExpanded = ref(false);
 const sourcesExpanded = ref(false);
@@ -114,6 +135,9 @@ function toolDisplayLabel(toolName: string): string {
   }
   if (toolName.startsWith("longport_")) {
     return "Longbridge 只读查询";
+  }
+  if (toolName.startsWith("sec_")) {
+    return "查询 SEC 监管数据";
   }
   return "执行数据源或计算调用";
 }
@@ -131,24 +155,96 @@ const visibleToolItems = computed(() =>
     : toolCallItems.value.filter((item) => !INTERNAL_TOOLS.has(item.toolName)),
 );
 
+interface GroupedToolStep {
+  key: string;
+  label: string;
+  toolName: string;
+  status: ToolCallProgressItem["status"];
+  hasCallId: boolean;
+  count: number;
+  evidenceIds: string[];
+  latestEvidenceId: string | undefined;
+  source: string | undefined;
+  durationMs: number | undefined;
+  callId: string | undefined;
+  seq: number;
+}
+
+const groupedToolItems = computed<GroupedToolStep[]>(() => {
+  if (props.trace) {
+    return visibleToolItems.value.map((item) => ({
+      key: String(item.callId ?? item.seq),
+      label: toolDisplayLabel(item.toolName),
+      toolName: item.toolName,
+      status: item.status,
+      hasCallId: item.callId !== undefined,
+      count: 1,
+      evidenceIds: item.evidenceId ? [item.evidenceId] : [],
+      latestEvidenceId: item.evidenceId,
+      source: item.source,
+      durationMs: item.durationMs,
+      callId: item.callId,
+      seq: item.seq,
+    }));
+  }
+
+  const groups: GroupedToolStep[] = [];
+  for (const item of visibleToolItems.value) {
+    const label = toolDisplayLabel(item.toolName);
+    const hasCallId = item.callId !== undefined;
+    const last = groups[groups.length - 1];
+    if (
+      last &&
+      last.label === label &&
+      last.status === item.status &&
+      last.hasCallId === hasCallId
+    ) {
+      last.count += 1;
+      if (item.evidenceId) {
+        if (!last.evidenceIds.includes(item.evidenceId)) {
+          last.evidenceIds.push(item.evidenceId);
+        }
+        last.latestEvidenceId = item.evidenceId;
+      }
+    } else {
+      groups.push({
+        key: String(item.callId ?? item.seq),
+        label,
+        toolName: item.toolName,
+        status: item.status,
+        hasCallId,
+        count: 1,
+        evidenceIds: item.evidenceId ? [item.evidenceId] : [],
+        latestEvidenceId: item.evidenceId,
+        source: item.source,
+        durationMs: item.durationMs,
+        callId: item.callId,
+        seq: item.seq,
+      });
+    }
+  }
+  return groups;
+});
+
 const shouldCollapseSteps = computed(
   () =>
-    !props.trace && !stepsExpanded.value && visibleToolItems.value.length > COLLAPSED_STEP_LIMIT,
+    !props.trace && !stepsExpanded.value && groupedToolItems.value.length > COLLAPSED_STEP_LIMIT,
 );
 
 const displayedToolItems = computed(() => {
   if (!shouldCollapseSteps.value) {
-    return visibleToolItems.value;
+    return groupedToolItems.value;
   }
-  return visibleToolItems.value.slice(-COLLAPSED_STEP_LIMIT);
+  return groupedToolItems.value.slice(-COLLAPSED_STEP_LIMIT);
 });
 
 const hiddenStepCount = computed(() =>
-  shouldCollapseSteps.value ? visibleToolItems.value.length - COLLAPSED_STEP_LIMIT : 0,
+  shouldCollapseSteps.value ? groupedToolItems.value.length - COLLAPSED_STEP_LIMIT : 0,
 );
 
 interface GroupedSourceChip {
   key: string;
+  baseLabel: string;
   label: string;
   count: number;
   isGap: boolean;
@@ -161,7 +257,7 @@ const groupedEvidenceChips = computed<GroupedSourceChip[]>(() => {
     if (event.type !== "evidence.recorded") continue;
     const isGap = event.kind === "data_gap";
     const baseLabel = sourceDisplayLabel(event.source);
-    const key = `${event.source}:${isGap ? "gap" : "ok"}`;
+    const key = `${props.trace ? event.source : baseLabel}:${isGap ? "gap" : "ok"}`;
     const existing = groups.get(key);
     if (existing) {
       existing.count += 1;
@@ -169,6 +265,7 @@ const groupedEvidenceChips = computed<GroupedSourceChip[]>(() => {
     } else {
       groups.set(key, {
         key,
+        baseLabel,
         label: isGap ? `${baseLabel} 缺口` : baseLabel,
         count: 1,
         isGap,
@@ -178,6 +275,11 @@ const groupedEvidenceChips = computed<GroupedSourceChip[]>(() => {
   }
   return [...groups.values()];
 });
+
+const normalEvidenceChips = computed(() =>
+  groupedEvidenceChips.value.filter((chip) => !chip.isGap),
+);
+const gapEvidenceChips = computed(() => groupedEvidenceChips.value.filter((chip) => chip.isGap));
 
 const activeSpecialists = computed(() =>
   props.specialists?.length ? props.specialists : progress.value.specialists,
@@ -194,9 +296,12 @@ const researchPhases = computed(() => {
     name.startsWith("yahoo_") ||
     name.startsWith("longport_") ||
     name.startsWith("sec_") ||
-    name.startsWith("eastmoney_");
+    name.startsWith("eastmoney_") ||
+    name === "markets" ||
+    name === "macro_series" ||
+    name === "prediction_markets";
   const isAnalysisTool = (name: string) =>
-    name.startsWith("quant_") || name === "run_agent" || name === "run_agents";
+    name.startsWith("quant_") || name === "screen" || name === "run_agent" || name === "run_agents";
 
   const hasDataTool = tools.some((t) => isDataTool(t.toolName));
   const hasActiveData =
@@ -290,7 +395,7 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
     case "succeeded":
       return "已完成";
     case "failed":
-      return "失败";
+      return props.trace ? "失败" : "已跳过";
     default:
       return "执行中";
   }
@@ -302,7 +407,7 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
     data-testid="stage-timeline"
     :class="
       embedded
-        ? 'overflow-hidden border-t border-border/50 pt-1'
+        ? 'space-y-1.5'
         : 'overflow-hidden rounded-2xl border border-border/70 bg-card/80 shadow-[0_1px_2px_rgba(0,0,0,0.03)]'
     "
   >
@@ -353,37 +458,42 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
       </Badge>
     </div>
 
-    <!-- 3-Stage Inline Stepper -->
+    <!-- Lightweight Single-Line Phase Indicator (only while RUNNING) -->
     <ol
-      v-if="!trace"
+      v-if="!trace && sessionStatus === 'RUNNING'"
       data-testid="timeline-phase-stepper"
-      class="grid grid-cols-3 border-b border-border/50 bg-background/40 text-[11px]"
+      :class="
+        embedded
+          ? 'flex flex-wrap items-center gap-x-2 gap-y-1 pb-0.5 text-[11px]'
+          : 'flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-border/50 px-4 py-2 text-[11px]'
+      "
     >
       <li
         v-for="(phase, idx) in researchPhases"
         :key="phase.label"
-        class="flex items-center gap-1.5 px-3.5 py-2"
-        :class="[
-          idx > 0 ? 'border-l border-border/40' : '',
+        class="inline-flex items-center gap-1"
+        :class="
           phase.state === 'done'
             ? 'text-foreground/85'
             : phase.state === 'active'
-              ? 'bg-primary/[0.04] font-medium text-primary'
-              : 'text-muted-foreground',
-        ]"
+              ? 'font-medium text-primary'
+              : 'text-muted-foreground/70'
+        "
       >
+        <span v-if="idx > 0" class="mr-1 text-muted-foreground/40">›</span>
         <CheckCircle2
           v-if="phase.state === 'done'"
-          class="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400"
+          class="h-3 w-3 shrink-0 text-emerald-600/80 dark:text-emerald-400/80"
         />
-        <Loader2 v-else-if="phase.state === 'active'" class="h-3 w-3 shrink-0 animate-spin text-primary" />
+        <span
+          v-else-if="phase.state === 'active'"
+          class="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-primary"
+        />
         <span
           v-else
-          class="flex h-3 w-3 shrink-0 items-center justify-center rounded-full border border-border text-[9px] text-muted-foreground"
-        >
-          {{ idx + 1 }}
-        </span>
-        <span class="truncate">{{ phase.label }}</span>
+          class="h-1.5 w-1.5 shrink-0 rounded-full bg-muted-foreground/35"
+        />
+        <span>{{ phase.label }}</span>
       </li>
     </ol>
 
@@ -394,7 +504,7 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
         (!embedded && (sessionStatus === 'FAILED' || (trace && sessionStatus === 'INTERRUPTED')) && runError) ||
         deniedAlerts.length > 0
       "
-      class="space-y-2 border-b border-border/50 px-4 py-3"
+      :class="embedded ? 'space-y-1.5' : 'space-y-2 border-b border-border/50 px-4 py-3'"
     >
       <Alert
         v-if="!embedded && sessionStatus === 'PAUSED_QUOTA'"
@@ -462,9 +572,9 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
       </div>
     </div>
 
-    <!-- Deduplicated Live Sources Strip -->
+    <!-- Deduplicated Sources Strip (Trace drawer / standalone only; embedded uses minimal bottom line) -->
     <div
-      v-if="progress.evidence.length"
+      v-if="!embedded && progress.evidence.length"
       data-testid="live-evidence-sources"
       class="flex flex-wrap items-center gap-1.5 border-b border-border/50 bg-muted/10 px-4 py-2.5"
     >
@@ -506,9 +616,15 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
       </template>
     </div>
 
-    <!-- Compact Step Feed -->
-    <div class="px-4 py-3" data-testid="timeline-tool-calls">
-      <div class="mb-2 flex items-center justify-between text-[11px] text-muted-foreground">
+    <!-- Step Feed -->
+    <div :class="embedded ? 'space-y-1.5' : 'px-4 py-3'" data-testid="timeline-tool-calls">
+      <div
+        :class="
+          embedded
+            ? 'sr-only'
+            : 'mb-2 flex items-center justify-between text-[11px] text-muted-foreground'
+        "
+      >
         <span class="font-medium">已执行步骤</span>
         <span class="tabular-nums">
           {{
@@ -523,7 +639,11 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
       <div
         v-if="visibleToolItems.length === 0 && sessionStatus !== 'FAILED'"
         data-testid="timeline-empty-tools"
-        class="rounded-xl border border-dashed border-border/70 bg-muted/10 px-4 py-5 text-center text-xs text-muted-foreground"
+        :class="
+          embedded
+            ? 'py-1 text-xs text-muted-foreground'
+            : 'rounded-xl border border-dashed border-border/70 bg-muted/10 px-4 py-5 text-center text-xs text-muted-foreground'
+        "
       >
         {{
           sessionStatus === "RUNNING"
@@ -538,23 +658,115 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
         <button
           v-if="hiddenStepCount > 0"
           type="button"
-          class="mb-2 inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          class="mb-1 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
           @click="stepsExpanded = true"
         >
           <ChevronDown class="h-3 w-3" />
-          <span>展开更早的 {{ hiddenStepCount }} 个步骤（共 {{ visibleToolItems.length }} 步）</span>
+          <span>展开更早的 {{ hiddenStepCount }} 个步骤（共 {{ groupedToolItems.length }} 组）</span>
         </button>
 
+        <!-- Embedded minimal Claude + Linear aligned vertical timeline -->
         <ol
+          v-if="embedded"
+          class="relative space-y-0.5 pl-5"
+          :class="
+            displayedToolItems.length > 1
+              ? 'before:pointer-events-none before:absolute before:bottom-3 before:left-[7px] before:top-3 before:w-px before:bg-border/75'
+              : ''
+          "
+        >
+          <li
+            v-for="(item, idx) in displayedToolItems"
+            :key="item.key"
+            :data-testid="`tool-call-item-${idx}`"
+            class="group relative -mx-2 flex items-center justify-between gap-4 rounded-md px-2 py-1 text-xs transition-colors hover:bg-muted/45"
+          >
+            <span
+              v-if="item.status === 'started' && item.hasCallId && sessionStatus === 'RUNNING'"
+              class="pointer-events-none absolute -left-[4.5px] top-1/2 flex h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-card"
+            >
+              <Loader2 class="h-3 w-3 animate-spin text-primary" />
+            </span>
+            <span
+              v-else
+              class="pointer-events-none absolute -left-[4.5px] top-1/2 h-[7px] w-[7px] -translate-x-1/2 -translate-y-1/2 rounded-full ring-2 ring-card"
+              :class="
+                item.status === 'succeeded'
+                  ? 'bg-emerald-500/80 dark:bg-emerald-400/80'
+                  : item.status === 'failed'
+                    ? 'bg-amber-500/80'
+                    : 'bg-muted-foreground/45'
+              "
+            />
+
+            <div class="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+              <span
+                class="min-w-0 truncate"
+                :class="item.status === 'failed' ? 'text-muted-foreground' : 'text-foreground/85'"
+                :title="item.label"
+              >
+                {{ item.label }}
+              </span>
+              <span
+                v-if="item.count > 1"
+                data-testid="tool-call-group-count"
+                class="shrink-0 rounded bg-muted/80 px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted-foreground tabular-nums"
+              >
+                ×{{ item.count }}
+              </span>
+              <span v-if="item.status !== 'failed'" data-testid="verified-tool-badge" class="sr-only">
+                已验证工具
+              </span>
+            </div>
+
+            <div class="flex shrink-0 items-center gap-2 text-[11px]">
+              <button
+                v-if="item.latestEvidenceId"
+                type="button"
+                data-testid="tool-call-evidence-id"
+                class="text-muted-foreground/55 transition-colors group-hover:text-primary hover:underline"
+                @click="emit('selectEvidence', item.latestEvidenceId)"
+              >
+                {{ item.evidenceIds.length > 1 ? `查看 ${item.evidenceIds.length} 条证据` : "查看证据" }}
+              </button>
+              <span
+                v-if="item.status === 'failed'"
+                class="text-amber-600/90 dark:text-amber-400/90"
+              >
+                已跳过
+              </span>
+              <span
+                v-else-if="item.status === 'started'"
+                :class="
+                  item.hasCallId && sessionStatus === 'RUNNING'
+                    ? 'text-primary/80'
+                    : 'text-muted-foreground/75'
+                "
+              >
+                {{
+                  !item.hasCallId
+                    ? "结果未知"
+                    : sessionStatus === "RUNNING"
+                      ? "执行中"
+                      : "未记录"
+                }}
+              </span>
+              <span v-else class="sr-only">已完成</span>
+            </div>
+          </li>
+        </ol>
+
+        <!-- Trace drawer / standalone detailed timeline -->
+        <ol
+          v-else
           class="relative space-y-0.5 pl-6 before:absolute before:bottom-3 before:left-[9px] before:top-3 before:w-px before:bg-border/70"
         >
           <li
             v-for="(item, idx) in displayedToolItems"
-            :key="item.callId ?? item.seq"
+            :key="item.key"
             :data-testid="`tool-call-item-${idx}`"
             class="relative flex items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-xs transition-colors hover:bg-muted/50"
           >
-            <!-- Timeline node centered cleanly on rail (never clipped) -->
             <span
               class="absolute -left-[22px] top-1/2 flex h-4 w-4 -translate-y-1/2 items-center justify-center rounded-full bg-card"
             >
@@ -562,9 +774,13 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
                 v-if="item.status === 'succeeded'"
                 class="h-3 w-3 text-emerald-600 dark:text-emerald-400"
               />
-              <XCircle v-else-if="item.status === 'failed'" class="h-3 w-3 text-destructive" />
+              <XCircle
+                v-else-if="item.status === 'failed'"
+                class="h-3 w-3"
+                :class="trace ? 'text-destructive' : 'text-amber-600'"
+              />
               <Loader2
-                v-else-if="item.callId && sessionStatus === 'RUNNING'"
+                v-else-if="item.hasCallId && sessionStatus === 'RUNNING'"
                 class="h-3 w-3 animate-spin text-primary"
               />
               <Clock v-else class="h-3 w-3 text-muted-foreground" />
@@ -573,10 +789,23 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
             <div class="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
               <span
                 class="min-w-0 truncate font-medium"
-                :class="item.status === 'failed' ? 'text-destructive/90' : 'text-foreground/90'"
-                :title="toolDisplayLabel(item.toolName)"
+                :class="
+                  item.status === 'failed'
+                    ? trace
+                      ? 'text-destructive/90'
+                      : 'text-muted-foreground'
+                    : 'text-foreground/90'
+                "
+                :title="item.label"
               >
-                {{ toolDisplayLabel(item.toolName) }}
+                {{ item.label }}
+              </span>
+              <span
+                v-if="!trace && item.count > 1"
+                data-testid="tool-call-group-count"
+                class="shrink-0 rounded bg-muted/80 px-1.5 py-0.5 font-mono text-[10px] leading-none text-muted-foreground tabular-nums"
+              >
+                ×{{ item.count }}
               </span>
               <code
                 v-if="trace"
@@ -594,12 +823,6 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
                 <ShieldCheck class="h-3 w-3" />
                 <span class="sr-only">已验证工具</span>
               </span>
-              <span
-                v-else
-                class="shrink-0 rounded bg-destructive/10 px-1.5 py-0.5 text-[10px] font-medium text-destructive"
-              >
-                失败
-              </span>
             </div>
 
             <div class="flex shrink-0 items-center gap-2 text-[11px]">
@@ -611,33 +834,42 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
                 {{ item.source }}
               </span>
               <span
-                v-if="item.durationMs !== undefined"
+                v-if="trace && item.durationMs !== undefined"
                 class="font-mono text-muted-foreground tabular-nums"
               >
                 {{ formatDuration(item.durationMs) }}
               </span>
               <button
-                v-if="item.evidenceId"
+                v-if="item.latestEvidenceId"
                 type="button"
                 data-testid="tool-call-evidence-id"
                 class="font-medium text-primary transition-colors hover:underline"
                 :class="trace ? 'font-mono text-[10px]' : ''"
-                @click="emit('selectEvidence', item.evidenceId)"
+                @click="emit('selectEvidence', item.latestEvidenceId)"
               >
-                {{ trace ? item.evidenceId : "查看证据" }}
+                {{
+                  trace
+                    ? item.latestEvidenceId
+                    : item.evidenceIds.length > 1
+                      ? `查看 ${item.evidenceIds.length} 条证据`
+                      : "查看证据"
+                }}
               </button>
               <span
+                v-if="trace || item.status !== 'succeeded'"
                 class="min-w-[3.5rem] text-right font-medium"
                 :class="
                   item.status === 'failed'
-                    ? 'text-destructive'
+                    ? trace
+                      ? 'text-destructive'
+                      : 'text-amber-600 dark:text-amber-400'
                     : item.status === 'succeeded'
                       ? 'text-emerald-600 dark:text-emerald-400'
                       : 'text-primary'
                 "
               >
                 {{
-                  item.callId === undefined
+                  !item.hasCallId
                     ? item.status === "started"
                       ? "结果未知"
                       : toolStatusLabel(item.status)
@@ -646,20 +878,64 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
                       : toolStatusLabel(item.status)
                 }}
               </span>
+              <span v-else class="sr-only">已完成</span>
             </div>
           </li>
         </ol>
 
         <button
-          v-if="!trace && stepsExpanded && visibleToolItems.length > COLLAPSED_STEP_LIMIT"
+          v-if="!trace && stepsExpanded && groupedToolItems.length > COLLAPSED_STEP_LIMIT"
           type="button"
-          class="mt-2 inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          class="mt-1 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
           @click="stepsExpanded = false"
         >
           <ChevronUp class="h-3 w-3" />
           <span>收起为最近 {{ COLLAPSED_STEP_LIMIT }} 步</span>
         </button>
       </template>
+    </div>
+
+    <!-- Embedded subtle sources footer & amber data gap note -->
+    <div
+      v-if="embedded && progress.evidence.length > 0"
+      data-testid="live-evidence-sources"
+      class="mt-3 space-y-1.5 border-t border-border/45 pt-2.5 text-[11px]"
+    >
+      <div
+        v-if="normalEvidenceChips.length > 0"
+        class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-muted-foreground/65"
+      >
+        <span>参考来源：</span>
+        <template v-for="(chip, idx) in normalEvidenceChips" :key="chip.key">
+          <span v-if="idx > 0" class="text-muted-foreground/40">·</span>
+          <button
+            type="button"
+            class="transition-colors hover:text-foreground hover:underline"
+            @click="emit('selectEvidence', chip.latestEvidenceId)"
+          >
+            {{ chip.baseLabel }}
+          </button>
+        </template>
+      </div>
+
+      <div
+        v-if="gapEvidenceChips.length > 0"
+        data-testid="timeline-data-gaps"
+        class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-amber-700/90 dark:text-amber-400/90"
+      >
+        <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500/80" />
+        <span>部分数据源暂无记录：</span>
+        <template v-for="(chip, idx) in gapEvidenceChips" :key="chip.key">
+          <span v-if="idx > 0" class="text-amber-600/60">、</span>
+          <button
+            type="button"
+            class="underline decoration-amber-500/40 underline-offset-2 transition-colors hover:text-amber-800 dark:hover:text-amber-300"
+            @click="emit('selectEvidence', chip.latestEvidenceId)"
+          >
+            {{ chip.baseLabel }}
+          </button>
+        </template>
+      </div>
     </div>
   </section>
 </template>
