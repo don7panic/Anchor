@@ -24,6 +24,72 @@ const TOP_LEVEL_OVERVIEW_KEYS = new Set([
 
 const ISO_DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
+const FENCED_CODE_RE = /```[\s\S]*?```/g;
+const INLINE_CODE_RE = /`[^`]*`/g;
+const EVIDENCE_BRACKET_RE = /\[ev_[0-9a-f]{8}(?:,\s*ev_[0-9a-f]{8})*\]/gi;
+const EVIDENCE_ID_RE = /\bev_[0-9a-f]{8}\b/gi;
+const URL_RE = /https?:\/\/\S+/gi;
+const TICKER_TOKEN_RE = /(?:\b\d{4,6}\.(?:SS|SZ|HK)\b|\b[A-Z]{2,5}-(?:USD|USDT)\b|\^[A-Z0-9]+\b)/g;
+const FINANCE_ACRONYM_RE =
+  /(?<![A-Za-z])(?:PE|PB|PS|PEG|ROE|ROA|ROIC|DCF|WACC|EBITDA|EBIT|EPS|FCF|FCFF|TTM|YOY|QOQ|MOM|RSI|MACD|EMA|SMA|MA|VAR|ES|USD|CNY|RMB|HKD|EUR|JPY|GBP|USDT|USDC|BTC|ETH|SEC|FRED|BLS|GDP|CPI|PCE|PPI|VIX|ETF|IPO|AI|YTD|FY|GAAP)(?![A-Za-z])/gi;
+const CJK_CHAR_RE = /[\u4e00-\u9fff\u3400-\u4dbf]/g;
+const LATIN_CHAR_RE = /[A-Za-z]/g;
+
+function stripNonNaturalTokens(text: string): string {
+  return text
+    .replace(FENCED_CODE_RE, " ")
+    .replace(INLINE_CODE_RE, " ")
+    .replace(EVIDENCE_BRACKET_RE, " ")
+    .replace(EVIDENCE_ID_RE, " ")
+    .replace(URL_RE, " ")
+    .replace(TICKER_TOKEN_RE, " ")
+    .replace(FINANCE_ACRONYM_RE, " ");
+}
+
+function countScriptChars(cleaned: string): { cjk: number; latin: number; total: number } {
+  const cjk = cleaned.match(CJK_CHAR_RE)?.length ?? 0;
+  const latin = cleaned.match(LATIN_CHAR_RE)?.length ?? 0;
+  return { cjk, latin, total: cjk + latin };
+}
+
+function isChineseDominantMarkdown(markdown: string): boolean {
+  const { cjk, total } = countScriptChars(stripNonNaturalTokens(markdown));
+  return cjk >= 15 && total > 0 && cjk / total >= 0.3;
+}
+
+function isEnglishDriftedText(texts: readonly string[]): boolean {
+  const combined = texts.filter((text) => text.trim().length > 0).join(" ");
+  if (!combined) return false;
+  const { cjk, latin, total } = countScriptChars(stripNonNaturalTokens(combined));
+  if (total < 12) return false;
+  return latin >= 12 && cjk / total < 0.15 && latin / total >= 0.6;
+}
+
+function hasSubstantiveOverviewContent(overview: ResearchOverview): boolean {
+  if (overview.verdict !== undefined) return true;
+  if ((overview.analyses?.length ?? 0) > 0) return true;
+  if (overview.debate !== undefined) {
+    if (
+      overview.debate.bullCase.length > 0 ||
+      overview.debate.bearCase.length > 0 ||
+      (overview.debate.contentionPoints?.length ?? 0) > 0 ||
+      overview.debate.synthesis !== undefined
+    ) {
+      return true;
+    }
+  }
+  if (overview.riskExecution !== undefined) {
+    if (
+      overview.riskExecution.scenarios.length > 0 ||
+      (overview.riskExecution.rules?.length ?? 0) > 0 ||
+      (overview.riskExecution.riskMetricRefs?.length ?? 0) > 0
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 const RATING_ALIASES: Record<string, "buy" | "hold" | "avoid" | "neutral"> = {
   buy: "buy",
   买入: "buy",
@@ -448,10 +514,116 @@ export function validatedOverview(
     }
   }
 
+  // Deterministic Language Gate: when the report body is Chinese-dominant, prune
+  // any overview module whose natural-language content drifted into English.
+  let prunedByLanguageGate = false;
+  let finalOverview: ResearchOverview = result;
+  if (isChineseDominantMarkdown(bundle.markdown)) {
+    const gated: ResearchOverview = { version: 1 };
+
+    if (result.verdict !== undefined) {
+      const verdictTexts = [
+        result.verdict.summary,
+        ...(result.verdict.theses ?? []).map((item) => item.text),
+        ...(result.verdict.risks ?? []).map((item) => item.text),
+        ...(result.verdict.thesisKillers ?? []).map((item) => item.text),
+      ];
+      if (isEnglishDriftedText(verdictTexts)) {
+        keptModules--;
+        prunedByLanguageGate = true;
+      } else {
+        gated.verdict = result.verdict;
+      }
+    }
+
+    if (result.analyses !== undefined) {
+      const keptAnalyses = result.analyses.filter((item) => !isEnglishDriftedText([item.summary]));
+      if (keptAnalyses.length < result.analyses.length) {
+        prunedByLanguageGate = true;
+      }
+      if (keptAnalyses.length > 0) {
+        gated.analyses = keptAnalyses;
+      } else {
+        keptModules--;
+      }
+    }
+
+    if (result.debate !== undefined) {
+      const debateTexts = [
+        ...result.debate.bullCase.map((item) => item.text),
+        ...result.debate.bearCase.map((item) => item.text),
+        ...(result.debate.contentionPoints ?? []).map((item) => item.text),
+        ...(result.debate.synthesis ? [result.debate.synthesis.text] : []),
+      ];
+      if (debateTexts.length > 0 && isEnglishDriftedText(debateTexts)) {
+        keptModules--;
+        prunedByLanguageGate = true;
+      } else {
+        gated.debate = result.debate;
+      }
+    }
+
+    if (result.riskExecution !== undefined) {
+      const riskTexts = [
+        ...result.riskExecution.scenarios
+          .map((scenario) => scenario.assumptions)
+          .filter((text): text is string => typeof text === "string"),
+        ...(result.riskExecution.rules ?? []).map((rule) => rule.text),
+      ];
+      if (riskTexts.length > 0 && isEnglishDriftedText(riskTexts)) {
+        prunedByLanguageGate = true;
+        let keptScenarios = result.riskExecution.scenarios.filter(
+          (scenario) =>
+            !(
+              typeof scenario.assumptions === "string" &&
+              isEnglishDriftedText([scenario.assumptions])
+            ),
+        );
+        let keptRules = (result.riskExecution.rules ?? []).filter(
+          (rule) => !isEnglishDriftedText([rule.text]),
+        );
+        // If aggregated risk texts drifted into English while individual entries were too short
+        // to trigger alone, drop all entries that contributed natural-language text.
+        if (
+          keptScenarios.length === result.riskExecution.scenarios.length &&
+          keptRules.length === (result.riskExecution.rules ?? []).length
+        ) {
+          keptScenarios = result.riskExecution.scenarios.filter(
+            (scenario) => typeof scenario.assumptions !== "string",
+          );
+          keptRules = [];
+        }
+        const hasRefs = (result.riskExecution.riskMetricRefs?.length ?? 0) > 0;
+        if (keptScenarios.length === 0 && keptRules.length === 0 && !hasRefs) {
+          keptModules--;
+        } else {
+          const nextRisk: NonNullable<ResearchOverview["riskExecution"]> = {
+            scenarios: keptScenarios,
+          };
+          if (keptRules.length > 0) {
+            nextRisk.rules = keptRules;
+          }
+          if (result.riskExecution.riskMetricRefs !== undefined) {
+            nextRisk.riskMetricRefs = result.riskExecution.riskMetricRefs;
+          }
+          gated.riskExecution = nextRisk;
+        }
+      } else {
+        gated.riskExecution = result.riskExecution;
+      }
+    }
+
+    finalOverview = gated;
+  }
+
   if (requestedModules > 0 && keptModules === 0) {
     return undefined;
   }
 
-  const finalParsed = researchOverviewSchema.safeParse(result);
+  if (prunedByLanguageGate && !hasSubstantiveOverviewContent(finalOverview)) {
+    return undefined;
+  }
+
+  const finalParsed = researchOverviewSchema.safeParse(finalOverview);
   return finalParsed.success ? finalParsed.data : undefined;
 }

@@ -674,3 +674,228 @@ describe("AR-03 optional report metadata", () => {
     ]);
   });
 });
+
+describe("Deterministic Language Gate in validatedOverview (TC-LG01–TC-LG08)", () => {
+  const chineseMarkdown =
+    "## 核心结论\n贵州茅台（600519.SS）与苹果（AAPL）当前估值处于历史中枢附近，现金流稳健但短期需求节奏偏缓，建议保持理性观察 [ev_aaaa1111] [ev_bbbb2222]。";
+
+  const englishDriftedOverview = {
+    version: 1,
+    verdict: {
+      rating: "hold",
+      summary: "Strong revenue growth with elevated valuation multiples; wait for pullback.",
+      evidenceIds: [quote.evidenceId],
+      theses: [
+        {
+          text: "Recurring services revenue expands operating margins steadily.",
+          evidenceIds: [quote.evidenceId],
+        },
+      ],
+    },
+    analyses: [
+      {
+        dimension: "fundamentals",
+        stance: "neutral",
+        summary: "Solid balance sheet and cash generation offset modest near-term growth.",
+        evidenceIds: [quote.evidenceId],
+      },
+      {
+        dimension: "technical",
+        stance: "bearish",
+        summary: "Momentum indicators softened after testing upper resistance levels.",
+        evidenceIds: [quote.evidenceId],
+      },
+    ],
+    debate: {
+      bullCase: [
+        {
+          text: "Brand moat and loyal ecosystem sustain pricing power across cycles.",
+          evidenceIds: [quote.evidenceId],
+        },
+      ],
+      bearCase: [
+        {
+          text: "Valuation multiple leaves limited margin of safety if demand slows.",
+          evidenceIds: [quote.evidenceId],
+        },
+      ],
+    },
+    riskExecution: {
+      scenarios: [
+        {
+          profile: "balanced",
+          positionPct: 5,
+          assumptions:
+            "Gradual accumulation only if valuation compresses toward historical median.",
+          evidenceIds: [quote.evidenceId],
+        },
+      ],
+      rules: [
+        {
+          text: "Reduce exposure if quarterly revenue contracts year over year.",
+          evidenceIds: [quote.evidenceId],
+        },
+      ],
+    },
+  };
+
+  it("TC-LG01: passes English-dominant sessions with all-English overview completely untouched", () => {
+    const englishBundle = bundle(
+      [quote, history, gap],
+      "## Executive Summary\nApple maintains resilient services margins and strong free cash flow generation [ev_aaaa1111] [ev_bbbb2222].",
+    );
+    expect(validatedOverview(englishDriftedOverview, englishBundle)).toEqual(
+      englishDriftedOverview,
+    );
+  });
+
+  it("TC-LG02: returns undefined when Chinese-dominant markdown has an all-English drifted overview", () => {
+    const zhBundle = bundle([quote, history, gap], chineseMarkdown);
+    expect(validatedOverview(englishDriftedOverview, zhBundle)).toBeUndefined();
+  });
+
+  it("TC-LG03: gracefully prunes only English-drifted modules while preserving valid Chinese modules", () => {
+    const zhBundle = bundle([quote, history, gap], chineseMarkdown);
+    const mixedOverview = {
+      version: 1,
+      verdict: {
+        rating: "hold",
+        summary: "估值处于历史中枢附近，建议观望等待业绩兑现。",
+        evidenceIds: [quote.evidenceId],
+      },
+      analyses: [
+        {
+          dimension: "fundamentals",
+          stance: "neutral",
+          summary: "Solid balance sheet and cash generation offset modest near-term growth.",
+          evidenceIds: [quote.evidenceId],
+        },
+        {
+          dimension: "technical",
+          stance: "neutral",
+          summary: "近期股价在均线附近震荡整理，量能温和放大，等待方向选择。",
+          evidenceIds: [quote.evidenceId],
+        },
+      ],
+      debate: englishDriftedOverview.debate,
+      riskExecution: {
+        scenarios: [
+          {
+            profile: "balanced",
+            positionPct: 5,
+            assumptions: "分批建仓，回撤超过预案阈值时严格控制仓位。",
+            evidenceIds: [quote.evidenceId],
+          },
+        ],
+        rules: [
+          {
+            text: "若季度营收同比转负，则下调目标仓位至防御区间。",
+            evidenceIds: [quote.evidenceId],
+          },
+        ],
+      },
+    };
+
+    const validated = validatedOverview(mixedOverview, zhBundle);
+    expect(validated).toEqual({
+      version: 1,
+      verdict: mixedOverview.verdict,
+      analyses: [mixedOverview.analyses[1]],
+      riskExecution: mixedOverview.riskExecution,
+    });
+  });
+
+  it("TC-LG04: does not falsely flag Chinese overview containing dense finance acronyms and tickers", () => {
+    const zhBundle = bundle([quote, history, gap], chineseMarkdown);
+    const financeMixedChinese = {
+      version: 1,
+      verdict: {
+        rating: "hold",
+        summary:
+          "AAPL 与 600519.SS 当前 PE 28x、ROE 30%，DCF 估值中性，95% VaR 与 RSI_14 均在合理区间，以 USD 计价风险可控。",
+        evidenceIds: [quote.evidenceId],
+      },
+      analyses: [
+        {
+          dimension: "fundamentals",
+          stance: "neutral",
+          summary: "Apple Services 增速放缓，但 Free Cash Flow 依然强劲，PE 与 ROE 保持稳健。",
+          evidenceIds: [quote.evidenceId],
+        },
+      ],
+      debate: {
+        bullCase: [
+          {
+            text: "核心业务 EBITDA 与 FCF 表现优异，YoY 增长稳健。",
+            evidenceIds: [quote.evidenceId],
+          },
+        ],
+        bearCase: [
+          {
+            text: "若 CPI 或 VIX 走高，USD 资产估值倍数存在回落压力。",
+            evidenceIds: [quote.evidenceId],
+          },
+        ],
+      },
+      riskExecution: {
+        scenarios: [
+          {
+            profile: "conservative",
+            positionPct: 3,
+            assumptions: "结合 95% VaR 与最大回撤控制单日风险敞口。",
+            evidenceIds: [quote.evidenceId],
+          },
+        ],
+      },
+    };
+
+    expect(validatedOverview(financeMixedChinese, zhBundle)).toEqual(financeMixedChinese);
+  });
+
+  it("TC-LG05: does not falsely prune ultra-short text with fewer than 12 cleaned script characters", () => {
+    const zhBundle = bundle([quote, history, gap], chineseMarkdown);
+    const shortOverview = {
+      version: 1,
+      verdict: {
+        rating: "hold",
+        summary: "AAPL PE 28x",
+        evidenceIds: [quote.evidenceId],
+      },
+    };
+    expect(validatedOverview(shortOverview, zhBundle)).toEqual(shortOverview);
+  });
+
+  it("TC-LG06: still blocks English-drifted paragraphs that sprinkle minimal Chinese words", () => {
+    const zhBundle = bundle([quote, history, gap], chineseMarkdown);
+    const sprinkledEnglish = {
+      version: 1,
+      verdict: {
+        rating: "hold",
+        summary: "Maintain hold rating given stretched valuation and macro headwinds（风险）.",
+        evidenceIds: [quote.evidenceId],
+      },
+    };
+    expect(validatedOverview(sprinkledEnglish, zhBundle)).toBeUndefined();
+  });
+
+  it("TC-LG07: automatically sanitizes persisted Chinese bundles with English-drifted overview via reportView()", () => {
+    const zhBundle = bundle([quote, history, gap], chineseMarkdown);
+    const persisted = {
+      ...zhBundle,
+      researchOverview: researchOverviewSchema.parse(englishDriftedOverview),
+    };
+    const projected = reportView(persisted);
+    expect(projected.researchOverview).toBeUndefined();
+  });
+
+  it("TC-LG08: returns undefined when pruning leaves only empty-array shell modules", () => {
+    const zhBundle = bundle([quote, history, gap], chineseMarkdown);
+    const shellAfterPrune = {
+      version: 1,
+      verdict: englishDriftedOverview.verdict,
+      debate: { bullCase: [], bearCase: [] },
+      riskExecution: { scenarios: [] },
+    };
+    expect(validatedOverview(shellAfterPrune, zhBundle)).toBeUndefined();
+  });
+});

@@ -128,7 +128,7 @@ export function extractFinalReport(chunks: readonly MessageChunk[]): string {
 }
 
 export const AUTO_OVERVIEW_REQUIREMENT =
-  'Every Auto turn must emit both blocks in the same final message: <anchor-final>Markdown</anchor-final> immediately followed by <anchor-overview>JSON</anchor-overview>. Always emit exactly one overview block, including for ordinary questions and follow-ups. Use version:1 and populate all four modules (verdict, analyses, debate, riskExecution) to the extent supported by the report and its cited evidence. Omit unsupported fields, items or modules, never invent data or evidence, and if no module is supported, emit {"version":1} inside the overview block. Do not end the response after the Markdown block.';
+  'Every Auto turn must emit both blocks in the same final message: <anchor-final>Markdown</anchor-final> immediately followed by <anchor-overview>JSON</anchor-overview>. Always emit exactly one overview block, including for ordinary questions and follow-ups. Use version:1 and populate all four modules (verdict, analyses, debate, riskExecution) to the extent supported by the report and its cited evidence. Omit unsupported fields, items or modules, never invent data or evidence, and if no module is supported, emit {"version":1} inside the overview block. Match the user\'s language in every natural-language field (for example, write all summaries, claims, assumptions, and rules in Simplified Chinese when the user asks in Chinese), while keeping JSON keys, enum values, tickers, and provider metric labels exact. Do not end the response after the Markdown block.';
 
 export const OVERVIEW_CONTRACT = [
   AUTO_OVERVIEW_REQUIREMENT,
@@ -143,6 +143,11 @@ export const OVERVIEW_CONTRACT = [
   "Every evidenceIds array is required and must contain 1–30 IDs, including those on verdict, each analysis, each claim (including synthesis and rules), and each scenario. Omit unsupported items or modules rather than using empty evidenceIds or inventing evidence. If present, riskExecution.riskMetricRefs must also contain 1–30 IDs of cited data or computations; omit it when none apply.",
   "Minimal legal JSON example showing required empty collections (structure only; include only relevant modules):",
   '{"version":1,"debate":{"bullCase":[],"bearCase":[]},"riskExecution":{"scenarios":[]}}',
+  "Language & Style Anchoring:",
+  "- Natural-language fields (`verdict.summary`, `verdict.theses[].text`, `verdict.risks[].text`, `verdict.thesisKillers[].text`, `analyses[].summary`, `debate.bullCase[].text`, `debate.bearCase[].text`, `debate.contentionPoints[].text`, `debate.synthesis.text`, `riskExecution.scenarios[].assumptions`, `riskExecution.rules[].text`) MUST match the language of the user's question and `<anchor-final>` report. When the user asks in Chinese, write all of these fields in natural Simplified Chinese — NEVER output English paragraphs or sentences.",
+  "- Machine fields MUST stay exact and untranslated: JSON keys, enum values (`buy|hold|avoid|neutral`, `fundamentals|technical|news|sentiment`, `bullish|neutral|bearish`, `aggressive|balanced|conservative`), instrument tickers, raw provider keys in `metrics[].label`, `metrics[].unit`, and `ev_<8hex>` evidence IDs.",
+  "Valid Simplified Chinese JSON example (Chinese natural-language text paired with exact English JSON keys and enums):",
+  '{"version":1,"verdict":{"rating":"hold","summary":"估值处于历史中枢附近，建议观望等待业绩兑现。","evidenceIds":["ev_aaaa1111"]},"debate":{"bullCase":[],"bearCase":[]},"riskExecution":{"scenarios":[]}}',
   "Before emitting metadata, check that these required arrays and non-empty reference lists are present wherever their containing objects are included.",
   "Every evidenceIds array must contain exact IDs from the same session cited in final Markdown, including valid prior-turn records, with at least one non-data_gap record. Data gaps describe missing coverage only. Omit unsupported claims, observations and modules. Use finite numbers, percentage points, ISO currency codes and ISO dates. The server derives market snapshots from evidence. Use plain JSON with no code fences.",
 ].join("\n");

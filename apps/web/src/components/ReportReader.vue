@@ -475,12 +475,12 @@ function humanAgentName(agentId: string): string {
           data-testid="report-panel-overview"
           class="space-y-5"
         >
-          <ExecutiveVerdictCard id="section-verdict" :verdict="view.verdict" :sources="view.sources" @select-citation="handleSourceClick" />
-          <TickerHeader v-if="!plan" id="section-market" :markets="view.markets" :single-symbol="view.singleSymbol" :requested-ticker="view.requestedTicker" :sources="view.sources" @select-citation="handleSourceClick" />
+          <ExecutiveVerdictCard v-if="view.hasVerdict" id="section-verdict" :verdict="view.verdict" :sources="view.sources" @select-citation="handleSourceClick" />
+          <TickerHeader v-if="!plan && view.markets.length" id="section-market" :markets="view.markets" :single-symbol="view.singleSymbol" :requested-ticker="view.requestedTicker" :sources="view.sources" @select-citation="handleSourceClick" />
           <QuantSummaryPanel v-if="!plan" :evidence="bundle.frozenEvidence" :sources="view.sources" @select-citation="handleSourceClick" />
-          <AnalystsOverview id="section-analysts" :dimensions="view.dimensions" :specialists="view.specialists" :sources="view.sources" @select-citation="handleSourceClick" @open-report="openReport" />
-          <BullBearDebate id="section-debate" :debate="view.debate" :sources="view.sources" @select-citation="handleSourceClick" />
-          <RiskExecutionPanel id="section-risk" :risk="view.riskExecution" :risk-calculations="view.riskCalculations" :sources="view.sources" @select-citation="handleSourceClick" />
+          <AnalystsOverview v-if="view.hasAnalysts" id="section-analysts" :dimensions="view.dimensions" :specialists="view.specialists" :sources="view.sources" @select-citation="handleSourceClick" @open-report="openReport" />
+          <BullBearDebate v-if="view.hasDebate" id="section-debate" :debate="view.debate" :sources="view.sources" @select-citation="handleSourceClick" />
+          <RiskExecutionPanel v-if="view.hasRisk" id="section-risk" :risk="view.riskExecution" :risk-calculations="view.riskCalculations" :sources="view.sources" @select-citation="handleSourceClick" />
         </div>
 
         <div

@@ -55,7 +55,13 @@ export const PLAN_MODE_GUIDANCE = [
 export const PLAIN_LANGUAGE_GUIDANCE = [
   "## Plain Language Output Style",
   "- The user has enabled **Plain Language** mode: explain findings in clear, approachable everyday language suitable for individual investors.",
+  "- **Applies to Both Report & `<anchor-overview>`**: Use plain, everyday wording in the user's language (for example, natural Simplified Chinese when the user asks in Chinese) not only in `<anchor-final>` Markdown, but also in every natural-language field of `<anchor-overview>` JSON (conclusion summary, theses, risks, thesis killers, analyst summaries, bull/bear arguments, scenario assumptions, and execution rules). Avoid stacking unexplained financial acronyms.",
   "- Avoid unexplained financial jargon; whenever a technical term (such as PE, ROE, max drawdown, or Sharpe ratio) is necessary, briefly explain what it means in plain words.",
+  "- **Accurate Plain-Language Risk Metric Definitions (Never Misstate)**:",
+  "  - **95% 单日 VaR (`var_95_1d_pct`)**: 必须准确表述为“在 95% 的正常交易日里，单日最大预计亏损不超过 X%（剩下约 5% 的极端下跌日可能跌得更深）”；**严禁**误述为“有 95% 的概率会亏钱”或“最多只会亏 X%”。",
+  "  - **95% 单日预期损失 / Expected Shortfall (`shortfall_95_1d_pct`)**: 准确表述为“当真的遇到那 5% 最糟糕的极端大跌日时，平均单日可能跌去约 X%”。",
+  "  - **最大回撤 (`max_drawdown.depth_pct`)**: 准确表述为“统计期内从最高点跌到后续最低点的最大账面跌幅（最坏情况下可能承受的浮亏）”。",
+  "  - **年化波动率 (`volatility_pct`)**: 准确表述为“价格上下震荡的剧烈程度（数值越高走势越颠簸）”。",
   "- Lead with intuitive conclusions and practical takeaways while preserving full numerical accuracy and `[ev_<8hex>]` evidence citations.",
 ].join("\n");
 

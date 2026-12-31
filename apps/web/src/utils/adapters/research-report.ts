@@ -319,6 +319,8 @@ export function researchReportView(
     rules: supportedClaims(risk.rules),
     riskMetricRefs,
   };
+  const hasVerdict = Boolean(verifiedVerdict);
+  const hasAnalysts = dimensions.some((item) => item.analysis !== undefined);
   const hasDebate = !!(
     verifiedDebate &&
     (verifiedDebate.bullCase.length ||
@@ -335,13 +337,17 @@ export function researchReportView(
       verifiedRisk.rules.length ||
       riskCalculations.length)
   );
+  const structured = hasVerdict || hasAnalysts || hasDebate || hasRisk;
   return {
     // A version-only overview or one with no usable modules must leave the Markdown visible.
-    structured:
-      !!verifiedVerdict || dimensions.some((item) => item.analysis) || hasDebate || hasRisk,
+    structured,
+    hasVerdict,
+    hasAnalysts,
+    hasDebate,
+    hasRisk,
     verdict: verifiedVerdict,
     debate: hasDebate ? verifiedDebate : undefined,
-    riskExecution: hasRisk || riskMetricRefs.length ? verifiedRisk : undefined,
+    riskExecution: hasRisk ? verifiedRisk : undefined,
     riskCalculations,
     dimensions,
     markets,

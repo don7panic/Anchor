@@ -954,12 +954,13 @@ const reportToc = computed<TocItem[]>(() => {
   const view = activeReportView.value;
   if (!view) return [];
   if (view.structured && activeLatestReportTab.value === "overview") {
-    items.push({
-      id: "section-verdict",
-      label: "投委会结论",
-      level: 2,
-      selector: "#section-verdict",
-    });
+    if (view.hasVerdict)
+      items.push({
+        id: "section-verdict",
+        label: "投委会结论",
+        level: 2,
+        selector: "#section-verdict",
+      });
     if (view.markets.length)
       items.push({
         id: "section-market",
@@ -967,14 +968,27 @@ const reportToc = computed<TocItem[]>(() => {
         level: 2,
         selector: "#section-market",
       });
-    items.push({
-      id: "section-analysts",
-      label: "四维分析",
-      level: 2,
-      selector: "#section-analysts",
-    });
-    items.push({ id: "section-debate", label: "多空论证", level: 2, selector: "#section-debate" });
-    items.push({ id: "section-risk", label: "风控与执行", level: 2, selector: "#section-risk" });
+    if (view.hasAnalysts)
+      items.push({
+        id: "section-analysts",
+        label: "四维分析",
+        level: 2,
+        selector: "#section-analysts",
+      });
+    if (view.hasDebate)
+      items.push({
+        id: "section-debate",
+        label: "多空论证",
+        level: 2,
+        selector: "#section-debate",
+      });
+    if (view.hasRisk)
+      items.push({
+        id: "section-risk",
+        label: "风控与执行",
+        level: 2,
+        selector: "#section-risk",
+      });
   } else if (view.structured && activeLatestReportTab.value === "report") {
     for (const heading of extractMarkdownHeadings(turn.report.markdown)
       .filter((h) => h.level === 2)
