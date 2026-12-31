@@ -1,6 +1,11 @@
 import type { EvidenceRecord } from "@anchor/shared";
 import { expect, it } from "vitest";
-import { eventView, evidenceView, reportView } from "../src/server/evidence-view.js";
+import {
+  eventView,
+  evidenceView,
+  inferQuantCalcMetricLabel,
+  reportView,
+} from "../src/server/evidence-view.js";
 
 const record: EvidenceRecord = {
   evidenceId: "ev_aaaa1111",
@@ -956,4 +961,105 @@ it("EV-04: projects eastmoney:find_instrument with strict whitelist and fixed of
       },
     }).rawPayload,
   ).toBeNull();
+});
+
+it("TC-F3-01: projects whitelisted Chinese metricLabel for quant:calc without exposing expression", () => {
+  const cases: ReadonlyArray<readonly [string, string]> = [
+    ["price / eps", "市盈率 (PE)"],
+    ["net_income / equity", "净资产收益率 (ROE)"],
+    ["(rev_2025 - rev_2024) / rev_2024", "营收增速"],
+    ["operating_cash_flow - capex", "自由现金流 (FCF)"],
+  ];
+
+  for (const [expression, expectedLabel] of cases) {
+    const calcRecord: EvidenceRecord = {
+      ...record,
+      kind: "compute",
+      source: "quant:calc",
+      title: "Quant Calculation",
+      rawPayload: {
+        expression,
+        value: 25.4,
+        inputEvidenceIds: [record.evidenceId],
+      },
+    };
+    const projected = evidenceView(calcRecord).rawPayload as Record<string, unknown>;
+    expect(projected).toEqual({
+      value: 25.4,
+      inputEvidenceIds: [record.evidenceId],
+      metricLabel: expectedLabel,
+    });
+    expect(projected).not.toHaveProperty("expression");
+  }
+});
+
+it("TC-F3-02: omits metricLabel and expression for unrecognized quant:calc expressions", () => {
+  const calcRecord: EvidenceRecord = {
+    ...record,
+    kind: "compute",
+    source: "quant:calc",
+    title: "Quant Calculation",
+    rawPayload: {
+      expression: "a + b * 2",
+      value: 42,
+    },
+  };
+  const projected = evidenceView(calcRecord).rawPayload as Record<string, unknown>;
+  expect(projected).toEqual({ value: 42 });
+  expect(projected.metricLabel).toBeUndefined();
+  expect(JSON.stringify(projected)).not.toContain("a + b * 2");
+  expect(inferQuantCalcMetricLabel({ expression: "speed + open" })).toBeUndefined();
+});
+
+it("TC-F3-02b: rejects forged metricLabel, scopes projection to quant:calc, and preserves idempotency", () => {
+  // Forged metricLabel without expression is rejected and dropped
+  const forgedOnly: EvidenceRecord = {
+    ...record,
+    kind: "compute",
+    source: "quant:calc",
+    rawPayload: {
+      metricLabel: "<script>alert(1)</script>",
+      value: 10,
+    },
+  };
+  const forgedProjected = evidenceView(forgedOnly).rawPayload as Record<string, unknown>;
+  expect(forgedProjected).toEqual({ value: 10 });
+  expect(forgedProjected).not.toHaveProperty("metricLabel");
+  expect(JSON.stringify(forgedProjected)).not.toContain("<script>");
+
+  // Non-quant:calc compute records never output metricLabel even with matching expression or label
+  const riskRecord: EvidenceRecord = {
+    ...record,
+    kind: "compute",
+    source: "quant:risk",
+    rawPayload: {
+      expression: "price / eps",
+      metricLabel: "市盈率 (PE)",
+      volatility_pct: 18.5,
+    },
+  };
+  const riskProjected = evidenceView(riskRecord).rawPayload as Record<string, unknown>;
+  expect(riskProjected).toEqual({ volatility_pct: 18.5 });
+  expect(riskProjected).not.toHaveProperty("metricLabel");
+  expect(riskProjected).not.toHaveProperty("expression");
+
+  // Re-projecting an already projected quant:calc record preserves the whitelisted metricLabel idempotently
+  const firstProjection = evidenceView({
+    ...record,
+    kind: "compute",
+    source: "quant:calc",
+    rawPayload: {
+      expression: "price / eps",
+      value: 30.2,
+    },
+  });
+  expect(firstProjection.rawPayload).toEqual({
+    value: 30.2,
+    metricLabel: "市盈率 (PE)",
+  });
+  const secondProjection = evidenceView(firstProjection);
+  expect(secondProjection.rawPayload).toEqual({
+    value: 30.2,
+    metricLabel: "市盈率 (PE)",
+  });
 });

@@ -91,6 +91,8 @@ function createWorkbenchFetch(options: {
   sessionTitle?: string;
   sessionTicker?: string;
   reportBundle?: ReportBundle;
+  agents?: Array<{ id: string; name: string; available: boolean; command: string }>;
+  onCreateSession?: (body: Record<string, unknown>) => void;
 }) {
   const sessionId = "sess_mobile_1";
   const ticker = options.sessionTicker ?? "0700.HK";
@@ -125,7 +127,9 @@ function createWorkbenchFetch(options: {
       return new Response(
         JSON.stringify({
           preference: { agentId: "agy" },
-          agents: [{ id: "agy", name: "Antigravity", available: true, command: "agy" }],
+          agents: options.agents ?? [
+            { id: "agy", name: "Antigravity", available: true, command: "agy" },
+          ],
           datasources: { yahoo: true, longport: { configured: true } },
         }),
         { status: 200 },
@@ -174,6 +178,37 @@ function createWorkbenchFetch(options: {
           ],
         }),
         { status: 200 },
+      );
+    }
+    if (url.endsWith("/api/sessions") && method === "POST") {
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      options.onCreateSession?.(body);
+      return new Response(
+        JSON.stringify({
+          session: {
+            id: "sess_checkup_1",
+            title: "组合体检",
+            ticker: null,
+            status: "RUNNING",
+            preferredAgent: "agy",
+            createdAt: "2026-12-19T10:05:00Z",
+            updatedAt: "2026-12-19T10:05:00Z",
+          },
+          turn: {
+            id: "turn_checkup_1",
+            sessionId: "sess_checkup_1",
+            turnIndex: 1,
+            prompt: String(body.prompt ?? ""),
+            mode: "auto",
+            agentId: "agy",
+            skillId: typeof body.skillId === "string" ? body.skillId : null,
+            status: "RUNNING",
+            report: null,
+            createdAt: "2026-12-19T10:05:00Z",
+            completedAt: null,
+          },
+        }),
+        { status: 201 },
       );
     }
     if (url.endsWith(`/api/sessions/${sessionId}`) && method === "GET") {
@@ -408,5 +443,218 @@ describe("UX Mobile & Craft Integration (App.vue + ResearchContext.vue)", () => 
     expect(dialogClasses).toContain("sm:max-w-[580px]");
     expect(dialogClasses).toContain("lg:max-w-[620px]");
     expect(dialogClasses).not.toContain("lg:max-w-[980px]");
+  });
+
+  it("TC-F7-01 & TC-F7-02: TOC active item tracks top 28% viewport threshold and switches to last item near bottom", async () => {
+    setupMediaQueryMock();
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb: FrameRequestCallback) => {
+      queueMicrotask(() => cb(0));
+      return 1;
+    });
+
+    const client = useBridgeClient({
+      fetchImpl: createWorkbenchFetch({}),
+      WebSocketImpl: StubSocket as unknown as WebSocketConstructor,
+      autoReconnect: false,
+    });
+
+    const wrapper = mount(App, { attachTo: document.body });
+    mountedWrappers.push(wrapper);
+    await flushUi();
+
+    await client.loadSession("sess_mobile_1");
+    await flushUi();
+
+    const scrollContainer = wrapper.get('[data-testid="conversation-stream"]')
+      .element as HTMLElement;
+    expect(scrollContainer).not.toBeNull();
+
+    // Mock viewport geometry: clientHeight = 800 => 28% = 224 (within [140, 260]), threshold = 0 + 224 = 224
+    let mockScrollTop = 0;
+    Object.defineProperty(scrollContainer, "clientHeight", { configurable: true, get: () => 800 });
+    Object.defineProperty(scrollContainer, "scrollHeight", { configurable: true, get: () => 2000 });
+    Object.defineProperty(scrollContainer, "scrollTop", {
+      configurable: true,
+      get: () => mockScrollTop,
+      set: (v: number) => {
+        mockScrollTop = v;
+      },
+    });
+    vi.spyOn(scrollContainer, "getBoundingClientRect").mockReturnValue({
+      top: 0,
+      bottom: 800,
+      left: 0,
+      right: 1000,
+      width: 1000,
+      height: 800,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    const headings = Array.from(scrollContainer.querySelectorAll<HTMLElement>("article h2"));
+    const firstHeading = headings[0];
+    const secondHeading = headings[1];
+    expect(firstHeading).toBeDefined();
+    expect(secondHeading).toBeDefined();
+    const sourcesEl = scrollContainer.querySelector<HTMLElement>("#section-sources");
+    expect(sourcesEl).not.toBeNull();
+    if (!firstHeading || !secondHeading || !sourcesEl) {
+      throw new Error("Expected headings and sources section to exist");
+    }
+
+    // TC-F7-02: second heading enters top 28% zone (top = 200 <= 224, > 140)
+    const rectAt = (top: number): DOMRect =>
+      ({
+        top,
+        bottom: top + 40,
+        left: 0,
+        right: 500,
+        width: 500,
+        height: 40,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    vi.spyOn(firstHeading, "getBoundingClientRect").mockReturnValue(rectAt(-120));
+    vi.spyOn(secondHeading, "getBoundingClientRect").mockReturnValue(rectAt(200));
+    vi.spyOn(sourcesEl, "getBoundingClientRect").mockReturnValue(rectAt(650));
+
+    scrollContainer.dispatchEvent(new Event("scroll"));
+    await flushUi();
+
+    const tocButtons = wrapper.findAll('[data-testid^="inline-toc-item-"]');
+    expect(tocButtons.length).toBeGreaterThanOrEqual(3);
+    const activeMid = tocButtons.find((btn) => btn.classes().includes("text-primary"));
+    expect(activeMid?.text()).toContain("估值与风险");
+
+    // TC-F7-01: scrolled within 24px of bottom -> switches to last item (#section-sources) even though its top is 650
+    mockScrollTop = 1185; // 1185 + 800 = 1985 >= 2000 - 24 (1976)
+    scrollContainer.dispatchEvent(new Event("scroll"));
+    await flushUi();
+
+    const sourcesTocBtn = wrapper.get('[data-testid="inline-toc-item-section-sources"]');
+    expect(sourcesTocBtn.classes()).toContain("text-primary");
+  });
+
+  it("TC-F8-02 ~ TC-F8-05: home portfolio checkup button visibility, click payload without ticker, disabled state, and sanitization", async () => {
+    setupMediaQueryMock();
+
+    // TC-F8-02: empty portfolio hides button
+    useBridgeClient({
+      fetchImpl: createWorkbenchFetch({
+        portfolio: {
+          connectorId: "longport",
+          connectorName: "Longbridge",
+          connected: true,
+          portfolioSupported: true,
+          syncedAt: "2026-12-19T10:00:00Z",
+          positions: [],
+        },
+      }),
+      WebSocketImpl: StubSocket as unknown as WebSocketConstructor,
+      autoReconnect: false,
+    });
+    const emptyApp = mount(App, { attachTo: document.body });
+    mountedWrappers.push(emptyApp);
+    await flushUi();
+    expect(emptyApp.find('[data-testid="home-portfolio-checkup-btn"]').exists()).toBe(false);
+    emptyApp.unmount();
+    mountedWrappers.pop();
+    resetBridgeClient();
+
+    // TC-F8-04: engine unavailable disables checkup button with explicit title
+    const portfolioWithPositions: PortfolioSnapshot = {
+      connectorId: "longport",
+      connectorName: "Longbridge",
+      connected: true,
+      portfolioSupported: true,
+      syncedAt: "2026-12-19T10:00:00Z",
+      totalMarketValue: 500000,
+      cashBalance: 50000,
+      currency: "USD",
+      positions: [
+        ...Array.from({ length: 7 }, (_, i) => ({
+          symbol: `SYM${i + 1}`,
+          name: `Company ${i + 1}`,
+          quantity: 100 + i,
+          costPrice: 100,
+          lastPrice: 110 + i,
+          marketValue: (100 + i) * (110 + i),
+          currency: "USD",
+          pnlPct: 10 + i,
+          weightPct: 10,
+        })),
+        {
+          symbol: "EVIL",
+          name: "Bad <script>alert(1)</script>\u0007 Corp",
+          quantity: 50,
+          costPrice: 20,
+          lastPrice: 25,
+          marketValue: 1250,
+          currency: "USD",
+          pnlPct: 25,
+          weightPct: 5,
+        },
+      ],
+    };
+
+    const blockedCreates: Array<Record<string, unknown>> = [];
+    useBridgeClient({
+      fetchImpl: createWorkbenchFetch({
+        portfolio: portfolioWithPositions,
+        agents: [{ id: "agy", name: "Antigravity", available: false, command: "agy" }],
+        onCreateSession: (body) => blockedCreates.push(body),
+      }),
+      WebSocketImpl: StubSocket as unknown as WebSocketConstructor,
+      autoReconnect: false,
+    });
+    const disabledApp = mount(App, { attachTo: document.body });
+    mountedWrappers.push(disabledApp);
+    await flushUi();
+
+    const disabledBtn = disabledApp.get('[data-testid="home-portfolio-checkup-btn"]');
+    expect(disabledBtn.attributes("disabled")).toBeDefined();
+    expect(disabledBtn.attributes("title")).toBeTruthy();
+    await disabledBtn.trigger("click");
+    await flushUi();
+    expect(blockedCreates).toEqual([]);
+    disabledApp.unmount();
+    mountedWrappers.pop();
+    resetBridgeClient();
+
+    // TC-F8-03 & TC-F8-05: ready engine submits portfolio-review with all 8 positions, sanitized names, and NO ticker field
+    const createdPayloads: Array<Record<string, unknown>> = [];
+    useBridgeClient({
+      fetchImpl: createWorkbenchFetch({
+        portfolio: portfolioWithPositions,
+        onCreateSession: (body) => createdPayloads.push(body),
+      }),
+      WebSocketImpl: StubSocket as unknown as WebSocketConstructor,
+      autoReconnect: false,
+    });
+    const readyApp = mount(App, { attachTo: document.body });
+    mountedWrappers.push(readyApp);
+    await flushUi();
+
+    const readyBtn = readyApp.get('[data-testid="home-portfolio-checkup-btn"]');
+    expect(readyBtn.attributes("disabled")).toBeUndefined();
+    await readyBtn.trigger("click");
+    await vi.waitFor(() => expect(createdPayloads.length).toBe(1));
+
+    const payload = createdPayloads[0];
+    expect(payload).toBeDefined();
+    if (!payload) throw new Error("Expected session create payload");
+    expect(payload.skillId).toBe("portfolio-review");
+    expect(payload.mode).toBe("auto");
+    expect("ticker" in payload).toBe(false);
+    const prompt = String(payload.prompt ?? "");
+    for (let i = 1; i <= 7; i += 1) {
+      expect(prompt).toContain(`SYM${i}`);
+    }
+    expect(prompt).toContain("EVIL");
+    expect(prompt).not.toContain("<script>");
+    expect(prompt).not.toContain("\u0007");
   });
 });

@@ -1,11 +1,19 @@
 // @vitest-environment happy-dom
-import type { EvidenceRecord, ReportBundle, WorkbenchEvent } from "@anchor/shared";
+import type {
+  EvidenceRecord,
+  ModelCatalog,
+  ReportBundle,
+  SessionTurn,
+  WorkbenchEvent,
+} from "@anchor/shared";
 import { WORKBENCH_SCHEMA_VERSION } from "@anchor/shared";
 import { mount } from "@vue/test-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { defineComponent, nextTick, ref } from "vue";
 import App from "../src/App.vue";
 import CitationDrawer, { type CitationDisplayItem } from "../src/components/CitationDrawer.vue";
+import ConversationTurn from "../src/components/ConversationTurn.vue";
+import ExecutiveVerdictCard from "../src/components/ExecutiveVerdictCard.vue";
 import RawTraceDrawer from "../src/components/RawTraceDrawer.vue";
 import ReportReader from "../src/components/ReportReader.vue";
 import StageTimeline from "../src/components/StageTimeline.vue";
@@ -988,5 +996,148 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
     expect(convHeader.find('[data-testid="header-copy-btn"]').exists()).toBe(true);
     expect(convHeader.find('[data-testid="header-export-menu-btn"]').exists()).toBe(false);
     expect(convHeader.find('[data-testid="header-trace-btn"]').exists()).toBe(true);
+  });
+
+  it("TC-F2-01: ExecutiveVerdictCard aligns rating, position, and confidence from the top with items-start", () => {
+    const wrapper = mount(ExecutiveVerdictCard, {
+      props: {
+        verdict: {
+          rating: "buy",
+          positionPct: 12,
+          confidence: 78,
+          summary: "核心增长逻辑稳固",
+          evidenceIds: [],
+          theses: [],
+          risks: [],
+          thesisKillers: [],
+        },
+        sources: [],
+      },
+    });
+    mountedWrappers.push(wrapper);
+
+    const rating = wrapper.get('[data-testid="verdict-rating"]');
+    const position = wrapper.get('[data-testid="verdict-position"]');
+    const confidence = wrapper.get('[data-testid="verdict-confidence"]');
+    expect(rating.text()).toBe("买入");
+    expect(position.text()).toBe("12%");
+    expect(confidence.text()).toBe("78%");
+
+    const metricsRow = rating.element.parentElement?.parentElement;
+    expect(metricsRow?.className).toContain("items-start");
+    expect(metricsRow?.className).not.toContain("items-end");
+    const secondaryList = position.element.closest("dl");
+    expect(secondaryList?.className).toContain("items-start");
+  });
+
+  it("TC-F2-02 & TC-F2-03: ReportReader shows explicit modelLabel in footer and print header and falls back to humanAgentName", () => {
+    const bundle: ReportBundle = {
+      schemaVersion: 1,
+      title: "AAPL 深度研报",
+      markdown: "营收稳健 [ev_11111111]。",
+      frozenEvidence: [makeEvidence({ evidenceId: "ev_11111111" })],
+      generatedAt: "2026-12-30T10:00:00Z",
+      audit: {
+        validCitations: ["ev_11111111"],
+        missingCitations: [],
+        unusedEvidenceIds: [],
+      },
+    };
+
+    const withLabel = mount(ReportReader, {
+      props: {
+        bundle,
+        ticker: "AAPL",
+        agentId: "codex",
+        modelLabel: "Qwen4-35B-A3B · medium",
+      },
+    });
+    mountedWrappers.push(withLabel);
+
+    expect(withLabel.get("header").text()).toContain("Qwen4-35B-A3B · medium");
+    expect(withLabel.get("header").text()).not.toContain("Codex");
+    expect(withLabel.get("footer[data-testid='report-toolbar']").text()).toContain(
+      "Qwen4-35B-A3B · medium",
+    );
+    expect(withLabel.get("footer[data-testid='report-toolbar']").text()).not.toContain("Codex");
+
+    const fallback = mount(ReportReader, {
+      props: {
+        bundle,
+        ticker: "AAPL",
+        agentId: "codex",
+      },
+    });
+    mountedWrappers.push(fallback);
+
+    expect(fallback.get("header").text()).toContain("Codex");
+    expect(fallback.get("footer[data-testid='report-toolbar']").text()).toContain("Codex");
+  });
+
+  it("TC-F2-04: ConversationTurn passes cleaned actual model name from catalog to ReportReader", () => {
+    const catalog: ModelCatalog = {
+      model: {
+        id: "model",
+        category: "model",
+        currentValue: "qwen4-35b-a3b",
+        options: [{ value: "qwen4-35b-a3b", name: "Qwen4-35B-A3B · ZDR" }],
+      },
+      effort: {
+        id: "effort",
+        category: "thought_level",
+        currentValue: "medium",
+        options: [{ value: "medium", name: "Medium" }],
+      },
+    };
+
+    const bundle: ReportBundle = {
+      schemaVersion: 1,
+      sessionId: "sess_f2_04",
+      title: "NVDA 分析报告",
+      markdown: "核心收入持续增长 [ev_11111111]。",
+      frozenEvidence: [makeEvidence({ evidenceId: "ev_11111111", sessionId: "sess_f2_04" })],
+      generatedAt: "2026-12-30T10:00:00Z",
+      audit: {
+        validCitations: ["ev_11111111"],
+        missingCitations: [],
+        unusedEvidenceIds: [],
+      },
+    };
+
+    const turn: SessionTurn = {
+      id: "turn_f2_04",
+      sessionId: "sess_f2_04",
+      turnIndex: 1,
+      prompt: "分析 NVDA 业绩",
+      mode: "auto",
+      agentId: "codex",
+      skillId: null,
+      status: "COMPLETED",
+      report: bundle,
+      actualConfig: {
+        modelId: "qwen4-35b-a3b",
+        effortId: "medium",
+      },
+      createdAt: "2026-12-30T09:50:00Z",
+      completedAt: "2026-12-30T10:00:00Z",
+    };
+
+    const wrapper = mount(ConversationTurn, {
+      props: {
+        turn,
+        catalog,
+        ticker: "NVDA",
+      },
+    });
+    mountedWrappers.push(wrapper);
+
+    const footerText = wrapper.get("footer[data-testid='report-toolbar']").text();
+    expect(footerText).toContain("Qwen4-35B-A3B · Medium");
+    expect(footerText).not.toContain("ZDR");
+    expect(footerText).not.toContain("Codex");
+    const headerText = wrapper.get("header").text();
+    expect(headerText).toContain("Qwen4-35B-A3B · Medium");
+    expect(headerText).not.toContain("ZDR");
+    expect(headerText).not.toContain("Codex");
   });
 });

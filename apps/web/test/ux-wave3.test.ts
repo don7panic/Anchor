@@ -10,6 +10,7 @@ import SettingsPage from "@/components/SettingsPage.vue";
 import SidebarNav from "@/components/SidebarNav.vue";
 import TickerHeader from "@/components/TickerHeader.vue";
 import WatchlistPanel from "@/components/WatchlistPanel.vue";
+import { resetAppearance, useAppearance } from "@/composables/useAppearance";
 import { cleanModelDisplayName, modelConfigLabel } from "@/utils/model-label";
 import { formatChartTickMark } from "@/utils/price-history";
 import {
@@ -19,7 +20,7 @@ import {
 } from "@/utils/report-helpers";
 import type { ModelCatalog, ReportBundle, ResearchSession, SessionTurn } from "@anchor/shared";
 import { mount } from "@vue/test-utils";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { nextTick } from "vue";
 
 const mountedWrappers: Array<{ unmount: () => void }> = [];
@@ -539,5 +540,166 @@ describe("Wave 3 UX polish & de-engineering", () => {
     expect(slashPopover.classes()).toContain("bg-popover");
     expect(slashPopover.classes()).not.toContain("bg-popover/95");
     expect(slashPopover.classes()).not.toContain("backdrop-blur-md");
+  });
+
+  it("TC-F5-04: ChatComposer supports controlled plainLanguage prop and emits update:plainLanguage", async () => {
+    const updates: boolean[] = [];
+    const submitted: ChatComposerSubmitPayload[] = [];
+    const wrapper = mount(ChatComposer, {
+      props: {
+        modelValue: "用大白话分析茅台",
+        plainLanguage: false,
+        "onUpdate:plainLanguage": (value: boolean) => updates.push(value),
+        onSubmit: (payload: ChatComposerSubmitPayload) => submitted.push(payload),
+      },
+    });
+    mountedWrappers.push(wrapper);
+
+    const toggle = wrapper.get('[data-testid="plain-language-toggle"]');
+    expect(toggle.attributes("aria-pressed")).toBe("false");
+
+    await toggle.trigger("click");
+    expect(updates).toEqual([true]);
+    // Controlled: parent has not updated the prop yet, so aria-pressed stays false
+    expect(toggle.attributes("aria-pressed")).toBe("false");
+
+    await wrapper.setProps({ plainLanguage: true });
+    expect(toggle.attributes("aria-pressed")).toBe("true");
+
+    await wrapper.get('[data-testid="new-research-form"]').trigger("submit");
+    expect(submitted).toHaveLength(1);
+    expect(submitted[0]?.plainLanguage).toBe(true);
+
+    await toggle.trigger("click");
+    expect(updates).toEqual([true, false]);
+
+    await wrapper.setProps({ plainLanguage: false });
+    expect(toggle.attributes("aria-pressed")).toBe("false");
+
+    await wrapper.get('[data-testid="new-research-form"]').trigger("submit");
+    expect(submitted).toHaveLength(2);
+    expect(submitted[1]?.plainLanguage).toBeUndefined();
+  });
+});
+
+describe("F6 appearance system theme", () => {
+  function mockMatchMedia(initialMatches: boolean) {
+    let listener: ((event: MediaQueryListEvent) => void) | null = null;
+    const addEventListener = vi.fn(
+      (event: string, cb: EventListenerOrEventListenerObject | null) => {
+        if (event === "change" && typeof cb === "function") {
+          listener = cb as (event: MediaQueryListEvent) => void;
+        }
+      },
+    );
+    const removeEventListener = vi.fn(
+      (event: string, cb: EventListenerOrEventListenerObject | null) => {
+        if (event === "change" && listener === cb) {
+          listener = null;
+        }
+      },
+    );
+    const mql: MediaQueryList = {
+      matches: initialMatches,
+      media: "(prefers-color-scheme: dark)",
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener,
+      removeEventListener,
+      dispatchEvent: vi.fn(),
+    };
+    vi.spyOn(window, "matchMedia").mockImplementation((query: string) =>
+      query === "(prefers-color-scheme: dark)" ? mql : { ...mql, matches: false, media: query },
+    );
+    return {
+      mql,
+      addEventListener,
+      removeEventListener,
+      emitChange(matches: boolean) {
+        Object.defineProperty(mql, "matches", { value: matches, configurable: true });
+        listener?.({ matches, media: mql.media } as MediaQueryListEvent);
+      },
+    };
+  }
+
+  beforeEach(() => {
+    const storage = new Map<string, string>();
+    const localStorageMock = {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        storage.set(key, value);
+      },
+      removeItem: (key: string) => {
+        storage.delete(key);
+      },
+    };
+    vi.stubGlobal("localStorage", localStorageMock);
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      value: localStorageMock,
+    });
+  });
+
+  afterEach(() => {
+    resetAppearance();
+    vi.unstubAllGlobals();
+    document.documentElement.classList.remove("dark");
+  });
+
+  it("TC-F6-01: defaults theme to light when localStorage has no anchor.theme", () => {
+    resetAppearance();
+    localStorage.removeItem("anchor.theme");
+    document.documentElement.classList.remove("dark");
+    mockMatchMedia(true);
+
+    const { theme, isDark } = useAppearance();
+
+    expect(theme.value).toBe("light");
+    expect(isDark.value).toBe(false);
+    expect(document.documentElement.classList.contains("dark")).toBe(false);
+  });
+
+  it("TC-F6-02: clicking theme-system persists system mode and follows dark prefers-color-scheme", async () => {
+    resetAppearance();
+    localStorage.removeItem("anchor.theme");
+    document.documentElement.classList.remove("dark");
+    mockMatchMedia(true);
+
+    const wrapper = mount(AppearanceSettings);
+    mountedWrappers.push(wrapper);
+
+    const systemBtn = wrapper.get('[data-testid="theme-system"]');
+    expect(systemBtn.text()).toContain("跟随系统");
+    expect(systemBtn.attributes("aria-pressed")).toBe("false");
+
+    await systemBtn.trigger("click");
+    await nextTick();
+
+    expect(localStorage.getItem("anchor.theme")).toBe("system");
+    expect(systemBtn.attributes("aria-pressed")).toBe("true");
+    expect(document.documentElement.classList.contains("dark")).toBe(true);
+    expect(useAppearance().isDark.value).toBe(true);
+  });
+
+  it("TC-F6-03: reacts in real time when prefers-color-scheme change event fires in system mode", async () => {
+    resetAppearance();
+    localStorage.setItem("anchor.theme", "system");
+    document.documentElement.classList.remove("dark");
+    const media = mockMatchMedia(true);
+
+    const { theme, isDark } = useAppearance();
+    expect(theme.value).toBe("system");
+    expect(isDark.value).toBe(true);
+    expect(document.documentElement.classList.contains("dark")).toBe(true);
+
+    media.emitChange(false);
+    await nextTick();
+
+    expect(isDark.value).toBe(false);
+    expect(document.documentElement.classList.contains("dark")).toBe(false);
+
+    resetAppearance();
+    expect(media.removeEventListener).toHaveBeenCalledTimes(1);
   });
 });

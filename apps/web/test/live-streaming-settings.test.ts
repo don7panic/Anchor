@@ -1913,4 +1913,122 @@ describe("Live streaming markdown & zero-spinner agy settings", () => {
     expect(chips[1]?.text()).toContain("Yahoo 行情");
     expect(chips[1]?.text()).toContain("1");
   });
+
+  it("TC-F3-03: StageTimeline trace mode appends quant_calc metricLabel from correlated evidence.recorded event", () => {
+    const events: WorkbenchEvent[] = [
+      {
+        seq: 1,
+        sessionId: "sess_trace_qc",
+        turnId: "turn_trace_qc",
+        timestamp: "2026-12-22T10:00:01Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "evidence.recorded",
+        evidenceId: "ev_aaaa1111",
+        kind: "compute",
+        source: "quant:calc",
+        title: "Quant calculation",
+        asOf: "2026-12-22T10:00:01Z",
+        summary: "PE = 25.0",
+        rawPayload: { metricLabel: "市盈率 (PE)", result: 25 },
+      },
+      {
+        seq: 2,
+        sessionId: "sess_trace_qc",
+        turnId: "turn_trace_qc",
+        timestamp: "2026-12-22T10:00:02Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "tool.called",
+        callId: "call_qc_1",
+        toolName: "quant_calc",
+        source: "quant:calc",
+        status: "succeeded",
+        durationMs: 18,
+        evidenceId: "ev_aaaa1111",
+      },
+      {
+        seq: 3,
+        sessionId: "sess_trace_qc",
+        turnId: "turn_trace_qc",
+        timestamp: "2026-12-22T10:00:03Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "tool.called",
+        callId: "call_qc_2",
+        toolName: "quant_calc",
+        source: "quant:calc",
+        status: "succeeded",
+        durationMs: 12,
+        evidenceId: "ev_bbbb2222",
+      },
+    ];
+
+    const timeline = mount(StageTimeline, {
+      props: {
+        events,
+        sessionStatus: "COMPLETED",
+        trace: true,
+      },
+    });
+    mountedWrappers.push(timeline);
+
+    const firstRow = timeline.get('[data-testid="tool-call-item-0"]').text();
+    expect(firstRow).toContain("计算核心财务与估值指标 · 市盈率 (PE)");
+    expect(firstRow).toContain("quant_calc");
+    expect(firstRow).toContain("ev_aaaa1111");
+    expect(firstRow).toContain("18 ms");
+
+    const secondRow = timeline.get('[data-testid="tool-call-item-1"]').text();
+    expect(secondRow).toContain("计算核心财务与估值指标");
+    expect(secondRow).not.toContain("计算核心财务与估值指标 ·");
+  });
+
+  it("TC-F3-04: StageTimeline embedded non-trace mode still merges 7 quant_calc calls into a single ×7 group", () => {
+    const events: WorkbenchEvent[] = [];
+    for (let i = 1; i <= 7; i += 1) {
+      const evId = `ev_0000000${i}`;
+      events.push({
+        seq: i * 2 - 1,
+        sessionId: "sess_emb_qc",
+        turnId: "turn_emb_qc",
+        timestamp: `2026-12-22T10:00:0${i}Z`,
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "evidence.recorded",
+        evidenceId: evId,
+        kind: "compute",
+        source: "quant:calc",
+        title: `Quant calculation ${i}`,
+        asOf: `2026-12-22T10:00:0${i}Z`,
+        summary: `Metric ${i}`,
+        rawPayload: { metricLabel: "市盈率 (PE)" },
+      });
+      events.push({
+        seq: i * 2,
+        sessionId: "sess_emb_qc",
+        turnId: "turn_emb_qc",
+        timestamp: `2026-12-22T10:00:0${i}Z`,
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "tool.called",
+        callId: `call_qc_${i}`,
+        toolName: "quant_calc",
+        source: "quant:calc",
+        status: "succeeded",
+        durationMs: 10,
+        evidenceId: evId,
+      });
+    }
+
+    const timeline = mount(StageTimeline, {
+      props: {
+        events,
+        sessionStatus: "COMPLETED",
+        embedded: true,
+      },
+    });
+    mountedWrappers.push(timeline);
+
+    const rows = timeline.findAll('[data-testid^="tool-call-item-"]');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.text()).toContain("计算核心财务与估值指标");
+    expect(rows[0]?.get('[data-testid="tool-call-group-count"]').text()).toBe("×7");
+    expect(rows[0]?.text()).not.toContain("市盈率 (PE)");
+  });
 });
