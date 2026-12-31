@@ -47,6 +47,7 @@ interface Props {
   error?: string | null;
   popoverPlacement?: "top" | "bottom";
   submitLabel?: string;
+  plainLanguage?: boolean | undefined;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -72,6 +73,7 @@ const props = withDefaults(defineProps<Props>(), {
   error: null,
   popoverPlacement: "top",
   submitLabel: "发送",
+  plainLanguage: undefined,
 });
 
 const emit = defineEmits<{
@@ -81,6 +83,7 @@ const emit = defineEmits<{
   "update:agentId": [value: string];
   "update:previewAgentId": [value: string];
   "update:ticker": [value: string];
+  "update:plainLanguage": [value: boolean];
   submit: [payload: ChatComposerSubmitPayload];
   cancel: [];
 }>();
@@ -219,7 +222,17 @@ const slashOpen = ref(false);
 const slashQuery = ref("");
 const slashRange = ref<{ start: number; end: number } | null>(null);
 const localError = ref<string | null>(null);
-const plainLanguageMode = ref(false);
+const localPlainLanguage = ref(false);
+const plainLanguageMode = computed(() =>
+  props.plainLanguage !== undefined ? props.plainLanguage : localPlainLanguage.value,
+);
+function togglePlainLanguage(): void {
+  const next = !plainLanguageMode.value;
+  if (props.plainLanguage === undefined) {
+    localPlainLanguage.value = next;
+  }
+  emit("update:plainLanguage", next);
+}
 const tickerFocused = ref(false);
 const tickerSuggestions = computed(() =>
   props.showTickerInput && tickerFocused.value && props.ticker.trim().length > 0
@@ -666,7 +679,7 @@ defineExpose({
                   ? 'border-primary/35 bg-primary/10 text-primary'
                   : 'border-border/60 bg-muted/30 text-muted-foreground hover:bg-muted/60 hover:text-foreground',
               ]"
-              @click="plainLanguageMode = !plainLanguageMode"
+              @click="togglePlainLanguage"
             >
               <span>大白话</span>
             </button>

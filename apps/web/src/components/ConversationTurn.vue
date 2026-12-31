@@ -85,6 +85,11 @@ const turnEvidenceCount = computed(() => progress.value.newEvidence.length);
 const isPlainLanguage = computed(
   () => props.turn.plainLanguage === true || hasLegacyPlainLanguageNote(props.turn.prompt),
 );
+const reportModelLabel = computed<string | null>(() => {
+  const modelId = props.turn.actualConfig?.modelId;
+  if (!modelId) return null;
+  return modelConfigLabel(props.catalog, modelId, props.turn.actualConfig?.effortId);
+});
 const safePrompt = computed(() =>
   stripLegacyPlainLanguageNote(sanitizeDisplayText(props.turn.prompt)),
 );
@@ -316,6 +321,7 @@ function handleSpecialistViewEvidence(
         :portfolio="turn.skillId === 'portfolio-review'"
         :specialists="progress.specialists"
         :agent-id="turn.agentId"
+        :model-label="reportModelLabel"
         :process-evidence-count="turnEvidenceCount"
         :denied-count="stream?.deniedTools.length ?? 0"
         :default-tab="completedLive ? 'report' : 'overview'"

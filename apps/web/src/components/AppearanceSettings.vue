@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useAppearance } from "@/composables/useAppearance";
-import { Moon, Sun } from "lucide-vue-next";
+import { Monitor, Moon, Sun } from "lucide-vue-next";
 const { theme, redUp } = useAppearance();
 </script>
 <template>
@@ -10,7 +10,7 @@ const { theme, redUp } = useAppearance();
         <h2 class="text-sm font-semibold text-foreground">主题外观</h2>
         <p class="mt-0.5 text-xs text-muted-foreground">选择适合长时间阅读研报与行情数据的界面色调。</p>
       </div>
-      <div role="group" aria-label="主题" class="grid gap-3.5 sm:grid-cols-2">
+      <div role="group" aria-label="主题" class="grid gap-3.5 sm:grid-cols-3">
         <button
           type="button"
           data-testid="theme-light"
@@ -84,6 +84,43 @@ const { theme, redUp } = useAppearance();
               <Moon class="h-3.5 w-3.5 text-[#36BFAD]" /> 深色终端
             </span>
             <span v-if="theme === 'dark'" class="rounded-full bg-primary/15 px-2 py-0.5 text-[10px] font-medium text-primary">当前使用</span>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          data-testid="theme-system"
+          aria-label="跟随系统"
+          :aria-pressed="theme === 'system'"
+          class="mercury-card-interactive group flex flex-col gap-3 rounded-2xl border p-4 text-left"
+          :class="
+            theme === 'system'
+              ? 'border-primary/60 bg-accent/55 ring-1 ring-primary/20'
+              : 'border-border/75 bg-card hover:bg-muted/25'
+          "
+          @click="theme = 'system'"
+        >
+          <div class="grid h-16 w-full grid-cols-2 overflow-hidden rounded-xl border border-border/80">
+            <div class="flex flex-col gap-1.5 bg-[#FAF8F4] p-2">
+              <div class="h-1.5 w-3/4 rounded-full bg-[#17635D]" />
+              <div class="h-full space-y-1 rounded-md border border-[#eae6de] bg-white p-1.5">
+                <div class="h-1.5 w-2/3 rounded-full bg-[#151a23]/80" />
+                <div class="h-1 w-4/5 rounded-full bg-[#d6d1c7]" />
+              </div>
+            </div>
+            <div class="flex flex-col gap-1.5 border-l border-[#262b33] bg-[#0E1015] p-2">
+              <div class="h-1.5 w-3/4 rounded-full bg-[#36BFAD]" />
+              <div class="h-full space-y-1 rounded-md border border-[#262c38] bg-[#15181F] p-1.5">
+                <div class="h-1.5 w-2/3 rounded-full bg-[#eef1f8]/85" />
+                <div class="h-1 w-4/5 rounded-full bg-[#3a4354]" />
+              </div>
+            </div>
+          </div>
+          <div class="flex items-center justify-between">
+            <span class="inline-flex items-center gap-1.5 font-medium text-foreground">
+              <Monitor class="h-3.5 w-3.5 text-primary" /> 跟随系统
+            </span>
+            <span v-if="theme === 'system'" class="rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary">当前使用</span>
           </div>
         </button>
       </div>

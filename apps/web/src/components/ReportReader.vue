@@ -64,6 +64,7 @@ interface Props {
   plainLanguage?: boolean;
   ticker?: string | null;
   agentId?: string | null;
+  modelLabel?: string | null;
   processEvidenceCount?: number | null;
   deniedCount?: number;
   specialists?: readonly SpecialistActivityState[];
@@ -78,6 +79,7 @@ const props = withDefaults(defineProps<Props>(), {
   plainLanguage: false,
   ticker: null,
   agentId: null,
+  modelLabel: null,
   processEvidenceCount: null,
   deniedCount: 0,
   defaultTab: "overview",
@@ -345,6 +347,12 @@ function humanAgentName(agentId: string): string {
   if (clean === "codex") return "Codex";
   return clean;
 }
+
+const displayModelName = computed(() => {
+  const explicit = props.modelLabel ? sanitizeDisplayText(props.modelLabel).trim() : "";
+  if (explicit) return explicit;
+  return props.agentId ? humanAgentName(props.agentId) : "";
+});
 </script>
 
 <template>
@@ -359,7 +367,7 @@ function humanAgentName(agentId: string): string {
         </h1>
         <p class="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-muted-foreground tabular-nums">
           <span v-if="safeGeneratedAt">{{ safeGeneratedAt }}</span>
-          <span v-if="agentId">{{ safeGeneratedAt ? "· " : "" }}{{ humanAgentName(agentId) }}</span>
+          <span v-if="displayModelName">{{ safeGeneratedAt ? "· " : "" }}{{ displayModelName }}</span>
         </p>
       </header>
 
@@ -741,8 +749,8 @@ function humanAgentName(agentId: string): string {
 
         <p class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground/80 tabular-nums">
           <span v-if="safeGeneratedAt">{{ safeGeneratedAt }}</span>
-          <span v-if="agentId">{{ safeGeneratedAt ? "· " : "" }}{{ humanAgentName(agentId) }}</span>
-          <span v-if="!plan && audit.sources.length === 0">{{ safeGeneratedAt || agentId ? "· " : "" }}0 条来源</span>
+          <span v-if="displayModelName">{{ safeGeneratedAt ? "· " : "" }}{{ displayModelName }}</span>
+          <span v-if="!plan && audit.sources.length === 0">{{ safeGeneratedAt || displayModelName ? "· " : "" }}0 条来源</span>
           <span v-if="processEvidenceCount !== null" class="sr-only">本轮新增 {{ processEvidenceCount }} 条 · 冻结账本 {{ bundle.frozenEvidence.length }} 条</span>
         </p>
       </footer>

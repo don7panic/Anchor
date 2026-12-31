@@ -3,10 +3,8 @@ export { localizeEvidenceTitle, localizeSourceName } from "@/components/Citation
 </script>
 
 <script setup lang="ts">
-import CitationReference, {
-  localizeEvidenceTitle,
-  localizeSourceName,
-} from "@/components/CitationReference.vue";
+import CitationGroup from "@/components/CitationGroup.vue";
+import { localizeEvidenceTitle, localizeSourceName } from "@/components/CitationReference.vue";
 import { formatDateTime } from "@/utils/format";
 import type { CitationSource } from "@anchor/shared";
 import { ChevronDown, FileText } from "lucide-vue-next";
@@ -133,13 +131,10 @@ const sourceGroups = computed(() =>
     </div>
   </template>
 
-  <span v-else-if="references.length" class="inline-flex flex-wrap items-center gap-1 align-baseline">
-    <CitationReference
-      v-for="source in references"
-      :key="source.evidenceId"
-      :source="source"
-      :test-id="'overview-reference-' + source.n"
-      @select="emit('select', $event)"
-    />
-  </span>
+  <CitationGroup
+    v-else-if="references.length"
+    :sources="references"
+    test-id-prefix="overview-reference"
+    @select="emit('select', $event)"
+  />
 </template>
