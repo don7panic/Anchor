@@ -577,16 +577,42 @@ test.describe("Anchor Workbench E2E", () => {
       await settleTheme(page);
       await page.keyboard.press("Escape");
       await page.setViewportSize({ width: 751, height: 854 });
-      await expect(page.getByTestId("mobile-header")).toBeVisible();
-      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
-        751,
-      );
+      await expect(page.getByTestId("mobile-header")).toHaveCount(0);
+      const conversationHeader = page.getByTestId("conversation-header");
+      await expect(conversationHeader).toBeVisible();
+      await expect(conversationHeader.getByTestId("mobile-sidebar-btn")).toBeVisible();
+      const headerBox751 = await conversationHeader.boundingBox();
+      expect(headerBox751?.height ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(60);
+      const overflow751 = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+      }));
+      expect(overflow751.scrollWidth).toBeLessThanOrEqual(overflow751.clientWidth + 1);
       await page.screenshot({ path: "/tmp/anchor-ar02-screenshots/report-751-light.png" });
       await page.setViewportSize({ width: 390, height: 844 });
-      await expect(page.getByTestId("followup-composer-dock")).toBeVisible();
-      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
-        390,
-      );
+      await expect(page.getByTestId("mobile-header")).toHaveCount(0);
+      await expect(conversationHeader).toBeVisible();
+      await expect(conversationHeader.getByTestId("mobile-sidebar-btn")).toBeVisible();
+      const headerBox390 = await conversationHeader.boundingBox();
+      expect(headerBox390?.height ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(60);
+      const followupDock = page.getByTestId("followup-composer-dock");
+      await expect(followupDock).toBeVisible();
+      const followupTextarea = followupDock.getByTestId("research-prompt-input");
+      await expect(followupTextarea).toBeVisible();
+      const textareaBox = await followupTextarea.boundingBox();
+      expect(textareaBox?.width ?? 0).toBeGreaterThanOrEqual(260);
+      await expect(followupDock.getByTestId("plain-language-toggle")).toBeVisible();
+      await expect(page.getByTestId("mobile-toc-btn")).toBeVisible();
+      await page.getByTestId("mobile-toc-btn").click();
+      const mobileToc = page.getByTestId("report-toc-mobile");
+      await expect(mobileToc).toBeVisible();
+      await mobileToc.locator("button").first().click();
+      await expect(mobileToc).toBeHidden();
+      const overflow390 = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+      }));
+      expect(overflow390.scrollWidth).toBeLessThanOrEqual(overflow390.clientWidth + 1);
       await badge1.click();
       await expect(page.getByTestId("citation-values")).toContainText("228.5");
       await page.screenshot({ path: "/tmp/anchor-ar06-screenshots/evidence-390.png" });
@@ -2601,10 +2627,10 @@ test("AR07 R1: late history cannot override latest navigation, home or new resea
     releasePreference.resolve();
     const firstTurn = page.getByTestId("conversation-turn-1");
     await expect(firstTurn).toHaveAttribute("data-turn-status", "COMPLETED");
-    await expect(page.getByTestId("conversation-header")).toContainText("NVDA 研究分析");
+    await expect(page.getByTestId("conversation-header")).toContainText(/NVDA\s*研究分析/);
     await page.reload();
     await expect(firstTurn).toHaveAttribute("data-turn-status", "COMPLETED");
-    await expect(page.getByTestId("conversation-header")).toContainText("NVDA 研究分析");
+    await expect(page.getByTestId("conversation-header")).toContainText(/NVDA\s*研究分析/);
     expect(bridge.repository.listSessions()).toHaveLength(3);
   } finally {
     releasePreference.resolve();
@@ -2662,14 +2688,14 @@ test("AR07 R2: failed history load preserves running research WebSocket", async 
     await page.getByTestId(`session-item-${unavailable.id}`).click();
     await expect(page.getByTestId("api-error-alert")).toContainText("历史加载失败");
     await expect(page.getByTestId("ws-status-badge")).toHaveText("实时流已连接");
-    await expect(page.getByTestId("conversation-header")).toContainText("AAPL 研究分析");
+    await expect(page.getByTestId("conversation-header")).toContainText(/AAPL\s*研究分析/);
     releaseQuote.resolve();
     await expect(turn).toHaveAttribute("data-turn-status", "COMPLETED");
     await expect(page.getByTestId("citation-audit-badge")).toContainText("1 条引用已匹配");
     await expect(page.getByTestId("ws-status-badge")).toHaveCount(0);
     await page.reload();
     await expect(turn).toHaveAttribute("data-turn-status", "COMPLETED");
-    await expect(page.getByTestId("conversation-header")).toContainText("AAPL 研究分析");
+    await expect(page.getByTestId("conversation-header")).toContainText(/AAPL\s*研究分析/);
   } finally {
     releaseQuote.resolve();
     await bridge.close();

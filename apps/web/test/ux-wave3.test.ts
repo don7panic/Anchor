@@ -19,7 +19,7 @@ import {
 } from "@/utils/report-helpers";
 import type { ModelCatalog, ReportBundle, ResearchSession, SessionTurn } from "@anchor/shared";
 import { mount } from "@vue/test-utils";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { nextTick } from "vue";
 
 const mountedWrappers: Array<{ unmount: () => void }> = [];
@@ -28,6 +28,7 @@ afterEach(() => {
   while (mountedWrappers.length > 0) {
     mountedWrappers.pop()?.unmount();
   }
+  vi.restoreAllMocks();
 });
 
 describe("Wave 3 UX polish & de-engineering", () => {
@@ -403,5 +404,140 @@ describe("Wave 3 UX polish & de-engineering", () => {
     const html = wrapper.html();
     expect(html).toContain("lg:grid-cols-2");
     expect(html).not.toContain("grid gap-3.5 sm:grid-cols-2");
+  });
+
+  it("TC-CMP-01: forces two-row layout with full-width textarea and plain-language toggle on narrow viewport (<640px)", async () => {
+    vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+      matches: query === "(max-width: 639px)",
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+
+    const wrapper = mount(ChatComposer, {
+      props: {
+        compact: true,
+        modelValue: "",
+      },
+    });
+    mountedWrappers.push(wrapper);
+    await nextTick();
+
+    const form = wrapper.get('[data-testid="new-research-form"]');
+    expect(form.classes()).toContain("rounded-[24px]");
+    expect(form.classes()).not.toContain("rounded-full");
+
+    const textarea = wrapper.get('[data-testid="research-prompt-input"]');
+    expect(textarea.classes()).toContain("w-full");
+
+    const plainBtn = wrapper.get('[data-testid="plain-language-toggle"]');
+    expect(plainBtn.attributes("aria-pressed")).toBe("false");
+    await plainBtn.trigger("click");
+    expect(plainBtn.attributes("aria-pressed")).toBe("true");
+  });
+
+  it("TC-CMP-02: keeps plain-language toggle available and functional in desktop compact pill mode", async () => {
+    vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+
+    const submitted: ChatComposerSubmitPayload[] = [];
+    const wrapper = mount(ChatComposer, {
+      props: {
+        compact: true,
+        modelValue: "继续追问毛利率变化",
+        onSubmit: (payload: ChatComposerSubmitPayload) => submitted.push(payload),
+      },
+    });
+    mountedWrappers.push(wrapper);
+    await nextTick();
+
+    const form = wrapper.get('[data-testid="new-research-form"]');
+    expect(form.classes()).toContain("rounded-full");
+
+    const plainBtn = wrapper.get('[data-testid="plain-language-toggle"]');
+    expect(plainBtn.exists()).toBe(true);
+    expect(plainBtn.classes()).toContain("order-3");
+    await plainBtn.trigger("click");
+    await form.trigger("submit");
+
+    expect(submitted).toHaveLength(1);
+    expect(submitted[0]?.plainLanguage).toBe(true);
+  });
+
+  it("TC-CMP-03: prevents hard clipping on ticker autocomplete names and uses opaque popover background", async () => {
+    const wrapper = mount(ChatComposer, {
+      props: {
+        showTickerInput: true,
+        ticker: "AAPL",
+      },
+    });
+    mountedWrappers.push(wrapper);
+
+    await wrapper.get('[data-testid="research-ticker-input"]').trigger("focus");
+    await nextTick();
+
+    expect(wrapper.classes()).toContain("z-30");
+    const list = wrapper.get('[data-testid="ticker-autocomplete-list"]');
+    expect(list.classes()).toContain("bg-popover");
+    expect(list.classes()).not.toContain("bg-popover/95");
+    expect(list.classes()).not.toContain("backdrop-blur-md");
+
+    const option = list.get('[role="option"]');
+    expect(option.classes()).toContain("min-w-0");
+    expect(option.classes()).toContain("overflow-hidden");
+
+    const nameSpan = option.get("span.truncate");
+    expect(nameSpan.classes()).toContain("min-w-0");
+    expect(nameSpan.classes()).toContain("flex-1");
+    expect(nameSpan.classes()).toContain("truncate");
+  });
+
+  it("TC-CMP-04: uses opaque bg-popover and elevates composer root to z-30 when model dropdown or slash popover opens", async () => {
+    const wrapper = mount(ChatComposer, {
+      props: {
+        modelValue: "",
+      },
+    });
+    mountedWrappers.push(wrapper);
+
+    expect(wrapper.classes()).toContain("z-10");
+    expect(wrapper.classes()).not.toContain("z-30");
+
+    const settingsRoot = wrapper.get('[data-testid="advanced-research-settings"]');
+    await settingsRoot.get("button").trigger("click");
+    await nextTick();
+
+    expect(wrapper.classes()).toContain("z-30");
+    const panel = settingsRoot.get("div.absolute");
+    expect(panel.classes()).toContain("bg-popover");
+    expect(panel.classes()).toContain("ring-1");
+    expect(panel.classes()).toContain("shadow-xl");
+    expect(panel.classes()).not.toContain("bg-popover/95");
+    expect(panel.classes()).not.toContain("backdrop-blur-md");
+
+    // Close settings and open SkillSlashPopover to verify opaque background and z-30 elevation
+    await settingsRoot.get("button").trigger("click");
+    await nextTick();
+    expect(wrapper.classes()).toContain("z-10");
+
+    await wrapper.get('[data-testid="skill-slash-trigger"]').trigger("click");
+    await nextTick();
+    expect(wrapper.classes()).toContain("z-30");
+    const slashPopover = wrapper.get('[data-testid="skill-slash-popover"]');
+    expect(slashPopover.classes()).toContain("bg-popover");
+    expect(slashPopover.classes()).not.toContain("bg-popover/95");
+    expect(slashPopover.classes()).not.toContain("backdrop-blur-md");
   });
 });

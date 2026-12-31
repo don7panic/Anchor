@@ -1721,7 +1721,7 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
     expect(toolbarLeft().find('[data-testid="skill-slash-trigger"]').exists()).toBe(true);
     expect(form.classes()).toContain("rounded-[24px]");
     expect(form.classes()).not.toContain("rounded-full");
-    expect(textarea.classes()).toContain("min-h-[32px]");
+    expect(textarea.classes()).toContain("min-h-[36px]");
 
     // Clicking mode-toggle-auto returns to auto and compact pill
     await toolbarLeft().find('[data-testid="mode-toggle-auto"]').trigger("click");

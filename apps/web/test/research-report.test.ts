@@ -8,7 +8,38 @@ import type {
 // @vitest-environment happy-dom
 import { mount } from "@vue/test-utils";
 import { describe, expect, it, vi } from "vitest";
+
+const chartMocks = vi.hoisted(() => {
+  const applyOptions = vi.fn();
+  const timeScale = {
+    setVisibleLogicalRange: vi.fn(),
+    fitContent: vi.fn(),
+  };
+  const series = {
+    applyOptions: vi.fn(),
+    setData: vi.fn(),
+  };
+  const chart = {
+    applyOptions,
+    addSeries: vi.fn(() => series),
+    subscribeCrosshairMove: vi.fn(),
+    unsubscribeCrosshairMove: vi.fn(),
+    timeScale: vi.fn(() => timeScale),
+    remove: vi.fn(),
+  };
+  const createChart = vi.fn(() => chart);
+  return { applyOptions, chart, createChart, series, timeScale };
+});
+
+vi.mock("lightweight-charts", () => ({
+  AreaSeries: "AreaSeries",
+  ColorType: { Solid: "solid" },
+  CrosshairMode: { Normal: 0 },
+  createChart: chartMocks.createChart,
+}));
+
 import ConversationTurn from "../src/components/ConversationTurn.vue";
+import PriceChart from "../src/components/PriceChart.vue";
 import ReportReader from "../src/components/ReportReader.vue";
 import {
   type History,
@@ -255,7 +286,7 @@ describe("AR-04 R03 research report", () => {
     expect(wrapper.get('[data-testid="verdict-position"]').text()).toBe("0%");
     expect(wrapper.get('[data-testid="ticker-header"]').text()).toContain("Apple Inc.");
     expect(wrapper.get('[data-testid="ticker-header"]').text()).toContain("28.4×");
-    expect(wrapper.get('[data-testid="ticker-header"]').text()).toContain("0%");
+    expect(wrapper.get('[data-testid="ticker-header"]').text()).toContain("0.00%");
     expect(wrapper.find('[data-testid="analysis-news"]').exists()).toBe(false);
     expect(wrapper.get('[data-testid="analysts-uncovered-note"]').text()).toBe(
       "未覆盖维度：技术面、新闻与事件、市场情绪",
@@ -1183,6 +1214,47 @@ describe("overview zero-empty-shell and TOC sync (TC-UI01–TC-UI10)", () => {
     for (const overview of cases) {
       const v = researchReportView({ ...bundle(), researchOverview: overview });
       expect(v.structured).toBe(v.hasVerdict || v.hasAnalysts || v.hasDebate || v.hasRisk);
+    }
+  });
+});
+
+describe("PriceChart axis clipping guard", () => {
+  it("TC-CHART-01: configures rightPriceScale entireTextOnly, bottom margin >= 0.16, and rail height 164", () => {
+    chartMocks.createChart.mockClear();
+    chartMocks.applyOptions.mockClear();
+    const wrapper = mount(PriceChart, {
+      props: {
+        points: [
+          { date: "2026-12-18", close: 225.1 },
+          { date: "2026-12-19", close: 228.5 },
+        ],
+        asOf: date,
+        currency: "USD",
+        symbol: "AAPL",
+        rail: true,
+      },
+    });
+    try {
+      expect(chartMocks.createChart).toHaveBeenCalledTimes(1);
+      const createOptions = chartMocks.createChart.mock.calls[0]?.[1] as { height?: number };
+      expect(createOptions.height).toBe(164);
+      const chartContainer = wrapper.get('[aria-label="历史收盘价走势图"]');
+      expect(chartContainer.classes()).toContain("h-[164px]");
+
+      const rightPriceScaleCalls = chartMocks.applyOptions.mock.calls
+        .map(
+          (call) =>
+            call[0] as {
+              rightPriceScale?: { entireTextOnly?: boolean; scaleMargins?: { bottom?: number } };
+            },
+        )
+        .filter((opts) => opts.rightPriceScale !== undefined);
+      expect(rightPriceScaleCalls.length).toBeGreaterThan(0);
+      const latest = rightPriceScaleCalls.at(-1)?.rightPriceScale;
+      expect(latest?.entireTextOnly).toBe(true);
+      expect(latest?.scaleMargins?.bottom).toBeGreaterThanOrEqual(0.16);
+    } finally {
+      wrapper.unmount();
     }
   });
 });

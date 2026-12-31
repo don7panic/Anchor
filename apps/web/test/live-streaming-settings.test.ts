@@ -1839,4 +1839,78 @@ describe("Live streaming markdown & zero-spinner agy settings", () => {
       expect(text).toContain(expectedLabel);
     }
   });
+
+  it("TC-TRACE-01: deduplicates trace evidence source chips by localized Chinese label and shows counts", () => {
+    const events: WorkbenchEvent[] = [
+      {
+        seq: 1,
+        sessionId: "sess_trace_1",
+        turnId: "turn_trace_1",
+        timestamp: "2026-12-22T10:00:01Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "evidence.recorded",
+        evidenceId: "ev_11111111",
+        kind: "data",
+        source: "longport:quote",
+        title: "Longport quote",
+        asOf: "2026-12-22T10:00:01Z",
+      },
+      {
+        seq: 2,
+        sessionId: "sess_trace_1",
+        turnId: "turn_trace_1",
+        timestamp: "2026-12-22T10:00:02Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "evidence.recorded",
+        evidenceId: "ev_22222222",
+        kind: "data",
+        source: "longport:depth",
+        title: "Longport depth",
+        asOf: "2026-12-22T10:00:02Z",
+      },
+      {
+        seq: 3,
+        sessionId: "sess_trace_1",
+        turnId: "turn_trace_1",
+        timestamp: "2026-12-22T10:00:03Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "evidence.recorded",
+        evidenceId: "ev_33333333",
+        kind: "data",
+        source: "longport:trades",
+        title: "Longport trades",
+        asOf: "2026-12-22T10:00:03Z",
+      },
+      {
+        seq: 4,
+        sessionId: "sess_trace_1",
+        turnId: "turn_trace_1",
+        timestamp: "2026-12-22T10:00:04Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "evidence.recorded",
+        evidenceId: "ev_44444444",
+        kind: "data",
+        source: "yahoo:quote",
+        title: "Yahoo quote",
+        asOf: "2026-12-22T10:00:04Z",
+      },
+    ];
+
+    const timeline = mount(StageTimeline, {
+      props: {
+        events,
+        sessionStatus: "COMPLETED",
+        trace: true,
+      },
+    });
+    mountedWrappers.push(timeline);
+
+    const sourcesStrip = timeline.get('[data-testid="live-evidence-sources"]');
+    const chips = sourcesStrip.findAll("button");
+    expect(chips).toHaveLength(2);
+    expect(chips[0]?.text()).toContain("Longbridge 数据源");
+    expect(chips[0]?.text()).toContain("3");
+    expect(chips[1]?.text()).toContain("Yahoo 行情");
+    expect(chips[1]?.text()).toContain("1");
+  });
 });
