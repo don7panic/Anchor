@@ -6,9 +6,23 @@ import Sheet from "@/components/ui/Sheet.vue";
 import { useBridgeClient } from "@/composables/useBridgeClient";
 import { sanitizeDisplayText, sanitizeUrl } from "@/utils/export-report";
 import { humanizePayloadField, isHiddenPayloadKey } from "@/utils/finance-glossary";
-import { formatDateTime, formatNumber, isDateOnly, isFiniteNumber } from "@/utils/format";
+import {
+  formatDateTime,
+  formatNumber,
+  formatPercent,
+  formatPrice,
+  isDateOnly,
+  isFiniteNumber,
+} from "@/utils/format";
 import { type CitationSource, type EvidenceRecord, citationsOf } from "@anchor/shared";
-import { ArrowLeft, CalendarClock, Database, ExternalLink, ShieldAlert } from "lucide-vue-next";
+import {
+  ArrowLeft,
+  CalendarClock,
+  ChevronDown,
+  Database,
+  ExternalLink,
+  ShieldAlert,
+} from "lucide-vue-next";
 import { computed, ref, watch } from "vue";
 
 export type CitationDisplayItem = CitationSource | (EvidenceRecord & { n?: number });
@@ -31,6 +45,53 @@ const SPECIALIST_SOURCE_LABELS: Record<string, string> = {
   "specialist:quant": "量化技术专家",
   "specialist:risk": "风险评估专家",
 };
+
+const WINDOW_LABELS: Record<string, string> = {
+  "1 week": "近1周",
+  "1 month": "近1月",
+  "3 months": "近3月",
+  "6 months": "近6月",
+  "year to date": "年初至今",
+  "1 year": "近1年",
+};
+
+const RAW_PAYLOAD_PREVIEW_LIMIT = 4000;
+
+function isMachineGeneratedSummary(summary: string): boolean {
+  return (
+    /^Fetched\s+\S+\s+(?:data|response)\s*\(\d+\s*bytes\)/i.test(summary) ||
+    /^Computed\s+.+?(?:\s+from\s+ev_[0-9a-f]{8}(?:,\s*ev_[0-9a-f]{8})*)?$/i.test(summary)
+  );
+}
+
+function isWindowReturnItem(
+  item: unknown,
+): item is { window: string; from?: unknown; return_pct: number } {
+  if (!item || typeof item !== "object" || Array.isArray(item)) {
+    return false;
+  }
+  const obj = item as Record<string, unknown>;
+  return (
+    typeof obj.window === "string" &&
+    typeof obj.return_pct === "number" &&
+    Number.isFinite(obj.return_pct)
+  );
+}
+
+function hasAdjustedPriceBasis(payload: Record<string, unknown> | null): boolean {
+  if (!payload) return false;
+  if (payload.priceBasis === "split_dividend_adjusted") return true;
+  const checkList = (items: unknown) =>
+    Array.isArray(items) &&
+    items.some(
+      (p) =>
+        p &&
+        typeof p === "object" &&
+        !Array.isArray(p) &&
+        (p as Record<string, unknown>).priceBasis === "split_dividend_adjusted",
+    );
+  return checkList(payload.priceInputs) || checkList(payload.alignedPriceInputs);
+}
 
 const bridge = useBridgeClient();
 const nestedCitation = ref<CitationDisplayItem | null>(null);
@@ -186,17 +247,71 @@ function macroDateOf(item: Record<string, unknown>): string {
   return "";
 }
 
-const macroPeriods = computed<MacroPeriodRow[]>(() => {
+const rawPayloadObj = computed<Record<string, unknown> | null>(() => {
   if (!activeCitation.value || activeCitation.value.kind === "agent_report") {
-    return [];
+    return null;
   }
-  const rawObj =
+  if (
     "rawPayload" in activeCitation.value &&
     activeCitation.value.rawPayload &&
     typeof activeCitation.value.rawPayload === "object" &&
     !Array.isArray(activeCitation.value.rawPayload)
-      ? (activeCitation.value.rawPayload as Record<string, unknown>)
-      : null;
+  ) {
+    return activeCitation.value.rawPayload as Record<string, unknown>;
+  }
+  return null;
+});
+
+const isAdjustedComputePrice = computed(
+  () => activeCitation.value?.kind === "compute" && hasAdjustedPriceBasis(rawPayloadObj.value),
+);
+
+const adjustedLastClose = computed<{ value: string; exact: string } | null>(() => {
+  if (!isAdjustedComputePrice.value || !rawPayloadObj.value) {
+    return null;
+  }
+  const raw = rawPayloadObj.value.last_close;
+  if (typeof raw !== "number" || !isFiniteNumber(raw)) {
+    return null;
+  }
+  const currency =
+    typeof rawPayloadObj.value.currency === "string" ? rawPayloadObj.value.currency : undefined;
+  return {
+    value: currency ? formatPrice(raw, currency) : formatNumber(raw),
+    exact: String(raw),
+  };
+});
+
+const inputEvidenceIds = computed<string[]>(() => {
+  const ids = rawPayloadObj.value?.inputEvidenceIds;
+  if (!Array.isArray(ids)) {
+    return [];
+  }
+  return ids
+    .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    .map((item) => sanitizeDisplayText(item.trim()));
+});
+
+const rawPayloadPreview = computed<string | null>(() => {
+  if (isAgentReport.value || !rawPayloadObj.value) {
+    return null;
+  }
+  if (Object.keys(rawPayloadObj.value).length === 0) {
+    return null;
+  }
+  try {
+    const text = JSON.stringify(rawPayloadObj.value, null, 2);
+    if (!text) return null;
+    return text.length > RAW_PAYLOAD_PREVIEW_LIMIT
+      ? `${text.slice(0, RAW_PAYLOAD_PREVIEW_LIMIT)}\n…（已截断，仅展示前 ${RAW_PAYLOAD_PREVIEW_LIMIT} 字符）`
+      : text;
+  } catch {
+    return null;
+  }
+});
+
+const macroPeriods = computed<MacroPeriodRow[]>(() => {
+  const rawObj = rawPayloadObj.value;
   const rawPeriods = rawObj?.periods;
   if (
     !Array.isArray(rawPeriods) ||
@@ -236,23 +351,54 @@ const details = computed(() => {
   if (!activeCitation.value || activeCitation.value.kind === "agent_report") {
     return rows;
   }
-  const rawObj =
-    "rawPayload" in activeCitation.value &&
-    activeCitation.value.rawPayload &&
-    typeof activeCitation.value.rawPayload === "object"
-      ? (activeCitation.value.rawPayload as Record<string, unknown>)
-      : null;
+  const rawObj = rawPayloadObj.value;
   const currency = typeof rawObj?.currency === "string" ? rawObj.currency : undefined;
   const unit = typeof rawObj?.unit === "string" ? rawObj.unit.trim() : "";
+  const activeRawSource = sanitizeDisplayText(activeCitation.value.source).trim();
+  const activeSafeSource = safeSource.value;
   function visit(value: unknown, key: string): void {
     if (rows.length >= 100) return;
     if (key && isHiddenPayloadKey(key)) return;
+    if (key === "asOf" || key === "sourceUrl") return;
+    if (isAdjustedComputePrice.value && key === "last_close") return;
+    if (key === "source" && typeof value === "string") {
+      const trimmed = value.trim();
+      const localized = localizeSourceName(trimmed);
+      if (
+        trimmed === activeRawSource ||
+        trimmed === activeSafeSource ||
+        localized === activeSafeSource
+      ) {
+        return;
+      }
+    }
     if (typeof value === "number" || typeof value === "string") {
       const formatted = humanizePayloadField(key, value, currency);
       if (!formatted.hidden) {
         pushRow({ key, label: formatted.label, value: formatted.value });
       }
     } else if (Array.isArray(value)) {
+      if (
+        (key === "windows" || key.endsWith(".windows")) &&
+        value.length > 0 &&
+        value.every(isWindowReturnItem)
+      ) {
+        for (const [index, item] of value.entries()) {
+          const rawWindow = item.window.trim().toLowerCase();
+          const winLabel = WINDOW_LABELS[rawWindow] ?? sanitizeDisplayText(item.window.trim());
+          const fromStr =
+            typeof item.from === "string" && item.from.trim().length > 0
+              ? `自 ${sanitizeDisplayText(item.from.trim())}`
+              : undefined;
+          pushRow({
+            key: `${key}[${index}]`,
+            label: `${winLabel}收益率`,
+            value: formatPercent(item.return_pct, false),
+            ...(fromStr ? { exact: fromStr } : {}),
+          });
+        }
+        return;
+      }
       // Handle FRED / macro:series periods[] arrays with a clean summary instead of dozens of raw keys
       if (
         (key === "periods" || key.endsWith(".periods")) &&
@@ -504,13 +650,6 @@ const kindLabel = computed(() => {
         <Badge variant="secondary" data-testid="citation-kind-badge">
           {{ kindLabel }}
         </Badge>
-        <span
-          data-testid="citation-evidence-id"
-          class="ml-auto font-mono text-[10px] text-muted-foreground/70"
-          :class="isAgentReport ? 'sr-only' : ''"
-        >
-          {{ activeCitation.evidenceId }}
-        </span>
       </div>
 
       <dl class="space-y-3 rounded-lg border bg-muted/25 p-3.5 text-sm">
@@ -566,7 +705,7 @@ const kindLabel = computed(() => {
       </div>
 
       <template v-else>
-        <div v-if="safeSummary && !/^Fetched\s+\S+\s+(?:data|response)\s*\(\d+\s*bytes\)/i.test(safeSummary)" class="space-y-1.5">
+        <div v-if="safeSummary && !isMachineGeneratedSummary(safeSummary)" class="space-y-1.5">
           <h4 class="text-xs font-medium uppercase tracking-wide text-muted-foreground">数据摘要</h4>
           <p
             data-testid="citation-summary"
@@ -576,8 +715,11 @@ const kindLabel = computed(() => {
           </p>
         </div>
 
-        <details class="rounded-md border p-3 text-sm" open>
-          <summary class="cursor-pointer font-medium">关键数据指标</summary>
+        <details class="group rounded-md border p-3 text-sm" open>
+          <summary class="flex cursor-pointer list-none items-center justify-between gap-2 select-none font-medium [&::-webkit-details-marker]:hidden">
+            <span>关键数据指标</span>
+            <ChevronDown class="h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform duration-150 group-open:rotate-180" />
+          </summary>
           <dl v-if="details.length" data-testid="citation-values" class="mt-2 space-y-1">
             <div v-for="row in details" :key="row.key" class="flex flex-wrap justify-between gap-2 border-b border-border/50 py-1.5 text-xs break-all last:border-b-0">
               <dt class="text-muted-foreground" :title="row.key">{{ row.label }}</dt><dd class="font-mono font-medium tabular-nums" :title="row.exact">{{ row.value }}</dd>
@@ -589,10 +731,11 @@ const kindLabel = computed(() => {
         <details
           v-if="macroPeriods.length > 0"
           data-testid="citation-macro-periods"
-          class="rounded-md border p-3 text-sm"
+          class="group rounded-md border p-3 text-sm"
         >
-          <summary class="cursor-pointer font-medium text-xs text-muted-foreground hover:text-foreground">
-            查看全部 {{ macroPeriods.length }} 期观测明细
+          <summary class="flex cursor-pointer list-none items-center justify-between gap-2 select-none text-xs font-medium text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
+            <span>查看全部 {{ macroPeriods.length }} 期观测明细</span>
+            <ChevronDown class="h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform duration-150 group-open:rotate-180" />
           </summary>
           <dl class="mt-2 max-h-60 space-y-1 overflow-y-auto pr-1">
             <div
@@ -634,6 +777,45 @@ const kindLabel = computed(() => {
           该证据无外部链接。
         </p>
       </div>
+
+      <details
+        data-testid="citation-technical-details"
+        class="group rounded-md border border-border/60 bg-muted/15 p-3 text-xs"
+      >
+        <summary class="flex cursor-pointer list-none items-center justify-between gap-2 select-none font-medium text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
+          <span>技术详情（证据编号与原始核验）</span>
+          <ChevronDown class="h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform duration-150 group-open:rotate-180" />
+        </summary>
+        <dl class="mt-2.5 space-y-2 border-t border-border/50 pt-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <dt class="text-muted-foreground">证据编号</dt>
+            <dd data-testid="citation-evidence-id" class="font-mono text-foreground">{{ activeCitation.evidenceId }}</dd>
+          </div>
+          <div
+            v-if="!isAgentReport && adjustedLastClose"
+            class="flex flex-wrap items-center justify-between gap-2"
+          >
+            <dt class="text-muted-foreground">后复权计算基准价（非当前市价）</dt>
+            <dd class="font-mono font-medium tabular-nums text-foreground" :title="adjustedLastClose.exact">
+              {{ adjustedLastClose.value }}
+            </dd>
+          </div>
+          <div
+            v-if="!isAgentReport && inputEvidenceIds.length > 0"
+            class="flex flex-wrap items-center justify-between gap-2"
+          >
+            <dt class="text-muted-foreground">输入证据编号</dt>
+            <dd class="font-mono text-foreground">{{ inputEvidenceIds.join(", ") }}</dd>
+          </div>
+        </dl>
+        <div v-if="!isAgentReport && rawPayloadPreview !== null" class="mt-2.5 space-y-1">
+          <p class="text-muted-foreground">原始载荷预览</p>
+          <pre
+            data-testid="citation-raw-payload"
+            class="max-h-48 overflow-auto rounded border bg-background/80 p-2 font-mono text-[11px] leading-relaxed text-foreground/90 whitespace-pre-wrap break-all"
+          >{{ rawPayloadPreview }}</pre>
+        </div>
+      </details>
     </div>
 
     <p v-else class="text-sm text-muted-foreground">未选择任何引用证据。</p>

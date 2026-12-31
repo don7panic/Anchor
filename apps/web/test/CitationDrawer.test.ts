@@ -229,6 +229,256 @@ describe("CitationDrawer Chinese field mapping & macro periods (TC-A5)", () => {
   });
 });
 
+describe("CitationDrawer humanization & technical details (TC-CD01–TC-CD07)", () => {
+  it("TC-CD01: maps quant:risk engineering keys to Chinese labels without leaking raw field names", () => {
+    const ev: EvidenceRecord = {
+      evidenceId: "ev_55667788",
+      sessionId: "sess_1",
+      kind: "compute",
+      source: "quant:risk",
+      title: "Risk Metrics (600519.SS)",
+      summary: "风险指标计算结果",
+      asOf: "2026-12-26T00:00:00Z",
+      rawPayload: {
+        returns: 251,
+        sortino: 1.42,
+        calmar: 0.85,
+        max_drawdown: {
+          depth_pct: -18.5,
+          peak: "2026-03-01",
+          trough: "2026-06-15",
+          recovered: "2026-10-20",
+        },
+        best_day: { date: "2026-04-02", return_pct: 6.1 },
+        worst_day: { date: "2026-05-11", return_pct: -5.4 },
+      },
+    };
+
+    const wrapper = mountDrawer(ev);
+    const valuesText = wrapper.find('[data-testid="citation-values"]').text();
+    expect(valuesText).toContain("回撤高点日期");
+    expect(valuesText).toContain("回撤低点日期");
+    expect(valuesText).toContain("回撤修复日期");
+    expect(valuesText).toContain("收益率样本数");
+    expect(valuesText).toContain("索提诺比率");
+    expect(valuesText).toContain("卡玛比率");
+    expect(valuesText).toContain("最大单日涨幅日期");
+    expect(valuesText).toContain("最大单日涨幅");
+    expect(valuesText).toContain("最大单日跌幅日期");
+    expect(valuesText).toContain("最大单日跌幅");
+
+    expect(valuesText).not.toContain("max_drawdown.peak");
+    expect(valuesText).not.toContain("max_drawdown.trough");
+    expect(valuesText).not.toContain("max_drawdown.recovered");
+    expect(valuesText).not.toContain("returns");
+    expect(valuesText).not.toContain("sortino");
+    expect(valuesText).not.toContain("calmar");
+    expect(valuesText).not.toContain("best_day");
+    expect(valuesText).not.toContain("worst_day");
+  });
+
+  it("TC-CD02: filters out machine-generated 'Computed ... from ev_xxxx' summaries", () => {
+    const ev: EvidenceRecord = {
+      evidenceId: "ev_66778899",
+      sessionId: "sess_1",
+      kind: "compute",
+      source: "quant:risk",
+      title: "Risk Metrics (AAPL)",
+      summary: "Computed Risk Metrics (AAPL) from ev_aaaa1111, ev_bbbb2222",
+      asOf: "2026-12-26T00:00:00Z",
+      rawPayload: { sharpe: 1.2 },
+    };
+
+    const wrapper = mountDrawer(ev);
+    expect(wrapper.find('[data-testid="citation-summary"]').exists()).toBe(false);
+    const mainText = wrapper.find('[data-testid="citation-values"]').text();
+    expect(mainText).not.toContain("Computed Risk Metrics");
+    expect(mainText).not.toContain("ev_aaaa1111");
+  });
+
+  it("TC-CD03: deduplicates asOf/sourceUrl/evidenceId in citation-values while preserving sr-only ISO asOf", () => {
+    const ev: EvidenceRecord = {
+      evidenceId: "ev_77889900",
+      sessionId: "sess_1",
+      kind: "data",
+      source: "yahoo:quote",
+      title: "AAPL Quote",
+      summary: "实时报价",
+      url: "https://finance.yahoo.com/quote/AAPL",
+      asOf: "2026-12-26T12:34:56.000Z",
+      rawPayload: {
+        asOf: "2026-12-26T12:34:56.000Z",
+        sourceUrl: "https://finance.yahoo.com/quote/AAPL",
+        source: "yahoo:quote",
+        evidenceId: "ev_77889900",
+        price: 230.5,
+      },
+    };
+
+    const wrapper = mountDrawer(ev);
+    const asOfEl = wrapper.find('[data-testid="citation-as-of"]');
+    expect(asOfEl.text()).toContain("2026-12-26T12:34:56.000Z");
+    expect(asOfEl.find(".sr-only").text()).toContain("2026-12-26T12:34:56.000Z");
+
+    const valuesText = wrapper.find('[data-testid="citation-values"]').text();
+    expect(valuesText).not.toContain("数据截止时间");
+    expect(valuesText).not.toContain("来源地址");
+    expect(valuesText).not.toContain("数据源");
+    expect(valuesText).not.toContain("evidenceId");
+    expect(valuesText).not.toContain("ev_77889900");
+  });
+
+  it("TC-CD04: isolates split_dividend_adjusted last_close into technical details with explicit label", () => {
+    const ev: EvidenceRecord = {
+      evidenceId: "ev_88990011",
+      sessionId: "sess_1",
+      kind: "compute",
+      source: "quant:risk",
+      title: "Risk Metrics (600519.SS)",
+      summary: "贵州茅台风险测算",
+      asOf: "2026-12-26T00:00:00Z",
+      rawPayload: {
+        last_close: 10771.73,
+        volatility_pct: 22.5,
+        priceInputs: [
+          {
+            evidenceId: "ev_12345678",
+            priceBasis: "split_dividend_adjusted",
+          },
+        ],
+      },
+    };
+
+    const wrapper = mountDrawer(ev);
+    const valuesText = wrapper.find('[data-testid="citation-values"]').text();
+    expect(valuesText).not.toContain("last_close");
+    expect(valuesText).not.toContain("10,771.73");
+    expect(valuesText).toContain("年化波动率");
+
+    const techDetails = wrapper.find('[data-testid="citation-technical-details"]');
+    expect(techDetails.exists()).toBe(true);
+    expect(techDetails.text()).toContain("后复权计算基准价（非当前市价）");
+    expect(techDetails.text()).toContain("10,771.73");
+  });
+
+  it("TC-CD05: folds evidenceId, inputEvidenceIds, and bounded raw JSON into default-collapsed technical details", () => {
+    const ev: EvidenceRecord = {
+      evidenceId: "ev_99001122",
+      sessionId: "sess_1",
+      kind: "compute",
+      source: "quant:risk",
+      title: "Risk Metrics (AAPL)",
+      summary: "风险计算",
+      asOf: "2026-12-26T00:00:00Z",
+      rawPayload: {
+        sharpe: 1.5,
+        inputEvidenceIds: ["ev_aaaa1111", "ev_bbbb2222"],
+      },
+    };
+
+    const wrapper = mountDrawer(ev);
+    // Evidence ID is not shown in the top badge row
+    const badgeRow = wrapper.find('[data-testid="citation-kind-badge"]').element.parentElement;
+    expect(badgeRow?.textContent).not.toContain("ev_99001122");
+
+    const techDetails = wrapper.find('[data-testid="citation-technical-details"]');
+    expect(techDetails.exists()).toBe(true);
+    expect(techDetails.attributes("open")).toBeUndefined();
+
+    // evidenceId remains mounted in DOM even when <details> is collapsed
+    const evIdEl = techDetails.find('[data-testid="citation-evidence-id"]');
+    expect(evIdEl.exists()).toBe(true);
+    expect(evIdEl.text()).toBe("ev_99001122");
+
+    expect(techDetails.text()).toContain("ev_aaaa1111, ev_bbbb2222");
+    const pre = techDetails.find('[data-testid="citation-raw-payload"]');
+    expect(pre.exists()).toBe(true);
+    expect(pre.text()).toContain('"sharpe": 1.5');
+    expect(pre.text()).toContain('"inputEvidenceIds"');
+  });
+
+  it("TC-CD06: humanizes quant:risk windows[] return items without leaking raw array keys", () => {
+    const ev: EvidenceRecord = {
+      evidenceId: "ev_aabbccdd",
+      sessionId: "sess_1",
+      kind: "compute",
+      source: "quant:risk",
+      title: "Risk Metrics (AAPL)",
+      summary: "区间收益测算",
+      asOf: "2026-12-26T00:00:00Z",
+      rawPayload: {
+        windows: [
+          { window: "1 week", from: "2026-12-19", return_pct: 1.2 },
+          { window: "1 month", from: "2026-11-19", return_pct: 4.5 },
+          { window: "3 months", from: "2026-09-19", return_pct: -2.3 },
+          { window: "6 months", from: "2026-06-19", return_pct: 8.1 },
+          { window: "year to date", from: "2025-12-31", return_pct: 15.4 },
+          { window: "1 year", from: "2025-12-19", return_pct: 18.2 },
+        ],
+      },
+    };
+
+    const wrapper = mountDrawer(ev);
+    const valuesEl = wrapper.find('[data-testid="citation-values"]');
+    const valuesText = valuesEl.text();
+    expect(valuesText).toContain("近1周收益率");
+    expect(valuesText).toContain("1.2%");
+    expect(valuesText).toContain("近1月收益率");
+    expect(valuesText).toContain("4.5%");
+    expect(valuesText).toContain("近3月收益率");
+    expect(valuesText).toContain("-2.3%");
+    expect(valuesText).toContain("近6月收益率");
+    expect(valuesText).toContain("年初至今收益率");
+    expect(valuesText).toContain("近1年收益率");
+    expect(valuesText).not.toContain("windows[0].window");
+    expect(valuesText).not.toContain("windows[0].return_pct");
+  });
+
+  it("TC-CD07: renders collapsed technical details with evidenceId (no raw JSON pre) for agent_report, and keeps FRED source in macro:series", () => {
+    const agentEv: EvidenceRecord = {
+      evidenceId: "ev_ccddeeff",
+      sessionId: "sess_1",
+      kind: "agent_report",
+      source: "specialist:risk",
+      title: "风险评估专家报告",
+      summary: "专项风险分析结论",
+      asOf: "2026-12-26T00:00:00Z",
+      rawPayload: {
+        report: "风险可控，注意估值回撤风险。",
+      },
+    };
+
+    const agentWrapper = mountDrawer(agentEv);
+    const techDetails = agentWrapper.find('[data-testid="citation-technical-details"]');
+    expect(techDetails.exists()).toBe(true);
+    expect(techDetails.attributes("open")).toBeUndefined();
+    const evIdEl = techDetails.find('[data-testid="citation-evidence-id"]');
+    expect(evIdEl.exists()).toBe(true);
+    expect(evIdEl.text()).toBe("ev_ccddeeff");
+    expect(techDetails.find('[data-testid="citation-raw-payload"]').exists()).toBe(false);
+
+    const macroEv: EvidenceRecord = {
+      evidenceId: "ev_ddeeff00",
+      sessionId: "sess_1",
+      kind: "data",
+      source: "macro:series",
+      title: "10Y-2Y Treasury Spread",
+      summary: "美债利差数据",
+      asOf: "2026-12-26T00:00:00Z",
+      rawPayload: {
+        source: "FRED",
+        seriesId: "T10Y2Y",
+        unit: "%",
+      },
+    };
+
+    const macroWrapper = mountDrawer(macroEv);
+    const macroValuesText = macroWrapper.find('[data-testid="citation-values"]').text();
+    expect(macroValuesText).toContain("数据源");
+    expect(macroValuesText).toContain("FRED");
+  });
+});
+
 describe("SidebarNav semantic decoupling (TC-A6)", () => {
   it("does not use emerald/green for COMPLETED or red/destructive for FAILED status dots", () => {
     const sessions: ResearchSession[] = [
