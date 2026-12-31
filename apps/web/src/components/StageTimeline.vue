@@ -257,7 +257,7 @@ const groupedEvidenceChips = computed<GroupedSourceChip[]>(() => {
     if (event.type !== "evidence.recorded") continue;
     const isGap = event.kind === "data_gap";
     const baseLabel = sourceDisplayLabel(event.source);
-    const key = `${props.trace ? event.source : baseLabel}:${isGap ? "gap" : "ok"}`;
+    const key = `${baseLabel}:${isGap ? "gap" : "ok"}`;
     const existing = groups.get(key);
     if (existing) {
       existing.count += 1;
@@ -599,10 +599,10 @@ function toolStatusLabel(status: ToolCallProgressItem["status"]): string {
           />
           <span class="truncate">{{ chip.label }}</span>
           <span
-            v-if="chip.count > 1"
+            v-if="trace || chip.count > 1"
             class="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums"
           >
-            ×{{ chip.count }}
+            {{ trace ? chip.count : `×${chip.count}` }}
           </span>
         </button>
         <button

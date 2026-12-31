@@ -140,12 +140,12 @@ function selectSession(id: string) {
               :disabled="mode === 'watchlist' && watched.includes(item.symbol)" :data-testid="'command-symbol-' + item.symbol"
               class="cursor-pointer gap-3 px-3 py-2.5" @select="selectSymbol(item.symbol)">
               <ChartNoAxesCombined class="size-4 text-muted-foreground" />
-              <div class="min-w-0 flex-1"><p class="font-semibold">{{ item.symbol }}</p><p v-if="item.name || item.exchange" class="truncate text-xs text-muted-foreground">{{ sanitizeDisplayText([item.name, item.exchange].filter(Boolean).join(' · ')) }}</p></div>
-              <span v-if="mode === 'watchlist' && watched.includes(item.symbol)" class="text-xs text-muted-foreground">已添加</span>
-              <span v-else class="text-xs text-muted-foreground">{{ mode === 'watchlist' ? '添加' : '研究' }}</span>
+              <div class="min-w-0 flex-1"><p class="truncate font-semibold">{{ item.symbol }}</p><p v-if="item.name || item.exchange" class="truncate text-xs text-muted-foreground">{{ sanitizeDisplayText([item.name, item.exchange].filter(Boolean).join(' · ')) }}</p></div>
+              <span v-if="mode === 'watchlist' && watched.includes(item.symbol)" class="shrink-0 text-xs text-muted-foreground">已添加</span>
+              <span v-else class="shrink-0 text-xs text-muted-foreground">{{ mode === 'watchlist' ? '添加' : '研究' }}</span>
             </CommandItem>
             <CommandItem v-if="manualSymbol" :value="'manual:' + manualSymbol" :data-testid="'command-manual-' + manualSymbol" class="cursor-pointer gap-3 px-3 py-2.5" @select="selectSymbol(manualSymbol)">
-              <Plus class="size-4 text-muted-foreground" /><div class="min-w-0 flex-1"><p>使用代码 {{ manualSymbol }}</p><p class="text-xs text-muted-foreground">尚未核实报价</p></div>
+              <Plus class="size-4 text-muted-foreground" /><div class="min-w-0 flex-1"><p class="truncate">使用代码 {{ manualSymbol }}</p><p class="truncate text-xs text-muted-foreground">尚未核实报价</p></div>
             </CommandItem>
           </CommandGroup>
           <p v-if="status === 'loading'" role="status" class="px-3 py-2 text-xs text-muted-foreground">正在查询标的…</p>
@@ -153,7 +153,7 @@ function selectSession(id: string) {
           <p v-else-if="status === 'ready' && !results.length && !displayedSymbols.length" class="px-3 py-2 text-xs text-muted-foreground">{{ hasNonAscii(query) ? '未找到匹配的中文简称，可直接输入美港股代码（如 NVDA、0700.HK）。' : '未找到匹配的市场标的。' }}</p>
           <CommandGroup v-if="history.length" heading="历史研究">
             <CommandItem v-for="item in history" :key="item.id" :value="'history:' + item.id" :data-testid="'command-session-' + item.id" class="cursor-pointer gap-3 px-3 py-2.5" @select="selectSession(item.id)">
-              <History class="size-4 text-muted-foreground" /><div class="min-w-0 flex-1"><p class="truncate font-medium">{{ sanitizeDisplayText(item.title) }}</p><p class="text-xs text-muted-foreground">{{ item.ticker ? sanitizeDisplayText(item.ticker) + ' · ' : '' }}{{ formatDateTime(item.updatedAt, 'MM/DD HH:mm') }}</p></div>
+              <History class="size-4 text-muted-foreground" /><div class="min-w-0 flex-1"><p class="truncate font-medium">{{ sanitizeDisplayText(item.title) }}</p><p class="truncate text-xs text-muted-foreground">{{ item.ticker ? sanitizeDisplayText(item.ticker) + ' · ' : '' }}{{ formatDateTime(item.updatedAt, 'MM/DD HH:mm') }}</p></div>
             </CommandItem>
           </CommandGroup>
           <p v-if="!displayedSymbols.length && !manualSymbol && !history.length && status === 'idle'" class="px-4 py-6 text-center text-sm text-muted-foreground">输入标的代码或名称{{ mode === 'research' ? '，也可搜索历史研究' : '' }}。</p>

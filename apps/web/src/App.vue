@@ -49,10 +49,12 @@ import {
   sanitizeDisplayText,
   triggerPrintPdf,
 } from "@/utils/export-report";
+import { formatFixed, formatPercent } from "@/utils/format";
 import { modelConfigLabel } from "@/utils/model-label";
 import {
   buildSuggestedFollowups,
   extractMarkdownHeadings,
+  formatHeaderSessionTitle,
   stripLegacyPlainLanguageNote,
 } from "@/utils/report-helpers";
 import {
@@ -82,6 +84,7 @@ import {
   Copy,
   Download,
   FileCode2,
+  ListTree,
   Menu,
   PanelLeftOpen,
   Plus,
@@ -215,6 +218,7 @@ watch(
 );
 
 const mobileSidebarOpen = ref(false);
+const mobileTocOpen = ref(false);
 const sidebarCollapsed = ref(false);
 const { theme } = useAppearance();
 const settingsViewOpen = ref(false);
@@ -759,6 +763,7 @@ watch(headerExportMenuOpen, (open) => {
 watch(
   () => bridge.activeSession.value?.id ?? null,
   () => {
+    mobileTocOpen.value = false;
     closeHeaderExportMenu(false);
     headerCopied.value = false;
     if (headerCopyTimer) {
@@ -1082,6 +1087,11 @@ function jumpToTocItem(item: TocItem): void {
   target?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
+function handleMobileTocJump(item: TocItem): void {
+  mobileTocOpen.value = false;
+  void nextTick(() => window.requestAnimationFrame(() => jumpToTocItem(item)));
+}
+
 function applySuggestedFollowup(prompt: string): void {
   followupPrompt.value = prompt;
   void nextTick(() => followupComposerRef.value?.focus());
@@ -1393,6 +1403,7 @@ function goHome(syncRoute = true): void {
   citationDrawerOpen.value = false;
   selectedCitation.value = null;
   mobileSidebarOpen.value = false;
+  mobileTocOpen.value = false;
   researchPrompt.value = "";
   researchTicker.value = "";
   selectedSkillId.value = null;
@@ -1469,6 +1480,7 @@ const canReevaluate = computed(
 async function selectSession(id: string, syncRoute = true): Promise<void> {
   const intent = ++navigationIntent;
   mobileSidebarOpen.value = false;
+  mobileTocOpen.value = false;
   processDrawerOpen.value = false;
   processDrawerTurnId.value = null;
   reopenProcessOnCitationClose.value = false;
@@ -1833,6 +1845,12 @@ function turnStreamFor(turnId: string) {
 }
 
 let bgPollTimer: ReturnType<typeof setInterval> | undefined;
+let desktopMediaQuery: MediaQueryList | null = null;
+function handleDesktopMediaChange(event: MediaQueryListEvent): void {
+  if (event.matches) {
+    mobileTocOpen.value = false;
+  }
+}
 const trackedRunningIds = new Set<string>();
 watch(
   () => bridge.sessions.value,
@@ -1861,6 +1879,10 @@ watch(
 
 onMounted(() => {
   window.addEventListener("keydown", commandShortcut);
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    desktopMediaQuery = window.matchMedia("(min-width: 768px)");
+    desktopMediaQuery.addEventListener("change", handleDesktopMediaChange);
+  }
   void initializeWorkbench();
   void bridge.getPortfolio().catch(() => null);
   bgPollTimer = setInterval(() => {
@@ -1875,6 +1897,8 @@ onMounted(() => {
 });
 onUnmounted(() => {
   window.removeEventListener("keydown", commandShortcut);
+  desktopMediaQuery?.removeEventListener("change", handleDesktopMediaChange);
+  desktopMediaQuery = null;
   if (bgPollTimer) clearInterval(bgPollTimer);
   if (headerCopyTimer) clearTimeout(headerCopyTimer);
   if (typeof document !== "undefined") {
@@ -1923,6 +1947,7 @@ onUnmounted(() => {
     class="flex h-[100dvh] flex-col overflow-hidden bg-background text-foreground md:flex-row"
   >
     <header
+      v-if="!bridge.activeSession.value"
       data-testid="mobile-header"
       class="mercury-glass flex h-14 shrink-0 items-center justify-between border-b px-4 md:hidden print:hidden"
     >
@@ -2099,7 +2124,7 @@ onUnmounted(() => {
               深度投研，<em class="editorial-heading font-normal italic text-primary">有据可查</em>
             </h1>
             <p class="mx-auto max-w-2xl text-balance text-sm leading-relaxed text-muted-foreground sm:text-[15px]">
-              输入美港股公司名或市场主题，自动采集行情与财报、测算估值与风险，每条结论皆可溯源。
+              输入 A 股、港美股公司名或市场主题，自动采集行情与财报、测算估值与风险，每条结论皆可溯源。
             </p>
           </div>
 
@@ -2134,7 +2159,7 @@ onUnmounted(() => {
             </div>
             <div
               data-testid="home-market-pulse"
-              class="no-scrollbar fade-mask-right flex items-center gap-2 overflow-x-auto pb-0.5 pr-6"
+              class="no-scrollbar flex flex-wrap items-center gap-2 pb-0.5 sm:fade-mask-right sm:flex-nowrap sm:overflow-x-auto sm:pr-8"
             >
               <button
                 v-for="item in homePulseItems"
@@ -2146,14 +2171,14 @@ onUnmounted(() => {
                 <span class="font-mono font-semibold text-foreground">{{ item.symbol }}</span>
                 <span v-if="item.price === null" class="text-[11px] text-muted-foreground">{{ item.name }}</span>
                 <template v-else>
-                  <span class="font-mono text-[11px] text-foreground/85 tabular-nums">{{ item.price.toFixed(2) }}</span>
+                  <span class="font-mono text-[11px] text-foreground/85 tabular-nums">{{ formatFixed(item.price) }}</span>
                   <span
                     v-if="item.changePercent !== null"
                     :title="item.isHeld ? '持仓累计盈亏率' : '当日涨跌幅'"
                     class="font-mono text-[11px] font-semibold tabular-nums"
                     :class="item.changePercent > 0 ? 'text-bull' : item.changePercent < 0 ? 'text-bear' : 'text-muted-foreground'"
                   >
-                    <template v-if="item.isHeld">盈亏 </template>{{ item.changePercent > 0 ? "+" : "" }}{{ item.changePercent.toFixed(2) }}%
+                    <template v-if="item.isHeld">盈亏 </template>{{ formatPercent(item.changePercent) }}
                   </span>
                 </template>
               </button>
@@ -2337,14 +2362,24 @@ onUnmounted(() => {
       >
         <header
           data-testid="conversation-header"
-          class="mercury-glass relative z-30 flex h-14 shrink-0 items-center justify-between gap-2 border-b px-4 sm:gap-3 sm:px-6 print:hidden"
+          class="mercury-glass relative z-30 flex h-14 shrink-0 items-center justify-between gap-1 border-b px-2.5 sm:gap-3 sm:px-6 print:hidden"
         >
-          <div class="flex min-w-0 flex-1 items-center gap-2">
+          <div class="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
+            <Button
+              variant="ghost"
+              size="icon"
+              data-testid="mobile-sidebar-btn"
+              class="h-8 w-8 shrink-0 md:hidden"
+              aria-label="打开导航菜单"
+              @click="mobileSidebarOpen = true"
+            >
+              <Menu class="h-4 w-4" />
+            </Button>
             <Badge v-if="bridge.activeSession.value.ticker" variant="secondary" class="shrink-0 rounded-md font-mono text-xs font-semibold">
               {{ sanitizeDisplayText(bridge.activeSession.value.ticker) }}
             </Badge>
             <span class="min-w-0 truncate text-sm font-semibold tracking-tight text-foreground">
-              {{ stripLegacyPlainLanguageNote(sanitizeDisplayText(bridge.activeSession.value.title)) }}
+              {{ formatHeaderSessionTitle(bridge.activeSession.value.title, bridge.activeSession.value.ticker) }}
             </span>
             <div class="hidden shrink-0 items-center gap-1.5 sm:flex">
               <Badge
@@ -2366,6 +2401,18 @@ onUnmounted(() => {
           </div>
 
           <div class="flex shrink-0 items-center gap-1.5">
+            <Button
+              v-if="reportToc.length > 0 || activePositionHighlight"
+              variant="ghost"
+              size="icon"
+              data-testid="mobile-toc-btn"
+              class="h-8 w-8 shrink-0 text-muted-foreground hover:text-foreground md:hidden"
+              aria-label="打开研报目录"
+              title="研报目录"
+              @click="mobileTocOpen = true"
+            >
+              <ListTree class="h-3.5 w-3.5" />
+            </Button>
             <div
               v-if="latestCompletedTurn"
               data-testid="header-report-actions"
@@ -2518,7 +2565,7 @@ onUnmounted(() => {
         <div
           ref="conversationScrollRef"
           data-testid="conversation-stream"
-          class="min-w-0 flex-1 overflow-y-auto px-4 pb-44 pt-4 sm:px-8"
+          class="min-w-0 flex-1 overflow-y-auto px-4 pb-48 pt-4 sm:px-8"
           @scroll.passive="handleConversationScroll"
         >
           <div class="mx-auto max-w-3xl space-y-6">
@@ -2660,8 +2707,13 @@ onUnmounted(() => {
 
         <div
           data-testid="followup-composer-dock"
-          class="pointer-events-none absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-background via-background/95 to-transparent px-4 pb-4 pt-7 sm:px-8 print:hidden"
+          class="pointer-events-none absolute inset-x-0 bottom-0 z-20 px-4 pb-4 pt-14 sm:px-8 print:hidden"
         >
+          <div
+            aria-hidden="true"
+            data-testid="followup-composer-fade"
+            class="pointer-events-none absolute inset-x-0 bottom-0 -z-10 h-[calc(100%+2.5rem)] min-h-[96px] bg-gradient-to-t from-background from-55% via-background/85 via-80% to-transparent"
+          />
           <div class="pointer-events-auto mx-auto max-w-3xl">
             <ChatComposer ref="followupComposerRef"
               v-model="followupPrompt"
@@ -2743,11 +2795,26 @@ onUnmounted(() => {
     />
 
     <Sheet
+      v-model:open="mobileTocOpen"
+      side="bottom"
+      title="目录大纲"
+      class="max-h-[75dvh] rounded-t-2xl px-4 pb-6 pt-4"
+    >
+      <ResearchContext
+        sheet
+        :toc="reportToc"
+        :active-toc-id="activeTocId"
+        :position="activePositionHighlight"
+        @jump="handleMobileTocJump"
+      />
+    </Sheet>
+
+    <Sheet
       v-model:open="processDrawerOpen"
       side="right"
       title="Trace · 研究运行明细"
       :description="drawerTurn ? '第 ' + drawerTurn.turnIndex + ' 轮研究' : '当前会话的运行记录'"
-      class="overflow-y-auto sm:max-w-3xl lg:max-w-[980px]"
+      class="overflow-y-auto sm:max-w-[580px] lg:max-w-[620px]"
     >
       <div data-testid="process-evidence-drawer" :data-turn-id="drawerTurn?.id" class="space-y-5">
         <StageTimeline

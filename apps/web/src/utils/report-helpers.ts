@@ -1,3 +1,5 @@
+import { sanitizeDisplayText } from "./export-report";
+
 export interface ReportHeadingItem {
   id: string;
   level: 1 | 2 | 3;
@@ -21,6 +23,23 @@ export function stripLegacyPlainLanguageNote(text: string): string {
     .replace(LEGACY_PLAIN_LANGUAGE_RE, " ")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+const HEADER_TITLE_SEP_RE = /^(?:[\s·:：\-—/]+|$)/;
+
+export function formatHeaderSessionTitle(title: string, ticker?: string | null): string {
+  let cleanedTitle = stripLegacyPlainLanguageNote(sanitizeDisplayText(title)).trim();
+  const cleanTicker = ticker ? sanitizeDisplayText(ticker).trim() : "";
+  if (
+    cleanTicker &&
+    cleanedTitle.slice(0, cleanTicker.length).toLowerCase() === cleanTicker.toLowerCase()
+  ) {
+    const rest = cleanedTitle.slice(cleanTicker.length);
+    if (HEADER_TITLE_SEP_RE.test(rest)) {
+      cleanedTitle = rest.replace(/^[\s·:：\-—/]+/, "").trim();
+    }
+  }
+  return cleanedTitle || "研究分析";
 }
 
 function cleanInlineMarkdown(text: string): string {

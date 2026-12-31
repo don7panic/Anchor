@@ -268,6 +268,7 @@ const displayedError = computed(() => props.error ?? localError.value);
 const isCompactPill = computed(
   () =>
     props.compact &&
+    !isNarrowViewport.value &&
     !isMultiline.value &&
     !activeSkillSummary.value &&
     props.mode !== "plan" &&
@@ -487,7 +488,7 @@ defineExpose({
 </script>
 
 <template>
-  <div class="relative w-full">
+  <div class="relative w-full" :class="settingsOpen || slashOpen || tickerFocused ? 'z-30' : 'z-10'">
     <div
       :class="
         popoverPlacement === 'bottom'
@@ -554,7 +555,7 @@ defineExpose({
             isCompactPill
               ? 'order-2 h-9 min-h-[36px] min-w-0 flex-1 overflow-hidden whitespace-nowrap px-1.5 py-1.5 leading-6 placeholder:truncate'
               : compact
-                ? 'order-1 min-h-[32px] w-full px-4 pt-2.5 pb-1 leading-6'
+                ? 'order-1 min-h-[36px] w-full px-4 pt-2.5 pb-1 leading-6'
                 : 'order-1 min-h-[48px] w-full px-4 pt-2.5 pb-1 leading-relaxed'
           "
           @input="handleTextareaInput"
@@ -654,17 +655,17 @@ defineExpose({
             </Badge>
 
             <button
-              v-if="!isCompactPill"
               type="button"
               data-testid="plain-language-toggle"
               :aria-pressed="plainLanguageMode"
               title="开启后用通俗大白话解释专业术语与结论，适合新手阅读"
-              class="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition-colors"
-              :class="
+              class="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border text-[11px] font-medium transition-colors"
+              :class="[
+                isCompactPill ? 'order-3 px-2' : 'px-2.5',
                 plainLanguageMode
                   ? 'border-primary/35 bg-primary/10 text-primary'
-                  : 'border-border/60 bg-muted/30 text-muted-foreground hover:bg-muted/60 hover:text-foreground'
-              "
+                  : 'border-border/60 bg-muted/30 text-muted-foreground hover:bg-muted/60 hover:text-foreground',
+              ]"
               @click="plainLanguageMode = !plainLanguageMode"
             >
               <span>大白话</span>
@@ -694,7 +695,7 @@ defineExpose({
                 data-testid="ticker-autocomplete-list"
                 role="listbox"
                 aria-label="标的联想建议"
-                class="absolute bottom-full left-0 z-50 mb-1.5 max-h-[min(260px,38vh)] w-56 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-xl border border-border/80 bg-popover/95 p-1.5 shadow-[var(--shadow-mercury-popover)] backdrop-blur-md transition-mercury sm:w-64"
+                class="absolute bottom-full left-0 z-50 mb-1.5 max-h-[min(260px,38vh)] w-56 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-xl border border-border/80 bg-popover p-1.5 shadow-xl ring-1 ring-border/80 transition-mercury sm:w-64"
               >
                 <button
                   v-for="item in tickerSuggestions"
@@ -702,12 +703,12 @@ defineExpose({
                   type="button"
                   role="option"
                   :data-testid="'ticker-suggestion-' + item.symbol"
-                  class="flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left text-xs transition-colors hover:bg-accent"
+                  class="flex w-full min-w-0 items-center justify-between gap-3 overflow-hidden rounded-lg px-2.5 py-2 text-left text-xs transition-colors hover:bg-accent"
                   @mousedown.prevent="selectTickerSuggestion(item.symbol)"
                 >
                   <div class="flex min-w-0 flex-1 items-baseline gap-2">
                     <span class="shrink-0 font-mono font-semibold text-foreground">{{ item.symbol }}</span>
-                    <span v-if="item.name" class="truncate text-muted-foreground">{{ item.name }}</span>
+                    <span v-if="item.name" class="min-w-0 flex-1 truncate text-muted-foreground">{{ item.name }}</span>
                   </div>
                   <span v-if="item.exchange" class="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">{{ item.exchange }}</span>
                 </button>
@@ -758,7 +759,7 @@ defineExpose({
 
             <div
               v-show="settingsOpen"
-              class="absolute right-0 z-50 max-h-[min(420px,62vh)] w-[min(332px,calc(100vw-2rem))] space-y-3 overflow-y-auto rounded-2xl border border-border bg-popover/95 p-3.5 text-popover-foreground shadow-[var(--shadow-mercury-popover)] backdrop-blur-md transition-mercury"
+              class="absolute right-0 z-50 max-h-[min(420px,62vh)] w-[min(332px,calc(100vw-2rem))] space-y-3 overflow-y-auto rounded-2xl border border-border bg-popover p-3.5 text-popover-foreground shadow-xl ring-1 ring-border/80 transition-mercury"
               :class="popoverPlacement === 'bottom' ? 'top-full mt-2' : 'bottom-full mb-2'"
             >
               <div v-if="isCompactPill" class="space-y-1.5">

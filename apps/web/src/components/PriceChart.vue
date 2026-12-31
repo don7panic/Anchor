@@ -99,7 +99,11 @@ function applyTheme() {
       attributionLogo: false,
     },
     grid: { vertLines: { color: "transparent" }, horzLines: { color: border } },
-    rightPriceScale: { borderColor: "transparent", scaleMargins: { top: 0.1, bottom: 0.08 } },
+    rightPriceScale: {
+      borderColor: "transparent",
+      entireTextOnly: true,
+      scaleMargins: { top: 0.12, bottom: 0.16 },
+    },
     timeScale: {
       borderColor: border,
       rightOffset: 2,
@@ -161,7 +165,7 @@ onMounted(() => {
   if (!container.value) return;
   chart = createChart(container.value, {
     autoSize: true,
-    height: props.rail ? 148 : props.compact ? 196 : 240,
+    height: props.rail ? 164 : props.compact ? 196 : 240,
     layout: { attributionLogo: false },
     localization: { priceFormatter: (price: number) => formatDisplayPrice(price) },
   });
@@ -251,7 +255,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
     <div class="relative" :class="rail ? 'mt-2' : compact ? 'mt-2' : 'mt-3'">
-      <div ref="container" class="w-full" :class="rail ? 'h-[148px]' : compact ? 'h-[196px]' : 'h-[240px]'" aria-label="历史收盘价走势图" />
+      <div ref="container" class="w-full" :class="rail ? 'h-[164px]' : compact ? 'h-[196px]' : 'h-[240px]'" aria-label="历史收盘价走势图" />
       <p v-if="visible.points.length === 0" class="absolute inset-0 grid place-items-center bg-card text-sm text-muted-foreground">暂无可用行情数据</p>
     </div>
     <p v-if="visible.points.length > 0" class="mt-2 text-[11px] text-muted-foreground tabular-nums" data-testid="price-chart-coverage">{{ visible.points[0]?.date }} — {{ visible.points.at(-1)?.date }} · {{ visible.points.length }} 个观测日<span v-if="visible.partial"> · 仅展示当前区间已有数据<span class="sr-only"> {{ selectedPeriod }} 历史覆盖不确定</span></span></p>

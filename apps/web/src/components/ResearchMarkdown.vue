@@ -12,7 +12,18 @@ import MarkdownRender, {
   setCustomComponents,
   removeCustomComponents,
 } from "markstream-vue";
-import { type VNode, computed, defineComponent, h, onBeforeUnmount, useId } from "vue";
+import {
+  type VNode,
+  computed,
+  defineComponent,
+  h,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  useId,
+  watch,
+} from "vue";
 import "markstream-vue/index.css";
 
 const props = withDefaults(
@@ -323,11 +334,124 @@ setCustomComponents(customId, {
   html_inline: SafeHtmlInline,
   code_block: SafeCodeBlock,
 });
+const articleRef = ref<HTMLElement | null>(null);
+
+const PLACEHOLDER_CELL_RE = /^(?:—|–|-|--|---|n\/?a|暂无)$/i;
+const CURRENCY_PREFIX =
+  "(?:(?:US|HK|CN|JP|NT|S|A|C)?[$¥￥]|€|£|(?:USD|HKD|CNY|RMB|USDT|EUR|GBP|JPY)\\s*)";
+const NUMERIC_SUFFIX =
+  "(?:\\s*(?:%|％|bps?|×|x|倍|(?:万亿|亿|万|千)(?:美元|港元|元|股)?|(?:美元|港元|元|股)|[TBMK](?:\\s*(?:USD|HKD|CNY|RMB|USDT))?|USD|HKD|CNY|RMB|USDT|EUR|GBP|JPY))";
+const NUMERIC_BODY = `[+\\-\u2212]?\\s*${CURRENCY_PREFIX}?\\s*[+\\-\u2212]?\\s*(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?${NUMERIC_SUFFIX}?`;
+const NUMERIC_CELL_RE = new RegExp(`^(?:\\(\\s*${NUMERIC_BODY}\\s*\\)|${NUMERIC_BODY})$`, "i");
+const RESIDUAL_CITATION_RE = /\[(?:\d+|ev_[0-9a-f]{8}(?:\s*[,;]\s*ev_[0-9a-f]{8})*)\]/gi;
+
+function isNumericTableCell(rawText: string): "numeric" | "placeholder" | "text" {
+  const cleaned = rawText.replace(RESIDUAL_CITATION_RE, "").trim();
+  if (!cleaned || PLACEHOLDER_CELL_RE.test(cleaned)) {
+    return "placeholder";
+  }
+  return NUMERIC_CELL_RE.test(cleaned) ? "numeric" : "text";
+}
+
+function extractCleanCellText(cell: HTMLElement): string {
+  const clone = cell.cloneNode(true) as HTMLElement;
+  for (const el of clone.querySelectorAll(
+    'button, sup, [data-testid^="citation-badge-"], [data-missing-citation], [data-pending-citation]',
+  )) {
+    el.remove();
+  }
+  return (clone.textContent ?? "").replace(RESIDUAL_CITATION_RE, "").trim();
+}
+
+function hasExplicitLeftOrCenterAlign(cell: HTMLElement): boolean {
+  const alignAttr = cell.getAttribute("align")?.trim().toLowerCase();
+  if (alignAttr === "left" || alignAttr === "center") return true;
+  const styleAlign = cell.style.textAlign.trim().toLowerCase();
+  if (styleAlign === "left" || styleAlign === "center") return true;
+  return cell.classList.contains("text-center");
+}
+
+function annotateNumericTableColumns(): void {
+  const root = articleRef.value;
+  if (!root) return;
+
+  for (const table of root.querySelectorAll("table")) {
+    for (const el of table.querySelectorAll("th[data-numeric-col], td[data-numeric-col]")) {
+      el.removeAttribute("data-numeric-col");
+    }
+
+    const headRows = Array.from(table.querySelectorAll("thead tr"));
+    const lastHeadRow = headRows.at(-1);
+    const rawHeaderCells = lastHeadRow
+      ? Array.from(lastHeadRow.children).filter(
+          (el): el is HTMLTableCellElement => el.tagName === "TH" || el.tagName === "TD",
+        )
+      : [];
+    const headerCells = rawHeaderCells.some((cell) => cell.colSpan > 1) ? [] : rawHeaderCells;
+
+    const bodyRows = Array.from(table.querySelectorAll("tbody tr"))
+      .map((row) =>
+        Array.from(row.children).filter(
+          (el): el is HTMLTableCellElement => el.tagName === "TD" || el.tagName === "TH",
+        ),
+      )
+      .filter((cells) => cells.length > 0 && !cells.some((cell) => cell.colSpan > 1));
+
+    const colCount = Math.max(headerCells.length, ...bodyRows.map((cells) => cells.length), 0);
+    for (let colIdx = 0; colIdx < colCount; colIdx++) {
+      const headerCell = headerCells[colIdx];
+      const colCells = bodyRows
+        .map((cells) => cells[colIdx])
+        .filter((cell): cell is HTMLTableCellElement => cell !== undefined);
+      if (colCells.length === 0) continue;
+
+      if (
+        (headerCell && hasExplicitLeftOrCenterAlign(headerCell)) ||
+        colCells.some((cell) => hasExplicitLeftOrCenterAlign(cell))
+      ) {
+        continue;
+      }
+
+      let numericCount = 0;
+      let hasText = false;
+      for (const cell of colCells) {
+        const kind = isNumericTableCell(extractCleanCellText(cell));
+        if (kind === "text") {
+          hasText = true;
+          break;
+        }
+        if (kind === "numeric") {
+          numericCount += 1;
+        }
+      }
+
+      if (!hasText && numericCount >= 1) {
+        headerCell?.setAttribute("data-numeric-col", "true");
+        for (const cell of colCells) {
+          cell.setAttribute("data-numeric-col", "true");
+        }
+      }
+    }
+  }
+}
+
+onMounted(() => {
+  void nextTick(annotateNumericTableColumns);
+});
+
+watch(
+  [normalizedContent, () => props.final, () => props.sources, () => props.missingCitations],
+  () => {
+    void nextTick(annotateNumericTableColumns);
+  },
+  { flush: "post" },
+);
+
 onBeforeUnmount(() => removeCustomComponents(customId));
 </script>
 
 <template>
-  <article data-testid="report-body" class="research-markdown min-w-0">
+  <article ref="articleRef" data-testid="report-body" class="research-markdown min-w-0">
     <MarkdownRender :content="normalizedContent" :final="final" :custom-id="customId" :is-dark="isDark"
       :custom-markdown-it="configureMarkdown" :parse-options="parseOptions" html-policy="escape"
       :render-code-blocks-as-pre="true" :show-tooltips="false" :fade="false" :typewriter="false"
@@ -456,6 +580,11 @@ onBeforeUnmount(() => removeCustomComponents(customId));
 .research-markdown :deep(td[align="right"]),
 .research-markdown :deep(th[align="right"]) {
   text-align: right;
+}
+.research-markdown :deep(th[data-numeric-col="true"]),
+.research-markdown :deep(td[data-numeric-col="true"]) {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 .research-markdown :deep(blockquote) {
   border-left: 2.5px solid hsl(var(--primary) / 0.45);
