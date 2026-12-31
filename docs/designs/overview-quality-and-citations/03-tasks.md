@@ -11,11 +11,11 @@
 
 | Wave | Task ID | 目标仓库 | 任务名称 | 前置依赖 | 指派角色 | 文件范围（互不重叠） | 状态 |
 |---|---|---|---|---|---|---|---|
-| Wave 1 | `T1` | Anchor | 后端 Prompt 语言/白话口径锚定 + 确定性 Language Gate | 无 | `dev-pro` | `apps/bridge/src/acp/final-report.ts`, `apps/bridge/src/agents/prompts.ts`, `apps/bridge/src/server/research-overview.ts`, `apps/bridge/test/prompts.test.ts`, `apps/bridge/test/research-overview.test.ts` | `CODING` |
-| Wave 1 | `T2` | Anchor | 前端概览零空壳卡片改造 + `reportToc` 1:1 目录联动 | 无 | `dev-pro` | `apps/web/src/utils/adapters/research-report.ts`, `apps/web/src/components/AnalystsOverview.vue`, `apps/web/src/components/RiskExecutionPanel.vue`, `apps/web/src/components/ExecutiveVerdictCard.vue`, `apps/web/src/components/BullBearDebate.vue`, `apps/web/src/components/ReportReader.vue`, `apps/web/src/App.vue`, `apps/web/test/research-report.test.ts` | `CODING` |
-| Wave 1 | `T3` | Anchor | Citation Drawer 人话化、后复权隔离与技术详情折叠区 | 无 | `dev-lite` | `apps/web/src/utils/finance-glossary.ts`, `apps/web/src/components/CitationDrawer.vue`, `apps/web/test/CitationDrawer.test.ts` | `CODING` |
-| Wave 2 | `T4` | Anchor | 全仓门禁验证 + Playwright E2E 回归修复（如有） | `T1`, `T2`, `T3` | `dev-lite` | `e2e/workbench.spec.ts`（仅在有断言漂移时微调） | `PENDING` |
-| Wave 3 | `T5` | Anchor | 真实浏览器与模型端到端验收（历史脏快照降级 + 新中文大白话研究 + Drawer 核验） | `T4` | `dev-pro` | 无源码修改（仅运行态实测与验收记录） | `PENDING` |
+| Wave 1 | `T1` | Anchor | 后端 Prompt 语言/白话口径锚定 + 确定性 Language Gate | 无 | `dev-pro` | `apps/bridge/src/acp/final-report.ts`, `apps/bridge/src/agents/prompts.ts`, `apps/bridge/src/server/research-overview.ts`, `apps/bridge/test/prompts.test.ts`, `apps/bridge/test/research-overview.test.ts` | `DONE` |
+| Wave 1 | `T2` | Anchor | 前端概览零空壳卡片改造 + `reportToc` 1:1 目录联动 | 无 | `dev-pro` | `apps/web/src/utils/adapters/research-report.ts`, `apps/web/src/components/AnalystsOverview.vue`, `apps/web/src/components/RiskExecutionPanel.vue`, `apps/web/src/components/ExecutiveVerdictCard.vue`, `apps/web/src/components/BullBearDebate.vue`, `apps/web/src/components/ReportReader.vue`, `apps/web/src/App.vue`, `apps/web/test/research-report.test.ts` | `DONE` |
+| Wave 1 | `T3` | Anchor | Citation Drawer 人话化、后复权隔离与技术详情折叠区 | 无 | `dev-lite` | `apps/web/src/utils/finance-glossary.ts`, `apps/web/src/components/CitationDrawer.vue`, `apps/web/test/CitationDrawer.test.ts` | `DONE` |
+| Wave 2 | `T4` | Anchor | 全仓门禁验证 + Playwright E2E 回归修复（如有） | `T1`, `T2`, `T3` | `dev-lite` | `e2e/workbench.spec.ts`（仅在有断言漂移时微调） | `DONE` |
+| Wave 3 | `T5` | Anchor | 真实浏览器与模型端到端验收（历史脏快照降级 + 新中文大白话研究 + Drawer 核验） | `T4` | `dev-pro` | 无源码修改（仅运行态实测与验收记录） | `DONE` |
 
 ---
 
