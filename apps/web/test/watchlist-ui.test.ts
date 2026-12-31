@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defineComponent, h } from "vue";
 import ResearchCommand from "../src/components/ResearchCommand.vue";
 import SidebarNav from "../src/components/SidebarNav.vue";
+import WatchlistPanel from "../src/components/WatchlistPanel.vue";
 import {
   FROZEN_QUOTES_STORAGE_KEY,
   WATCHLIST_STORAGE_KEY,
@@ -253,7 +254,7 @@ describe("watchlist and history", () => {
     });
     const row = wrapper.get('[data-testid="watchlist-symbol-AAPL"]');
     expect(row.text()).toContain("123.45");
-    expect(row.text()).toContain("0%");
+    expect(row.text()).toContain("0.00%");
     expect(row.text()).toContain("冻结报价");
     expect(wrapper.get('[data-testid="watchlist-symbol-MSFT"]').text()).toContain("暂无报价");
     expect(wrapper.get('[data-testid="session-list"]').text()).toContain("主题 / 组合研究");
@@ -261,6 +262,56 @@ describe("watchlist and history", () => {
     expect(wrapper.emitted("researchSymbol")).toEqual([["AAPL"]]);
     await wrapper.get('[data-testid="history-group-time"]').trigger("click");
     expect(wrapper.emitted("updateHistoryGrouping")).toEqual([["time"]]);
+    wrapper.unmount();
+  });
+
+  it("TC-WL-01: overlays watchlist hover actions with absolute positioning and emits actions", async () => {
+    const wrapper = mount(WatchlistPanel, {
+      props: {
+        items: [{ symbol: "AAPL", quote, source: "market", loading: false }],
+      },
+    });
+    const newBtn = wrapper.get('button[aria-label="新建 AAPL 研究"]');
+    const removeBtn = wrapper.get('button[aria-label="移除 AAPL 自选"]');
+    const actions = newBtn.element.parentElement;
+    if (!actions) throw new Error("Watchlist actions container missing");
+    expect(actions.classList.contains("absolute")).toBe(true);
+    expect(actions.classList.contains("inset-y-0")).toBe(true);
+    expect(actions.classList.contains("right-0")).toBe(true);
+    expect(actions.className).not.toContain("max-w-0");
+    expect(actions.className).not.toContain("group-hover:max-w-[56px]");
+    await newBtn.trigger("click");
+    await removeBtn.trigger("click");
+    expect(wrapper.emitted("newResearch")).toEqual([["AAPL"]]);
+    expect(wrapper.emitted("remove")).toEqual([["AAPL"]]);
+    wrapper.unmount();
+  });
+
+  it("TC-WL-02: formats watchlist change percentages with 2 decimal places", () => {
+    const wrapper = mount(WatchlistPanel, {
+      props: {
+        items: [
+          {
+            symbol: "AAPL",
+            quote: { ...quote, changePercent: 0 },
+            source: "market",
+            loading: false,
+          },
+          {
+            symbol: "MSFT",
+            quote: { ...quote, symbol: "MSFT", changePercent: -1 },
+            source: "market",
+            loading: false,
+          },
+        ],
+      },
+    });
+    expect(wrapper.get('[data-testid="watchlist-symbol-AAPL"] [title="当日涨跌幅"]').text()).toBe(
+      "0.00%",
+    );
+    expect(wrapper.get('[data-testid="watchlist-symbol-MSFT"] [title="当日涨跌幅"]').text()).toBe(
+      "-1.00%",
+    );
     wrapper.unmount();
   });
 });
@@ -336,4 +387,39 @@ describe("research command", () => {
       wrapper.unmount();
     }
   });
+
+  it.each(["research", "watchlist"] as const)(
+    "TC-CMD-01: applies truncation classes for long names in %s mode",
+    async (mode) => {
+      const longName = "Berkshire Hathaway Inc. Class A Common Stock";
+      const wrapper = mount(ResearchCommand, {
+        props: {
+          open: true,
+          mode,
+          sessions: [],
+          watched: [],
+          knownSymbols: [{ symbol: "BRK.A", name: longName, exchange: "NYSE" }],
+          searchMarket: vi.fn().mockResolvedValue({ results: [] }),
+        },
+        attachTo: document.body,
+      });
+      try {
+        await flushPromises();
+        const item = document.querySelector('[data-testid="command-symbol-BRK.A"]');
+        if (!(item instanceof HTMLElement)) throw new Error("Command item missing");
+        expect(item.classList.contains("w-full")).toBe(true);
+        expect(item.classList.contains("min-w-0")).toBe(true);
+        expect(item.classList.contains("overflow-hidden")).toBe(true);
+        const nameEl = Array.from(item.querySelectorAll("p")).find((p) =>
+          p.textContent?.includes(longName),
+        );
+        expect(nameEl?.classList.contains("truncate")).toBe(true);
+        const actionEl = item.querySelector("span");
+        expect(actionEl?.classList.contains("shrink-0")).toBe(true);
+        expect(actionEl?.textContent?.trim()).toBe(mode === "watchlist" ? "添加" : "研究");
+      } finally {
+        wrapper.unmount();
+      }
+    },
+  );
 });

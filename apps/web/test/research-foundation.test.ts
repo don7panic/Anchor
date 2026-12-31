@@ -7,6 +7,7 @@ import {
   formatCompact,
   formatDateTime,
   formatDuration,
+  formatFixed,
   formatNumber,
   formatPercent,
   formatPrice,
@@ -26,9 +27,13 @@ describe("AR-02 research foundation", () => {
       expect(formatNumber(value)).toBe("—");
     expect(formatNumber(1234.567)).toBe("1,234.57");
     expect(formatCompact(-123456789)).toBe("-1.23亿");
-    expect(formatPercent(0)).toBe("0%");
+    expect(formatPercent(0)).toBe("0.00%");
+    expect(formatPercent(-0)).toBe("0.00%");
     expect(formatPercent(1.25)).toBe("+1.25%");
     expect(formatPercent(-1.25)).toBe("-1.25%");
+    expect(formatPercent(-1)).toBe("-1.00%");
+    expect(formatPercent(10, false)).toBe("10%");
+    expect(formatFixed(1234.5)).toBe("1,234.50");
     expect(formatPrice(0, "USD")).toContain("USD");
     expect(formatPrice(228.9715, "USD")).toBe("USD 228.97");
     expect(formatPrice(0.004157, "USD")).toContain("0.0042");
