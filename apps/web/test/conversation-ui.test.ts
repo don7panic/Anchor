@@ -567,13 +567,14 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
     const summary = () => wrapper.get('[data-testid="turn-process-toggle"]').text();
     const rows = () => wrapper.findAll('[data-testid^="tool-call-item-"]');
     expect(summary()).toContain("已调用 2 次工具");
-    expect(rows()).toHaveLength(2);
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]?.text()).toContain("×2");
     expect(rows().every((row) => row.text().includes("执行中"))).toBe(true);
     await wrapper.setProps({ events: finished });
     expect(summary()).toContain("已调用 2 次工具");
     expect(rows()).toHaveLength(2);
     expect(rows()[0]?.text()).toContain("已完成");
-    expect(rows()[1]?.text()).toContain("失败");
+    expect(rows()[1]?.text()).toContain("已跳过");
     await wrapper.setProps({
       events: [
         ...finished,

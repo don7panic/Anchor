@@ -3,10 +3,12 @@ import type {
   MarketSnapshot,
   ReportBundle,
   ResearchOverview,
+  SessionTurn,
 } from "@anchor/shared";
 // @vitest-environment happy-dom
 import { mount } from "@vue/test-utils";
 import { describe, expect, it, vi } from "vitest";
+import ConversationTurn from "../src/components/ConversationTurn.vue";
 import ReportReader from "../src/components/ReportReader.vue";
 import {
   type History,
@@ -143,7 +145,7 @@ describe("AR-08 empty overview fallback", () => {
     const w = mount(ReportReader, { props: { bundle: b, ticker: "AAPL" }, global: { stubs } });
     expect(w.get('[data-testid="report-body"]').isVisible()).toBe(true);
     expect(w.get('[data-testid="report-body"]').text()).toContain("完整研报");
-    expect(w.find('[data-testid="full-report-toggle"]').exists()).toBe(false);
+    expect(w.find('[data-testid="report-view-tabs"]').exists()).toBe(false);
     expect(w.find('[data-testid="executive-verdict"]').exists()).toBe(false);
     expect(w.get('[data-testid="ticker-price"]').text()).toContain("228.50");
     expect(w.get('[data-testid="frozen-market-history"]').exists()).toBe(true);
@@ -177,7 +179,7 @@ describe("AR-08 empty overview fallback", () => {
     expect(w.find('[data-testid="report-body"]').exists()).toBe(false);
     await w.setProps({ bundle: { ...bundle(), researchOverview: { version: 1 } } });
     expect(w.get('[data-testid="report-body"]').isVisible()).toBe(true);
-    expect(w.find('[data-testid="full-report-toggle"]').exists()).toBe(false);
+    expect(w.find('[data-testid="report-view-tabs"]').exists()).toBe(false);
     w.unmount();
   });
 
@@ -270,7 +272,9 @@ describe("AR-04 R03 research report", () => {
     await vi.waitFor(() =>
       expect(wrapper.get('[data-testid="analysis-fundamentals"]').text()).toContain("28.4×"),
     );
-    await wrapper.get('[data-testid="full-report-toggle"]').trigger("click");
+    await wrapper.get('[data-testid="report-tab-full"]').trigger("click");
+    expect(wrapper.get('[data-testid="report-tab-full"]').attributes("aria-selected")).toBe("true");
+    expect(wrapper.get('[data-testid="report-body"]').isVisible()).toBe(true);
     expect(wrapper.get('[data-testid="report-body"]').text()).toContain("完整研报");
     wrapper.unmount();
   });
@@ -518,7 +522,9 @@ describe("AR-05 R04 debate and risk execution", () => {
       [{ source: { n: 5, evidenceId: rid }, evidence: { evidenceId: rid } }],
     ]);
     expect(w.find('[data-testid="report-body"]').exists()).toBe(false);
-    await w.get('[data-testid="full-report-toggle"]').trigger("click");
+    await w.get('[data-testid="report-tab-full"]').trigger("click");
+    expect(w.get('[data-testid="report-tab-full"]').attributes("aria-selected")).toBe("true");
+    expect(w.get('[data-testid="report-body"]').isVisible()).toBe(true);
     expect(w.get('[data-testid="report-body"]').text()).toContain("完整研报");
     w.unmount();
   });
@@ -695,5 +701,199 @@ describe("AR-05 R04 debate and risk execution", () => {
     expect(risk.find('[data-testid="overview-reference-4"]').exists()).toBe(false);
     expect(risk.find('[data-testid="overview-reference-5"]').exists()).toBe(false);
     w.unmount();
+  });
+});
+
+describe("report-view-tabs", () => {
+  function makeTurn(overrides: Partial<SessionTurn> = {}): SessionTurn {
+    return {
+      id: "turn-1",
+      sessionId: "s1",
+      turnIndex: 1,
+      prompt: "分析 AAPL",
+      mode: "auto",
+      agentId: "codex",
+      skillId: null,
+      status: "COMPLETED",
+      report: bundle(),
+      createdAt: date,
+      completedAt: date,
+      ...overrides,
+    };
+  }
+
+  it("UT-NEW-01: defaults to overview tab without ready hint when mounted directly", () => {
+    const w = mount(ReportReader, { props: { bundle: bundle() }, global: { stubs } });
+    expect(w.find('[data-testid="report-view-tabs"]').exists()).toBe(true);
+    expect(w.get('[data-testid="report-tab-overview"]').attributes("aria-selected")).toBe("true");
+    expect(w.get('[data-testid="report-tab-full"]').attributes("aria-selected")).toBe("false");
+    expect(w.get('[data-testid="report-panel-overview"]').isVisible()).toBe(true);
+    expect(w.find('[data-testid="report-body"]').exists()).toBe(false);
+    expect(w.find('[data-testid="overview-ready-banner"]').exists()).toBe(false);
+    expect(w.find('[data-testid="overview-ready-dot"]').exists()).toBe(false);
+    w.unmount();
+  });
+
+  it("UT-NEW-02: stays on full report with ready hint on live completion and clears hint permanently after opening overview", async () => {
+    const w = mount(ReportReader, {
+      props: { bundle: bundle(), defaultTab: "report", justCompletedLive: true },
+      global: { stubs },
+    });
+    expect(w.get('[data-testid="report-tab-full"]').attributes("aria-selected")).toBe("true");
+    expect(w.get('[data-testid="report-body"]').isVisible()).toBe(true);
+    expect(w.find('[data-testid="executive-verdict"]').exists()).toBe(false);
+    expect(w.get('[data-testid="overview-ready-banner"]').isVisible()).toBe(true);
+    expect(w.get('[data-testid="overview-ready-dot"]').isVisible()).toBe(true);
+
+    await w.get('[data-testid="overview-ready-cta"]').trigger("click");
+    expect(w.get('[data-testid="report-tab-overview"]').attributes("aria-selected")).toBe("true");
+    expect(w.get('[data-testid="report-panel-overview"]').isVisible()).toBe(true);
+    expect(w.get('[data-testid="executive-verdict"]').isVisible()).toBe(true);
+    expect(w.find('[data-testid="overview-ready-banner"]').exists()).toBe(false);
+    expect(w.find('[data-testid="overview-ready-dot"]').exists()).toBe(false);
+
+    await w.get('[data-testid="report-tab-full"]').trigger("click");
+    expect(w.get('[data-testid="report-body"]').isVisible()).toBe(true);
+    expect(w.find('[data-testid="overview-ready-banner"]').exists()).toBe(false);
+    expect(w.find('[data-testid="overview-ready-dot"]').exists()).toBe(false);
+    w.unmount();
+  });
+
+  it("UT-NEW-03: switches to full report tab when AnalystsOverview triggers openReport", async () => {
+    const w = mount(ReportReader, {
+      props: { bundle: bundle() },
+      global: { stubs },
+      attachTo: document.body,
+    });
+    await w.get('[data-testid="analysis-fundamentals"] button').trigger("click");
+    const openBtn = w
+      .get('[data-testid="analysis-fundamentals"]')
+      .findAll("button")
+      .find((btn) => btn.text().includes("打开完整研报"));
+    expect(openBtn).toBeDefined();
+    await openBtn?.trigger("click");
+    expect(w.get('[data-testid="report-tab-full"]').attributes("aria-selected")).toBe("true");
+    expect(w.get('[data-testid="report-body"]').isVisible()).toBe(true);
+    const tabEvents = w.emitted("tabChange");
+    expect(tabEvents?.at(-1)).toEqual(["report"]);
+    w.unmount();
+  });
+
+  it("UT-NEW-04: supports ArrowRight, ArrowLeft, End, Home keyboard navigation with focus management", async () => {
+    const w = mount(ReportReader, {
+      props: { bundle: bundle() },
+      global: { stubs },
+      attachTo: document.body,
+    });
+    const overviewBtn = w.get('[data-testid="report-tab-overview"]');
+    const fullBtn = w.get('[data-testid="report-tab-full"]');
+
+    (overviewBtn.element as HTMLButtonElement).focus();
+    await overviewBtn.trigger("keydown", { key: "ArrowRight" });
+    expect(fullBtn.attributes("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(fullBtn.element);
+    expect(w.emitted("tabChange")?.at(-1)).toEqual(["report"]);
+
+    await fullBtn.trigger("keydown", { key: "ArrowLeft" });
+    expect(overviewBtn.attributes("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(overviewBtn.element);
+    expect(w.emitted("tabChange")?.at(-1)).toEqual(["overview"]);
+
+    await overviewBtn.trigger("keydown", { key: "End" });
+    expect(fullBtn.attributes("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(fullBtn.element);
+    expect(w.emitted("tabChange")?.at(-1)).toEqual(["report"]);
+
+    await fullBtn.trigger("keydown", { key: "Home" });
+    expect(overviewBtn.attributes("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(overviewBtn.element);
+    expect(w.emitted("tabChange")?.at(-1)).toEqual(["overview"]);
+    w.unmount();
+  });
+
+  it("UT-NEW-05: mounts both overview and full report during PDF export and restores overview afterward", async () => {
+    const w = mount(ReportReader, { props: { bundle: bundle() }, global: { stubs } });
+    expect(w.find('[data-testid="report-panel-overview"]').exists()).toBe(true);
+    expect(w.find('[data-testid="report-body"]').exists()).toBe(false);
+
+    let bothMountedDuringPrint = false;
+    const printSpy = vi.spyOn(window, "print").mockImplementation(() => {
+      bothMountedDuringPrint =
+        w.find('[data-testid="report-panel-overview"]').exists() &&
+        w.find('[data-testid="report-body"]').exists();
+    });
+
+    try {
+      await w.get('[data-testid="export-menu-btn"]').trigger("click");
+      await w.get('[data-testid="export-pdf-btn"]').trigger("click");
+      await vi.waitFor(() => expect(printSpy).toHaveBeenCalledTimes(1));
+      expect(bothMountedDuringPrint).toBe(true);
+      await vi.waitFor(() => expect(w.find('[data-testid="report-body"]').exists()).toBe(false));
+      expect(w.find('[data-testid="report-panel-overview"]').exists()).toBe(true);
+    } finally {
+      printSpy.mockRestore();
+      w.unmount();
+    }
+  });
+
+  it("UT-NEW-06: ConversationTurn distinguishes live completion from history load", async () => {
+    const liveTurn = makeTurn({
+      id: "turn-live",
+      status: "RUNNING",
+      report: null,
+      completedAt: null,
+    });
+    const liveWrapper = mount(ConversationTurn, {
+      props: { turn: liveTurn, ticker: "AAPL" },
+      global: { stubs },
+    });
+    await liveWrapper.setProps({
+      turn: makeTurn({ id: "turn-live", status: "COMPLETED", report: bundle() }),
+    });
+    expect(liveWrapper.get('[data-testid="report-tab-full"]').attributes("aria-selected")).toBe(
+      "true",
+    );
+    expect(liveWrapper.get('[data-testid="overview-ready-banner"]').isVisible()).toBe(true);
+    expect(liveWrapper.emitted("reportTabChange")?.at(-1)).toEqual([
+      { turnId: "turn-live", tab: "report" },
+    ]);
+    liveWrapper.unmount();
+
+    const historyTurn = makeTurn({ id: "turn-history", status: "COMPLETED", report: bundle() });
+    const historyWrapper = mount(ConversationTurn, {
+      props: { turn: historyTurn, ticker: "AAPL" },
+      global: { stubs },
+    });
+    expect(
+      historyWrapper.get('[data-testid="report-tab-overview"]').attributes("aria-selected"),
+    ).toBe("true");
+    expect(historyWrapper.find('[data-testid="overview-ready-banner"]').exists()).toBe(false);
+    expect(historyWrapper.emitted("reportTabChange")?.at(-1)).toEqual([
+      { turnId: "turn-history", tab: "overview" },
+    ]);
+    historyWrapper.unmount();
+  });
+
+  it("UT-NEW-07: hides tabs and ready banner for non-structured or plan reports while preserving market header", () => {
+    const unstructured = { ...bundle(), researchOverview: undefined };
+    const wUnstructured = mount(ReportReader, {
+      props: { bundle: unstructured, ticker: "AAPL", justCompletedLive: true },
+      global: { stubs },
+    });
+    expect(wUnstructured.find('[data-testid="report-view-tabs"]').exists()).toBe(false);
+    expect(wUnstructured.find('[data-testid="overview-ready-banner"]').exists()).toBe(false);
+    expect(wUnstructured.get('[data-testid="report-body"]').isVisible()).toBe(true);
+    expect(wUnstructured.find('[data-testid="ticker-header"]').exists()).toBe(true);
+    wUnstructured.unmount();
+
+    const wPlan = mount(ReportReader, {
+      props: { bundle: bundle(), plan: true, justCompletedLive: true },
+      global: { stubs },
+    });
+    expect(wPlan.find('[data-testid="report-view-tabs"]').exists()).toBe(false);
+    expect(wPlan.find('[data-testid="overview-ready-banner"]').exists()).toBe(false);
+    expect(wPlan.get('[data-testid="report-body"]').isVisible()).toBe(true);
+    expect(wPlan.find('[data-testid="ticker-header"]').exists()).toBe(false);
+    wPlan.unmount();
   });
 });

@@ -422,16 +422,82 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
       },
     };
 
-    const wrapper = mount(ReportReader, { props: { bundle, ticker: "AAPL" } });
+    const wrapper = mount(ReportReader, {
+      props: { bundle, ticker: "AAPL" },
+      attachTo: document.body,
+    });
     mountedWrappers.push(wrapper);
 
-    await wrapper.find('[data-testid="export-html-btn"]').trigger("click");
-    await wrapper.find('[data-testid="export-markdown-btn"]').trigger("click");
-    await wrapper.find('[data-testid="export-pdf-btn"]').trigger("click");
+    expect(wrapper.find('[data-testid="export-html-btn"]').exists()).toBe(false);
+    await wrapper.get('[data-testid="export-menu-btn"]').trigger("click");
+    await wrapper.get('[data-testid="export-html-btn"]').trigger("click");
+    expect(wrapper.find('[data-testid="export-menu"]').exists()).toBe(false);
+
+    await wrapper.get('[data-testid="export-menu-btn"]').trigger("click");
+    await wrapper.get('[data-testid="export-markdown-btn"]').trigger("click");
+    expect(wrapper.find('[data-testid="export-menu"]').exists()).toBe(false);
+
+    await wrapper.get('[data-testid="export-menu-btn"]').trigger("click");
+    await wrapper.get('[data-testid="export-pdf-btn"]').trigger("click");
+    expect(wrapper.find('[data-testid="export-menu"]').exists()).toBe(false);
 
     expect(createObjectURL).toHaveBeenCalledTimes(2);
     expect(clickSpy).toHaveBeenCalledTimes(2);
     expect(printSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes export dropdown on Escape and outside click, and renders toolbar in bottom footer", async () => {
+    const bundle: ReportBundle = {
+      schemaVersion: 1,
+      title: "AAPL 研究分析",
+      markdown: "Summary [ev_11111111].",
+      frozenEvidence: [makeEvidence({ evidenceId: "ev_11111111" })],
+      generatedAt: "2026-12-29T15:35:00Z",
+      audit: {
+        validCitations: ["ev_11111111"],
+        missingCitations: [],
+        unusedEvidenceIds: [],
+      },
+    };
+
+    const wrapper = mount(ReportReader, {
+      props: { bundle, ticker: "AAPL", agentId: "codex" },
+      attachTo: document.body,
+    });
+    mountedWrappers.push(wrapper);
+
+    const header = wrapper.get("header");
+    expect(header.classes()).toContain("hidden");
+    expect(header.classes()).toContain("print:block");
+    expect(wrapper.get("footer[data-testid='report-toolbar']").text()).toContain("Codex");
+
+    const menuBtn = wrapper.get('[data-testid="export-menu-btn"]');
+    await menuBtn.trigger("click");
+    expect(menuBtn.attributes("aria-expanded")).toBe("true");
+    expect(wrapper.find('[data-testid="export-menu"]').exists()).toBe(true);
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await wrapper.vm.$nextTick();
+    expect(menuBtn.attributes("aria-expanded")).toBe("false");
+    expect(wrapper.find('[data-testid="export-menu"]').exists()).toBe(false);
+    expect(document.activeElement).toBe(menuBtn.element);
+
+    await menuBtn.trigger("click");
+    expect(wrapper.find('[data-testid="export-menu"]').exists()).toBe(true);
+    document.body.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    await wrapper.vm.$nextTick();
+    expect(wrapper.find('[data-testid="export-menu"]').exists()).toBe(false);
+
+    // Without generatedAt, footer and print header must not render a leading middle dot before agent name
+    const { generatedAt: _omitted, ...bundleWithoutTime } = bundle;
+    const noTimeWrapper = mount(ReportReader, {
+      props: { bundle: bundleWithoutTime, ticker: "AAPL", agentId: "codex" },
+    });
+    mountedWrappers.push(noTimeWrapper);
+    expect(noTimeWrapper.get("footer[data-testid='report-toolbar']").text()).not.toContain(
+      "· Codex",
+    );
+    expect(noTimeWrapper.get("footer[data-testid='report-toolbar']").text()).toContain("Codex");
   });
 
   it("StageTimeline and RawTraceDrawer render structured state without protocol jargon", async () => {
@@ -706,8 +772,34 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
     expect(wrapper.find('[data-testid="citation-audit-badge"]').text()).toContain("1 条引用已匹配");
     expect(wrapper.find('[data-testid="report-denied-badge"]').text()).toContain("已拦截 1 次");
 
-    // Click process drawer button -> opens Process & Evidence Sheet
-    await wrapper.find('[data-testid="open-process-drawer-btn"]').trigger("click");
+    // Sticky conversation header exposes quick report actions (Copy / Export menu / Trace)
+    const convHeader = wrapper.get('[data-testid="conversation-header"]');
+    expect(convHeader.find('[data-testid="header-copy-btn"]').exists()).toBe(true);
+    const headerExportBtn = convHeader.get('[data-testid="header-export-menu-btn"]');
+    await headerExportBtn.trigger("click");
+    await nextTick();
+    expect(headerExportBtn.attributes("aria-expanded")).toBe("true");
+    expect(convHeader.find('[data-testid="header-export-menu"]').exists()).toBe(true);
+    expect(convHeader.find('[data-testid="header-export-html-btn"]').exists()).toBe(true);
+    expect(convHeader.find('[data-testid="header-export-markdown-btn"]').exists()).toBe(true);
+    expect(convHeader.find('[data-testid="header-export-pdf-btn"]').exists()).toBe(true);
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await nextTick();
+    expect(headerExportBtn.attributes("aria-expanded")).toBe("false");
+    expect(convHeader.find('[data-testid="header-export-menu"]').exists()).toBe(false);
+    expect(document.activeElement).toBe(headerExportBtn.element);
+
+    // Outside pointerdown closes header export menu
+    await headerExportBtn.trigger("click");
+    await nextTick();
+    expect(convHeader.find('[data-testid="header-export-menu"]').exists()).toBe(true);
+    document.body.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    await nextTick();
+    expect(convHeader.find('[data-testid="header-export-menu"]').exists()).toBe(false);
+
+    // Click header Trace button -> opens Process & Evidence Sheet
+    await convHeader.get('[data-testid="header-trace-btn"]').trigger("click");
     await nextTick();
     const processDrawer = document.body.querySelector('[data-testid="process-evidence-drawer"]');
     expect(processDrawer).not.toBeNull();
@@ -752,5 +844,149 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
     expect(wrapper.find('[data-testid="api-error-alert"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="env-status-pill"]').text()).toContain("本地连接异常");
     expect(wrapper.text()).not.toMatch(/\bACP\b|\bMCP\b/i);
+  });
+
+  it("App.vue header PDF export expands both structured panels during print and hides export menu in plan mode", async () => {
+    class StubSocket implements BridgeWebSocket {
+      readyState = 1;
+      send(): void {}
+      close(): void {}
+    }
+
+    const structuredBundle: ReportBundle = {
+      schemaVersion: 1,
+      sessionId: "sess_print_1",
+      title: "AAPL 深度研报",
+      markdown: "## 完整正文\nAAPL 营收稳健 [ev_11111111]。",
+      frozenEvidence: [makeEvidence({ evidenceId: "ev_11111111", sessionId: "sess_print_1" })],
+      audit: {
+        validCitations: ["ev_11111111"],
+        missingCitations: [],
+        unusedEvidenceIds: [],
+      },
+      researchOverview: {
+        version: 1,
+        verdict: {
+          rating: "hold",
+          summary: "服务业务稳健扩张",
+          evidenceIds: ["ev_11111111"],
+          theses: [{ text: "服务收入增速稳健", evidenceIds: ["ev_11111111"] }],
+          risks: [{ text: "估值回调风险", evidenceIds: ["ev_11111111"] }],
+          thesisKillers: [{ text: "增速显著放缓", evidenceIds: ["ev_11111111"] }],
+        },
+      },
+      generatedAt: "2026-12-30T10:00:00Z",
+    };
+
+    const sessionRecord = {
+      id: "sess_print_1",
+      title: "AAPL 深度研报",
+      ticker: "AAPL",
+      preferredAgent: "codex" as const,
+      status: "COMPLETED" as const,
+      createdAt: "2026-12-30T09:50:00Z",
+      updatedAt: "2026-12-30T10:00:00Z",
+    };
+
+    const autoTurn = {
+      id: "turn_auto_1",
+      sessionId: "sess_print_1",
+      turnIndex: 1,
+      prompt: "分析 AAPL 基本面",
+      mode: "auto" as const,
+      agentId: "codex" as const,
+      skillId: null,
+      status: "COMPLETED" as const,
+      report: structuredBundle,
+      createdAt: "2026-12-30T09:50:00Z",
+      completedAt: "2026-12-30T10:00:00Z",
+    };
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/auth/session")) return new Response(null, { status: 204 });
+      if (url.endsWith("/api/preflight")) {
+        return new Response(
+          JSON.stringify({
+            agents: [{ id: "codex", name: "Codex", available: true, enabled: true }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/datasources")) {
+        return new Response(
+          JSON.stringify({
+            datasources: {
+              longbridge: { configured: false, enabled: false },
+              sec: { configured: false },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/settings/preference")) {
+        return new Response(JSON.stringify({ preference: { agentId: "codex" } }), { status: 200 });
+      }
+      if (url.endsWith("/api/sessions")) {
+        return new Response(JSON.stringify({ sessions: [sessionRecord] }), { status: 200 });
+      }
+      if (url.endsWith("/api/sessions/sess_print_1")) {
+        return new Response(
+          JSON.stringify({
+            session: sessionRecord,
+            events: [],
+            evidence: structuredBundle.frozenEvidence,
+            report: structuredBundle,
+            turns: [autoTurn],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+
+    const client = useBridgeClient({
+      fetchImpl,
+      WebSocketImpl: StubSocket as unknown as WebSocketConstructor,
+      autoReconnect: false,
+    });
+
+    const wrapper = mount(App, { attachTo: document.body });
+    mountedWrappers.push(wrapper);
+
+    await nextTick();
+    await client.loadSession("sess_print_1");
+    await nextTick();
+
+    // Historical structured report opens on overview tab -> full report panel is not mounted
+    expect(wrapper.find('[data-testid="report-panel-overview"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="report-panel-full"]').exists()).toBe(false);
+
+    let panelsDuringPrint: { overview: boolean; full: boolean } | null = null;
+    const printSpy = vi.spyOn(window, "print").mockImplementation(() => {
+      panelsDuringPrint = {
+        overview: wrapper.find('[data-testid="report-panel-overview"]').exists(),
+        full: wrapper.find('[data-testid="report-panel-full"]').exists(),
+      };
+    });
+
+    const convHeader = wrapper.get('[data-testid="conversation-header"]');
+    await convHeader.get('[data-testid="header-export-menu-btn"]').trigger("click");
+    await nextTick();
+    await convHeader.get('[data-testid="header-export-pdf-btn"]').trigger("click");
+    await nextTick();
+
+    expect(printSpy).toHaveBeenCalledTimes(1);
+    expect(panelsDuringPrint).toEqual({ overview: true, full: true });
+    // After printing completes, single-panel tab state is restored
+    expect(wrapper.find('[data-testid="report-panel-overview"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="report-panel-full"]').exists()).toBe(false);
+
+    // Plan mode hides header-export-menu-btn while retaining Copy and Trace
+    client.turns.value = [{ ...autoTurn, id: "turn_plan_1", mode: "plan" }];
+    await nextTick();
+    expect(convHeader.find('[data-testid="header-copy-btn"]').exists()).toBe(true);
+    expect(convHeader.find('[data-testid="header-export-menu-btn"]').exists()).toBe(false);
+    expect(convHeader.find('[data-testid="header-trace-btn"]').exists()).toBe(true);
   });
 });
