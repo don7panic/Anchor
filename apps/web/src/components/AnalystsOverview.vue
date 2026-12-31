@@ -27,7 +27,18 @@ function toggle(dimension: AnalysisView["dimension"]) {
     ? expanded.value.filter((value) => value !== dimension)
     : [...expanded.value, dimension];
 }
-const covered = computed(() => props.dimensions.filter((item) => item.analysis).length);
+const coveredDimensions = computed(() =>
+  props.dimensions.filter((item) => item.analysis !== undefined),
+);
+const uncoveredDimensions = computed(() =>
+  props.dimensions.filter((item) => item.analysis === undefined),
+);
+const gridColsClass = computed(() => {
+  const count = coveredDimensions.value.length;
+  if (count <= 1) return "grid-cols-1";
+  if (count === 3) return "sm:grid-cols-2 lg:grid-cols-3";
+  return "sm:grid-cols-2";
+});
 const stances = { bullish: "看多", neutral: "中性", bearish: "看空" };
 const statuses = { queued: "排队中", running: "研究中", completed: "已完成", failed: "失败" };
 const metricLabels: Record<string, string> = {
@@ -47,6 +58,7 @@ const metricLabels: Record<string, string> = {
   annualized_return_pct: "年化收益率",
   volatility_pct: "波动率",
   volatility_20d_pct: "20日波动率",
+  depth_pct: "最大回撤",
   var_95_1d_pct: "单日 VaR (95%)",
   shortfall_95_1d_pct: "单日预期损失 (95%)",
   wacc_pct: "加权资本成本",
@@ -69,15 +81,15 @@ function metricValue(label: string, value: number, unit: string) {
   <section data-testid="analysts-overview" class="space-y-3">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <h2 class="research-heading text-xl font-semibold">四维分析</h2>
-      <span class="text-xs text-muted-foreground">{{ covered }} / 4 维已覆盖</span>
+      <span class="text-xs text-muted-foreground">{{ coveredDimensions.length }} / 4 维已覆盖</span>
     </div>
-    <div class="grid gap-2.5 sm:grid-cols-2">
-      <article v-for="item in dimensions" :key="item.dimension" :data-testid="'analysis-' + item.dimension" class="min-w-0 rounded-lg border bg-card p-3.5">
-        <div class="flex items-center justify-between gap-2">
-          <h3 class="text-sm font-semibold">{{ item.label }}</h3>
-          <span class="rounded-md border px-2 py-0.5 text-xs font-medium" :class="item.analysis?.stance === 'bullish' ? 'text-bull' : item.analysis?.stance === 'bearish' ? 'text-bear' : 'text-muted-foreground'">{{ item.analysis?.stance ? stances[item.analysis.stance] : item.analysis ? '未给出方向' : '未覆盖' }}</span>
-        </div>
+    <div v-if="coveredDimensions.length" class="grid gap-2.5" :class="gridColsClass">
+      <article v-for="item in coveredDimensions" :key="item.dimension" :data-testid="'analysis-' + item.dimension" class="min-w-0 rounded-lg border bg-card p-3.5">
         <template v-if="item.analysis">
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="text-sm font-semibold">{{ item.label }}</h3>
+            <span class="rounded-md border px-2 py-0.5 text-xs font-medium" :class="item.analysis.stance === 'bullish' ? 'text-bull' : item.analysis.stance === 'bearish' ? 'text-bear' : 'text-muted-foreground'">{{ item.analysis.stance ? stances[item.analysis.stance] : '未给出方向' }}</span>
+          </div>
           <p class="mt-2 text-xs leading-relaxed text-muted-foreground">{{ item.analysis.specialistRole ? '引用专家 · ' + ROLE_LABELS[item.analysis.specialistRole] : '综合研究' }}</p>
           <p class="mt-2 line-clamp-3 break-words text-sm leading-relaxed">{{ sanitizeDisplayText(item.analysis.summary) }}</p>
           <div class="mt-2 border-t">
@@ -100,15 +112,14 @@ function metricValue(label: string, value: number, unit: string) {
           </div>
           </div>
         </template>
-        <p v-else class="mt-3 text-sm text-muted-foreground">本轮未提供该维度研判。</p>
       </article>
     </div>
-    <div class="rounded-lg border bg-muted/20 p-3" data-testid="analyst-specialist-coverage">
+    <p v-if="uncoveredDimensions.length" data-testid="analysts-uncovered-note" class="text-xs text-muted-foreground/75">未覆盖维度：{{ uncoveredDimensions.map((d) => d.label).join('、') }}</p>
+    <div v-if="specialists.length" class="rounded-lg border bg-muted/20 p-3" data-testid="analyst-specialist-coverage">
       <p class="text-xs font-medium text-muted-foreground">本轮专家任务</p>
-      <div v-if="specialists.length" class="mt-2 flex flex-wrap gap-1.5">
+      <div class="mt-2 flex flex-wrap gap-1.5">
         <span v-for="specialist in specialists" :key="specialist.subRunId" class="rounded border bg-card px-2 py-1 text-xs">{{ ROLE_LABELS[specialist.agent] }} · {{ statuses[specialist.status] }}</span>
       </div>
-      <p v-else class="mt-1 text-xs text-muted-foreground">未记录专家委派任务</p>
     </div>
   </section>
 </template>
