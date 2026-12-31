@@ -39,14 +39,14 @@ const summaryText = computed(() =>
         <h2 class="text-xs font-semibold uppercase tracking-wider text-primary">投委会结论</h2>
         <span class="rounded-full bg-card/80 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">AI 综合研判</span>
       </div>
-      <div v-if="hasTopMetrics" class="mt-3 flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
+      <div v-if="hasTopMetrics" class="mt-3.5 flex flex-wrap items-start justify-between gap-x-8 gap-y-3">
         <div v-if="verdict.rating != null" class="min-w-0">
-          <p class="text-[11px] text-muted-foreground">投资评级</p>
-          <p data-testid="verdict-rating" class="research-heading mt-0.5 text-3xl font-normal leading-tight tracking-tight sm:text-[34px]" :class="verdict.rating === 'buy' ? 'text-bull' : verdict.rating === 'avoid' ? 'text-bear' : 'text-foreground'">{{ ratings[verdict.rating] }}</p>
+          <p class="text-[11px] leading-4 text-muted-foreground">投资评级</p>
+          <p data-testid="verdict-rating" class="research-heading mt-1 text-2xl font-normal leading-none tracking-tight sm:text-[30px]" :class="verdict.rating === 'buy' ? 'text-bull' : verdict.rating === 'avoid' ? 'text-bear' : 'text-foreground'">{{ ratings[verdict.rating] }}</p>
         </div>
-        <dl v-if="hasSecondaryMetrics" class="flex flex-wrap gap-x-6 gap-y-2 text-sm">
-          <div v-if="verdict.positionPct != null"><dt class="text-[11px] text-muted-foreground">建议仓位</dt><dd data-testid="verdict-position" class="mt-0.5 text-base font-medium tabular-nums">{{ formatPercent(verdict.positionPct, false) }}</dd></div>
-          <div v-if="verdict.confidence != null"><dt class="text-[11px] text-muted-foreground">主观置信度（模型评估）</dt><dd data-testid="verdict-confidence" class="mt-0.5 text-base font-medium tabular-nums">{{ formatPercent(verdict.confidence, false) }}</dd></div>
+        <dl v-if="hasSecondaryMetrics" class="flex flex-wrap items-start gap-x-6 gap-y-2">
+          <div v-if="verdict.positionPct != null"><dt class="text-[11px] leading-4 text-muted-foreground">建议仓位</dt><dd data-testid="verdict-position" class="mt-1 text-xl font-medium leading-none tracking-tight tabular-nums sm:text-2xl">{{ formatPercent(verdict.positionPct, false) }}</dd></div>
+          <div v-if="verdict.confidence != null"><dt class="text-[11px] leading-4 text-muted-foreground">主观置信度（模型评估）</dt><dd data-testid="verdict-confidence" class="mt-1 text-xl font-medium leading-none tracking-tight tabular-nums sm:text-2xl">{{ formatPercent(verdict.confidence, false) }}</dd></div>
         </dl>
       </div>
       <p v-if="summaryText || verdict.evidenceIds.length" class="mt-3.5 break-words text-sm leading-relaxed text-foreground/95 sm:text-[15px]" data-testid="verdict-summary">{{ summaryText }} <ReportReferences :ids="verdict.evidenceIds" :sources="sources" @select="emit('selectCitation', $event)" /></p>

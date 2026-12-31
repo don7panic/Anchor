@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import CitationGroup from "@/components/CitationGroup.vue";
 import CitationReference from "@/components/CitationReference.vue";
 import { useAppearance } from "@/composables/useAppearance";
 import { sanitizeDisplayText, sanitizeHtmlFragment, sanitizeUrl } from "@/utils/export-report";
@@ -105,9 +106,37 @@ function citation(token: string) {
   );
 }
 
-function textWithCitations(text: string) {
-  const children = [];
+function textWithCitations(text: string): RenderedNode[] {
+  const children: RenderedNode[] = [];
+  const cluster: CitationSource[] = [];
+  const seenInCluster = new Set<string>();
   let offset = 0;
+
+  function flushCluster(): void {
+    if (cluster.length === 0) return;
+    if (cluster.length >= 4) {
+      children.push(
+        h(CitationGroup, {
+          sources: [...cluster],
+          testIdPrefix: "citation-badge",
+          onSelect: (source: CitationSource) => emit("selectCitation", source),
+        }),
+      );
+    } else {
+      for (const source of cluster) {
+        children.push(
+          h(CitationReference, {
+            source,
+            testId: `citation-badge-${source.n}`,
+            onSelect: () => emit("selectCitation", source),
+          }),
+        );
+      }
+    }
+    cluster.length = 0;
+    seenInCluster.clear();
+  }
+
   for (const match of text.matchAll(/\[([^\[\]]+)\]|<\s*(ev_[0-9a-f]{8})\s*>/gi)) {
     const rawTokens = match[1] ?? match[2] ?? "";
     const tokens = rawTokens
@@ -133,14 +162,49 @@ function textWithCitations(text: string) {
     if (/^[ \t]*[。，；：！？、]/.test(afterPeek)) {
       before = before.replace(/[ \t]+$/, "");
     }
-    children.push(before, ...Array.from(new Set(tokens), citation));
+
+    let pendingSpace = "";
+    if (cluster.length > 0) {
+      if (/^[ \t]*$/.test(before)) {
+        pendingSpace = before;
+      } else {
+        flushCluster();
+        if (before) children.push(before);
+      }
+    } else if (before) {
+      children.push(before);
+    }
+
+    const seenNonResolvedInMatch = new Set<string>();
+    for (const token of tokens) {
+      const source = sourcesById.value.get(token);
+      if (source) {
+        pendingSpace = "";
+        if (!seenInCluster.has(source.evidenceId)) {
+          seenInCluster.add(source.evidenceId);
+          cluster.push(source);
+        }
+      } else {
+        flushCluster();
+        if (pendingSpace) {
+          children.push(pendingSpace);
+          pendingSpace = "";
+        }
+        if (!seenNonResolvedInMatch.has(token)) {
+          seenNonResolvedInMatch.add(token);
+          children.push(citation(token));
+        }
+      }
+    }
     offset = afterStart;
   }
+
+  flushCluster();
   let tail = text.slice(offset);
   if (offset > 0) {
     tail = tail.replace(CJK_PUNCT_LEADING_SPACE_RE, "");
   }
-  children.push(tail);
+  if (tail) children.push(tail);
   return children;
 }
 
@@ -171,6 +235,7 @@ function splitLinkParts(children: RenderedNode[]): LinkPart[] {
       child.type === "a" ||
       child.type === "button" ||
       child.type === CitationReference ||
+      child.type === CitationGroup ||
       child.props?.["data-missing-citation"] ||
       child.props?.["data-pending-citation"]
     ) {
@@ -356,7 +421,7 @@ function isNumericTableCell(rawText: string): "numeric" | "placeholder" | "text"
 function extractCleanCellText(cell: HTMLElement): string {
   const clone = cell.cloneNode(true) as HTMLElement;
   for (const el of clone.querySelectorAll(
-    'button, sup, [data-testid^="citation-badge-"], [data-missing-citation], [data-pending-citation]',
+    'button, sup, [data-citation-group], [data-testid^="citation-badge-"], [data-missing-citation], [data-pending-citation]',
   )) {
     el.remove();
   }

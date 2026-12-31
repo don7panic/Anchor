@@ -170,22 +170,44 @@ interface GroupedToolStep {
   seq: number;
 }
 
+const evidenceMetricLabelById = computed(() => {
+  const labels = new Map<string, string>();
+  for (const event of progress.value.evidence) {
+    if (event.type !== "evidence.recorded") continue;
+    const payload = event.rawPayload;
+    if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+      const metricLabel = (payload as Record<string, unknown>).metricLabel;
+      if (typeof metricLabel === "string" && metricLabel.trim()) {
+        labels.set(event.evidenceId, metricLabel.trim());
+      }
+    }
+  }
+  return labels;
+});
+
 const groupedToolItems = computed<GroupedToolStep[]>(() => {
   if (props.trace) {
-    return visibleToolItems.value.map((item) => ({
-      key: String(item.callId ?? item.seq),
-      label: toolDisplayLabel(item.toolName),
-      toolName: item.toolName,
-      status: item.status,
-      hasCallId: item.callId !== undefined,
-      count: 1,
-      evidenceIds: item.evidenceId ? [item.evidenceId] : [],
-      latestEvidenceId: item.evidenceId,
-      source: item.source,
-      durationMs: item.durationMs,
-      callId: item.callId,
-      seq: item.seq,
-    }));
+    return visibleToolItems.value.map((item) => {
+      const baseLabel = toolDisplayLabel(item.toolName);
+      const metricLabel =
+        item.toolName === "quant_calc" && item.evidenceId
+          ? evidenceMetricLabelById.value.get(item.evidenceId)
+          : undefined;
+      return {
+        key: String(item.callId ?? item.seq),
+        label: metricLabel ? `${baseLabel} · ${metricLabel}` : baseLabel,
+        toolName: item.toolName,
+        status: item.status,
+        hasCallId: item.callId !== undefined,
+        count: 1,
+        evidenceIds: item.evidenceId ? [item.evidenceId] : [],
+        latestEvidenceId: item.evidenceId,
+        source: item.source,
+        durationMs: item.durationMs,
+        callId: item.callId,
+        seq: item.seq,
+      };
+    });
   }
 
   const groups: GroupedToolStep[] = [];

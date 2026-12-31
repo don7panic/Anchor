@@ -51,6 +51,7 @@ import {
 } from "@/utils/export-report";
 import { formatFixed, formatPercent } from "@/utils/format";
 import { modelConfigLabel } from "@/utils/model-label";
+import { buildPortfolioCheckupPrompt } from "@/utils/portfolio-checkup";
 import {
   buildSuggestedFollowups,
   extractMarkdownHeadings,
@@ -76,6 +77,7 @@ import type {
   UpdateDatasourcesRequest,
 } from "@anchor/shared";
 import {
+  Activity,
   Anchor,
   ArrowRightLeft,
   Check,
@@ -108,6 +110,7 @@ interface QuickExample {
   ticker: string;
   skillId: string;
   prompt: string;
+  plainLanguage?: boolean;
 }
 
 const QUICK_EXAMPLES: readonly QuickExample[] = [
@@ -128,20 +131,24 @@ const QUICK_EXAMPLES: readonly QuickExample[] = [
     prompt: "生成 NVDA 公司速览，梳理核心增长驱动力、当前估值倍数与主要下行风险。",
   },
   {
-    category: "组合优化",
-    title: "SPY / QQQ / TLT 组合风险与权重优化",
-    subtitle: "相关性矩阵 · 回撤拆解 · 风险平价",
-    ticker: "SPY",
-    skillId: "portfolio-review",
-    prompt: "对比分析 SPY、QQQ 与 TLT 组合的波动率、最大回撤、相关性矩阵及风险平价优化权重。",
+    category: "新手入门",
+    title: "投入 3 万元买英伟达，最坏可能亏多少？",
+    subtitle: "大白话解读 · 历史最大回撤 · 风险底线",
+    ticker: "NVDA",
+    skillId: "risk-assessment",
+    plainLanguage: true,
+    prompt:
+      "如果我现在投入 3 万元人民币买入英伟达 (NVDA)，请结合历史波动与最大回撤帮我算算最坏情况下大概会亏多少钱，有哪些必须警惕的风险？请用通俗大白话讲清楚。",
   },
   {
-    category: "宏观脉搏",
-    title: "跨资产宏观利率与市场脉搏",
-    subtitle: "美债收益率 · 信用利差 · 跨资产联动",
-    ticker: "",
-    skillId: "macro-outlook",
-    prompt: "评估当前美债收益率、信用利差、大宗商品与美股指数的跨资产宏观联动与市场背景。",
+    category: "新手入门",
+    title: "贵州茅台现在贵不贵？普通人值不值得买？",
+    subtitle: "大白话解读 · 估值高低 · 买卖参考",
+    ticker: "600519.SS",
+    skillId: "company-snapshot",
+    plainLanguage: true,
+    prompt:
+      "请用通俗大白话帮我分析贵州茅台 (600519.SS)：现在这个价格算贵还是便宜？公司赚钱能力稳不稳？普通投资者现在值不值得考虑？",
   },
   {
     category: "港股速览",
@@ -220,7 +227,7 @@ watch(
 const mobileSidebarOpen = ref(false);
 const mobileTocOpen = ref(false);
 const sidebarCollapsed = ref(false);
-const { theme } = useAppearance();
+const { isDark } = useAppearance();
 const settingsViewOpen = ref(false);
 const settingsTab = ref<SettingsTab>("acp");
 const isSettingsPage = computed(() => (route ? route.name === "settings" : settingsViewOpen.value));
@@ -252,6 +259,7 @@ const conversationScrollRef = ref<HTMLElement | null>(null);
 
 const researchPrompt = ref("");
 const researchTicker = ref("");
+const researchPlainLanguage = ref(false);
 const selectedAgentId = ref("codex");
 const previewAgentId = ref("codex");
 watch(selectedAgentId, (next) => {
@@ -1033,14 +1041,27 @@ const activeTocId = ref<string | null>(null);
 let tocScrollRaf = 0;
 
 function resolveTocElement(container: HTMLElement, item: TocItem): HTMLElement | null {
+  const latestId = latestCompletedTurn.value?.id;
+  const scope =
+    (latestId ? container.querySelector<HTMLElement>(`[data-turn-id="${latestId}"]`) : null) ??
+    container;
   if (item.selector) {
-    return container.querySelector<HTMLElement>(item.selector);
+    return (
+      scope.querySelector<HTMLElement>(item.selector) ??
+      (scope !== container ? container.querySelector<HTMLElement>(item.selector) : null)
+    );
   }
-  const headings = Array.from(
-    container.querySelectorAll<HTMLElement>("article h1, article h2, article h3"),
-  );
-  const needle = item.label.slice(0, 10).trim();
-  return headings.find((el) => (el.textContent ?? "").includes(needle)) ?? null;
+  const findHeading = (root: HTMLElement): HTMLElement | null => {
+    const headings = Array.from(
+      root.querySelectorAll<HTMLElement>("article h1, article h2, article h3"),
+    );
+    const exact = item.label.trim();
+    const exactMatch = headings.find((el) => (el.textContent ?? "").trim() === exact);
+    if (exactMatch) return exactMatch;
+    const needle = exact.slice(0, 10).trim();
+    return headings.find((el) => (el.textContent ?? "").includes(needle)) ?? null;
+  };
+  return findHeading(scope) ?? (scope !== container ? findHeading(container) : null);
 }
 
 function updateActiveTocFromScroll(): void {
@@ -1050,7 +1071,15 @@ function updateActiveTocFromScroll(): void {
     activeTocId.value = null;
     return;
   }
-  const threshold = container.getBoundingClientRect().top + 140;
+  if (
+    container.scrollHeight > container.clientHeight &&
+    container.scrollTop + container.clientHeight >= container.scrollHeight - 24
+  ) {
+    activeTocId.value = items[items.length - 1]?.id ?? null;
+    return;
+  }
+  const offset = Math.max(140, Math.min(260, Math.round(container.clientHeight * 0.28)));
+  const threshold = container.getBoundingClientRect().top + offset;
   let current: string | null = items[0]?.id ?? null;
   for (const item of items) {
     const el = resolveTocElement(container, item);
@@ -1369,7 +1398,7 @@ async function initializeWorkbench(): Promise<void> {
   if (listError || bridge.activeSession.value || intent !== navigationIntent) return;
   const routeSessionId =
     route?.name === "session" && typeof route.params.id === "string" ? route.params.id : null;
-  const targetId = routeSessionId ?? (route?.name === "settings" ? null : readPersistedSessionId());
+  const targetId = routeSessionId ?? (route ? null : readPersistedSessionId());
   if (targetId && bridge.sessions.value.some((item) => item.id === targetId)) {
     await bridge.loadSession(targetId).catch(() => null);
   }
@@ -1406,6 +1435,7 @@ function goHome(syncRoute = true): void {
   mobileTocOpen.value = false;
   researchPrompt.value = "";
   researchTicker.value = "";
+  researchPlainLanguage.value = false;
   selectedSkillId.value = null;
   selectedMode.value = "auto";
   followupPrompt.value = "";
@@ -1503,9 +1533,37 @@ async function selectSession(id: string, syncRoute = true): Promise<void> {
 function applyQuickExample(example: QuickExample): void {
   researchPrompt.value = example.prompt;
   researchTicker.value = example.ticker;
+  researchPlainLanguage.value = example.plainLanguage === true;
   selectedSkillId.value = example.skillId;
   formError.value = null;
   homeComposerRef.value?.focus();
+}
+
+const checkupDisabledReason = computed(() => {
+  if (submittingSession.value) return "正在发起研究，请稍候...";
+  if (availableAgentCount.value === 0) return "请先在设置中配置可用 AI 引擎";
+  if (!selectionReady.value) return "正在准备本地 AI 引擎...";
+  return "";
+});
+
+async function handlePortfolioCheckup(): Promise<void> {
+  const portfolio = bridge.portfolio.value;
+  if (
+    !portfolio?.positions.length ||
+    !selectionReady.value ||
+    submittingSession.value ||
+    availableAgentCount.value === 0
+  ) {
+    return;
+  }
+  const prompt = buildPortfolioCheckupPrompt(portfolio);
+  if (!prompt) return;
+  await handleCreateSession({
+    prompt,
+    mode: "auto",
+    agentId: selectedAgentId.value,
+    skillId: "portfolio-review",
+  });
 }
 
 async function handleCreateSession(payload: ChatComposerSubmitPayload): Promise<void> {
@@ -1538,6 +1596,7 @@ async function handleCreateSession(payload: ChatComposerSubmitPayload): Promise<
     }
     researchPrompt.value = "";
     researchTicker.value = "";
+    researchPlainLanguage.value = false;
     followupPrompt.value = "";
     followupSkillId.value = null;
     followupMode.value = "auto";
@@ -2130,7 +2189,7 @@ onUnmounted(() => {
 
           <!-- Market Pulse / Portfolio Strip -->
           <div class="space-y-1.5">
-            <div class="flex items-center justify-between text-[11px] text-muted-foreground">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
               <div class="flex items-center gap-1.5">
                 <span class="font-medium">
                   {{ bridge.portfolio.value?.positions.length ? "我的持仓" : watchlist.items.value.length ? "自选脉搏" : "热门标的" }}
@@ -2149,13 +2208,27 @@ onUnmounted(() => {
                   当日涨跌
                 </span>
               </div>
-              <button
-                type="button"
-                class="text-primary/90 transition-colors hover:text-primary hover:underline"
-                @click="openSettingsTab('mcp')"
-              >
-                {{ bridge.portfolio.value?.connected ? "管理数据源 →" : "连接 Longbridge 同步个人持仓 →" }}
-              </button>
+              <div class="flex items-center gap-2.5">
+                <button
+                  v-if="bridge.portfolio.value?.positions.length"
+                  type="button"
+                  data-testid="home-portfolio-checkup-btn"
+                  :disabled="!selectionReady || submittingSession || availableAgentCount === 0"
+                  :title="checkupDisabledReason || '携带当前全部持仓发起一键组合体检'"
+                  class="inline-flex items-center gap-1 rounded-full border border-primary/30 bg-primary/10 px-2.5 py-0.5 text-[11px] font-medium text-primary transition-colors hover:border-primary/50 hover:bg-primary/15 disabled:cursor-not-allowed disabled:opacity-50"
+                  @click="handlePortfolioCheckup"
+                >
+                  <Activity class="h-3 w-3 shrink-0" />
+                  <span>一键组合体检</span>
+                </button>
+                <button
+                  type="button"
+                  class="text-primary/90 transition-colors hover:text-primary hover:underline"
+                  @click="openSettingsTab('mcp')"
+                >
+                  {{ bridge.portfolio.value?.connected ? "管理数据源 →" : "连接 Longbridge 同步个人持仓 →" }}
+                </button>
+              </div>
             </div>
             <div
               data-testid="home-market-pulse"
@@ -2290,6 +2363,7 @@ onUnmounted(() => {
             v-model:agent-id="selectedAgentId"
             v-model:preview-agent-id="previewAgentId"
             v-model:ticker="researchTicker"
+            v-model:plain-language="researchPlainLanguage"
             :skills="bridge.skills.value"
             :agent-options="agentOptions"
             :config-label="hasActiveCatalog ? modelConfigLabel(catalog, modelId, effortId) : undefined"
@@ -2647,7 +2721,7 @@ onUnmounted(() => {
               v-for="(turn, idx) in displayTurns"
               :key="turn.id"
               :turn="turn"
-              :catalog="catalog"
+              :catalog="turn.agentId === 'agy' ? agentModels.agy.catalog : turn.agentId === 'codex' ? agentModels.codex.catalog : catalog"
               :stream="turnStreamFor(turn.id)"
               :events="bridge.events.value"
               :session-turns="displayTurns"
@@ -2841,5 +2915,5 @@ onUnmounted(() => {
     />
   </div>
 
-  <Toaster :theme="theme" position="top-right" />
+  <Toaster :theme="isDark ? 'dark' : 'light'" position="top-right" />
 </template>
