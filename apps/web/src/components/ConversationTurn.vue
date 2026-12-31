@@ -1,9 +1,8 @@
 <script setup lang="ts">
 import ClarificationCard from "@/components/ClarificationCard.vue";
 import DeepResearchProgress from "@/components/DeepResearchProgress.vue";
-import ReportReader from "@/components/ReportReader.vue";
+import ReportReader, { type ReportViewTab } from "@/components/ReportReader.vue";
 import ResearchMarkdown from "@/components/ResearchMarkdown.vue";
-import Badge from "@/components/ui/Badge.vue";
 import Button from "@/components/ui/Button.vue";
 import {
   type SpecialistActivityState,
@@ -26,16 +25,8 @@ import {
   type WorkbenchEvent,
   citationsOf,
 } from "@anchor/shared";
-import {
-  AlertTriangle,
-  ChevronDown,
-  ListChecks,
-  Play,
-  Sparkles,
-  Terminal,
-  Zap,
-} from "lucide-vue-next";
-import { computed, ref } from "vue";
+import { AlertTriangle, ChevronDown, ListChecks, Play, Terminal, Zap } from "lucide-vue-next";
+import { computed, ref, watch } from "vue";
 
 interface Props {
   turn: SessionTurn;
@@ -50,6 +41,7 @@ interface Props {
   isSessionRunning?: boolean;
   clarificationSubmitting?: boolean;
   clarificationError?: string | null;
+  forcePrintExpanded?: boolean;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -62,6 +54,7 @@ const props = withDefaults(defineProps<Props>(), {
   isSessionRunning: false,
   clarificationSubmitting: false,
   clarificationError: null,
+  forcePrintExpanded: false,
 });
 
 const emit = defineEmits<{
@@ -71,7 +64,20 @@ const emit = defineEmits<{
   openProcess: [turnId: string];
   executePlan: [turn: SessionTurn];
   submitClarification: [payload: { turnId: string; answer: ClarificationAnswerRequest }];
+  reportTabChange: [payload: { turnId: string; tab: ReportViewTab }];
 }>();
+
+const mountedWithoutReport = props.turn.report === null;
+const completedLive = ref(false);
+
+watch(
+  () => props.turn.report,
+  (next, prev) => {
+    if (mountedWithoutReport && !prev && next) {
+      completedLive.value = true;
+    }
+  },
+);
 
 const progress = computed(() => turnProgress(props.turn, props.events, props.sessionTurns));
 const turnEvidenceCount = computed(() => progress.value.newEvidence.length);
@@ -130,7 +136,9 @@ const finalizingOverview = computed(() => isFinalizingOverview(props.stream?.raw
 
 const showLiveStream = computed(
   () =>
-    !props.turn.report && props.turn.status === "RUNNING" && liveStreamingMarkdown.value.length > 0,
+    !props.turn.report &&
+    (props.turn.status === "RUNNING" || props.turn.status === "COMPLETED") &&
+    liveStreamingMarkdown.value.length > 0,
 );
 
 const showPartialStream = computed(() => {
@@ -189,7 +197,7 @@ function handleSpecialistViewEvidence(
     :data-testid="`conversation-turn-${turn.turnIndex}`"
     :data-turn-id="turn.id"
     :data-turn-status="turn.status"
-    class="space-y-4"
+    class="space-y-3"
   >
     <div
       v-if="isCollapsedFailedHistory && !failedHistoryExpanded"
@@ -219,64 +227,65 @@ function handleSpecialistViewEvidence(
     </div>
 
     <template v-else>
-    <div
-      :data-testid="`turn-user-bubble-${turn.turnIndex}`"
-      class="space-y-1.5 pb-1"
-    >
-      <p
-        :class="
-          turn.turnIndex === 1
-            ? 'editorial-heading text-xl font-medium leading-snug tracking-tight text-foreground sm:text-2xl'
-            : 'text-sm font-medium leading-snug text-foreground/90'
-        "
-      >
-        {{ safePrompt }}
-      </p>
-
-      <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground/80">
-        <span
-          data-testid="turn-mode-badge"
-          class="inline-flex items-center gap-1"
+    <div class="space-y-3">
+      <div :data-testid="`turn-user-bubble-${turn.turnIndex}`">
+        <p
+          :class="
+            turn.turnIndex === 1
+              ? 'editorial-heading text-xl font-medium leading-snug tracking-tight text-foreground sm:text-2xl'
+              : 'text-sm font-medium leading-snug text-foreground/90'
+          "
         >
-          <ListChecks v-if="turn.mode === 'plan'" class="h-3 w-3 text-amber-600" />
-          <Zap v-else class="h-3 w-3 text-primary/70" />
-          <span>{{ turn.mode === "plan" ? "计划模式" : "自动分析" }}</span>
-        </span>
-
-        <span
-          v-if="isPlainLanguage"
-          data-testid="turn-plain-language-badge"
-          class="inline-flex items-center rounded-full border border-primary/25 bg-primary/[0.08] px-1.5 py-0 text-[10px] font-medium text-primary"
-        >
-          大白话
-        </span>
-
-        <span
-          v-if="turn.skillId"
-          data-testid="turn-skill-chip"
-          class="inline-flex items-center gap-0.5 font-mono text-[11px] text-muted-foreground"
-        >
-          <span>·</span>
-          <span>/{{ sanitizeDisplayText(turn.skillId) }}</span>
-        </span>
-
-        <span
-          v-if="turn.agentId === 'codex'"
-          data-testid="turn-actual-config"
-          class="hidden text-[11px] text-muted-foreground/70 sm:inline"
-        >
-          · {{ modelConfigLabel(catalog, turn.actualConfig?.modelId, turn.actualConfig?.effortId) }}
-        </span>
+          {{ safePrompt }}
+        </p>
       </div>
-    </div>
 
-    <DeepResearchProgress
-      :turn="turn"
-      :events="events"
-      :session-turns="sessionTurns"
-      :stream="stream"
-      @select-evidence="handleSpecialistViewEvidence"
-    />
+      <DeepResearchProgress
+        :turn="turn"
+        :events="events"
+        :session-turns="sessionTurns"
+        :stream="stream"
+        @select-evidence="handleSpecialistViewEvidence"
+      >
+        <template #meta>
+          <div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] font-normal text-muted-foreground/75">
+            <span
+              data-testid="turn-mode-badge"
+              class="inline-flex items-center gap-1"
+            >
+              <ListChecks v-if="turn.mode === 'plan'" class="h-3 w-3 text-amber-600/75" />
+              <Zap v-else class="h-3 w-3 text-muted-foreground/70" />
+              <span>{{ turn.mode === "plan" ? "计划模式" : "自动分析" }}</span>
+            </span>
+
+            <span
+              v-if="isPlainLanguage"
+              data-testid="turn-plain-language-badge"
+              class="inline-flex items-center rounded bg-muted/70 px-1.5 py-0 text-[10px] font-normal text-muted-foreground"
+            >
+              大白话
+            </span>
+
+            <span
+              v-if="turn.skillId"
+              data-testid="turn-skill-chip"
+              class="inline-flex items-center gap-0.5 font-mono text-[11px] text-muted-foreground/70"
+            >
+              <span>·</span>
+              <span>/{{ sanitizeDisplayText(turn.skillId) }}</span>
+            </span>
+
+            <span
+              v-if="turn.agentId === 'codex'"
+              data-testid="turn-actual-config"
+              class="hidden text-[11px] text-muted-foreground/65 sm:inline"
+            >
+              · {{ modelConfigLabel(catalog, turn.actualConfig?.modelId, turn.actualConfig?.effortId) }}
+            </span>
+          </div>
+        </template>
+      </DeepResearchProgress>
+    </div>
 
     <ClarificationCard
       v-if="activeClarification"
@@ -309,9 +318,13 @@ function handleSpecialistViewEvidence(
         :agent-id="turn.agentId"
         :process-evidence-count="turnEvidenceCount"
         :denied-count="stream?.deniedTools.length ?? 0"
+        :default-tab="completedLive ? 'report' : 'overview'"
+        :just-completed-live="completedLive"
+        :force-print-expanded="forcePrintExpanded"
         @select-citation="emit('selectCitation', $event)"
         @select-unused-evidence="emit('selectUnusedEvidence', $event)"
         @open-process="emit('openProcess', turn.id)"
+        @tab-change="emit('reportTabChange', { turnId: turn.id, tab: $event })"
       />
     </div>
 
