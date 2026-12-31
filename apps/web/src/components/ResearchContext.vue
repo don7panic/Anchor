@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { MarketGroup } from "@/utils/adapters/research-report";
+import { formatNumber, formatPercent } from "@/utils/format";
 import type { CitationSource } from "@anchor/shared";
 import { Briefcase, ListTree, PanelRightClose, PanelRightOpen, Pin, PinOff } from "lucide-vue-next";
 import { computed, ref } from "vue";
@@ -30,6 +31,7 @@ defineProps<{
   sources?: readonly CitationSource[] | undefined;
   position?: PositionHighlight | null | undefined;
   inline?: boolean | undefined;
+  sheet?: boolean | undefined;
 }>();
 
 const emit = defineEmits<{
@@ -111,14 +113,14 @@ function handleJump(item: TocItem): void {
             </span>
           </div>
           <div class="mt-1.5 flex items-baseline justify-between font-mono text-[11px] tabular-nums">
-            <span class="font-semibold text-foreground">{{ position.quantity }} 股</span>
+            <span class="font-semibold text-foreground">{{ formatNumber(position.quantity, 4) }} 股</span>
             <span
               v-if="position.pnlPct !== null"
               title="持仓累计盈亏率"
               class="font-semibold"
               :class="position.pnlPct > 0 ? 'text-bull' : position.pnlPct < 0 ? 'text-bear' : 'text-muted-foreground'"
             >
-              持仓盈亏 {{ position.pnlPct > 0 ? "+" : "" }}{{ position.pnlPct.toFixed(2) }}%
+              持仓盈亏 {{ formatPercent(position.pnlPct) }}
             </span>
           </div>
         </section>
@@ -148,9 +150,65 @@ function handleJump(item: TocItem): void {
     </template>
   </aside>
 
+  <!-- Mobile (< 768px) Bottom Sheet content -->
+  <div
+    v-else-if="sheet && ((toc && toc.length > 0) || position)"
+    data-testid="research-context-sheet"
+    class="space-y-3"
+  >
+    <section
+      v-if="position"
+      data-testid="sheet-position-card"
+      class="rounded-lg border border-primary/20 bg-primary/[0.04] p-2.5 text-xs"
+    >
+      <div class="flex items-center justify-between">
+        <span class="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-primary">
+          <Briefcase class="h-3 w-3" />
+          我的持仓
+        </span>
+        <span v-if="position.weightPct !== null" class="font-mono text-[10px] text-muted-foreground tabular-nums">
+          {{ position.weightPct.toFixed(1) }}%
+        </span>
+      </div>
+      <div class="mt-1.5 flex items-baseline justify-between font-mono text-[11px] tabular-nums">
+        <span class="font-semibold text-foreground">{{ formatNumber(position.quantity, 4) }} 股</span>
+        <span
+          v-if="position.pnlPct !== null"
+          title="持仓累计盈亏率"
+          class="font-semibold"
+          :class="position.pnlPct > 0 ? 'text-bull' : position.pnlPct < 0 ? 'text-bear' : 'text-muted-foreground'"
+        >
+          持仓盈亏 {{ formatPercent(position.pnlPct) }}
+        </span>
+      </div>
+    </section>
+
+    <nav v-if="toc && toc.length > 0" data-testid="report-toc-mobile" aria-label="研报目录大纲">
+      <ul class="space-y-0.5 text-xs">
+        <li v-for="(item, idx) in toc" :key="item.id">
+          <button
+            type="button"
+            :data-testid="'mobile-toc-item-' + item.id"
+            :title="item.label"
+            class="block w-full rounded-md px-2.5 py-2 text-left leading-snug transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            :class="[
+              item.level >= 3 ? 'pl-5 text-[11px]' : '',
+              (activeTocId ? item.id === activeTocId : idx === 0)
+                ? 'bg-primary/10 font-semibold text-primary'
+                : 'font-medium text-muted-foreground hover:bg-muted/80 hover:text-foreground',
+            ]"
+            @click="emit('jump', item)"
+          >
+            <span class="line-clamp-2">{{ item.label }}</span>
+          </button>
+        </li>
+      </ul>
+    </nav>
+  </div>
+
   <!-- Medium-screen (md..lg) floating tick-bar rail -->
   <aside
-    v-else-if="!inline && ((toc && toc.length > 0) || position)"
+    v-else-if="!inline && !sheet && ((toc && toc.length > 0) || position)"
     data-testid="research-context"
     class="fixed right-3 top-1/2 z-40 hidden -translate-y-1/2 md:flex md:items-center md:gap-2 xl:hidden print:hidden"
     @mouseleave="hovered = false"
@@ -197,14 +255,14 @@ function handleJump(item: TocItem): void {
             </span>
           </div>
           <div class="mt-1.5 flex items-baseline justify-between font-mono text-[11px] tabular-nums">
-            <span class="font-semibold text-foreground">{{ position.quantity }} 股</span>
+            <span class="font-semibold text-foreground">{{ formatNumber(position.quantity, 4) }} 股</span>
             <span
               v-if="position.pnlPct !== null"
               title="持仓累计盈亏率"
               class="font-semibold"
               :class="position.pnlPct > 0 ? 'text-bull' : position.pnlPct < 0 ? 'text-bear' : 'text-muted-foreground'"
             >
-              持仓盈亏 {{ position.pnlPct > 0 ? "+" : "" }}{{ position.pnlPct.toFixed(2) }}%
+              持仓盈亏 {{ formatPercent(position.pnlPct) }}
             </span>
           </div>
         </section>

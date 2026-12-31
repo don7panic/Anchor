@@ -66,7 +66,7 @@ const hiddenCount = computed(() => Math.max(0, props.items.length - visibleItems
         <li
           v-for="item in visibleItems"
           :key="item.symbol"
-          class="group relative flex items-center rounded-xl transition-colors hover:bg-accent/45"
+          class="group relative flex items-center overflow-hidden rounded-xl transition-colors hover:bg-accent/45"
         >
           <button
             type="button"
@@ -100,7 +100,9 @@ const hiddenCount = computed(() => Math.max(0, props.items.length - visibleItems
             </span>
           </button>
 
-          <div class="flex max-w-0 shrink-0 items-center gap-0.5 overflow-hidden opacity-0 transition-all duration-150 group-hover:max-w-[56px] group-hover:pr-1 group-hover:opacity-100 group-focus-within:max-w-[56px] group-focus-within:pr-1 group-focus-within:opacity-100">
+          <div
+            class="pointer-events-none absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-xl bg-gradient-to-l from-accent via-accent/95 to-transparent pl-7 pr-1.5 opacity-0 transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
+          >
             <Button
               size="icon"
               variant="ghost"

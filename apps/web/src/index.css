@@ -173,8 +173,8 @@ html[data-theme-changing] *::after {
     mask-image: linear-gradient(to bottom, #000 calc(100% - 28px), transparent 100%);
   }
   .fade-mask-right {
-    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
-    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent 100%);
   }
   .mercury-surface {
     @apply rounded-2xl border border-border/75 bg-card;

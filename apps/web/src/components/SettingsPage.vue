@@ -258,7 +258,7 @@ watch(filteredNavItems, (items) => {
           />
         </div>
 
-        <nav aria-label="设置分组" class="flex gap-1 overflow-x-auto sm:flex-col">
+        <nav aria-label="设置分组" class="no-scrollbar flex gap-1 overflow-x-auto sm:flex-col">
           <button
             v-for="item in filteredNavItems"
             :key="item.id"

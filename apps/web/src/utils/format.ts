@@ -56,9 +56,20 @@ export function formatCompact(value: number | null | undefined, unit = ""): stri
           : ([1, ""] as const);
   return formatNumber(value / scale[0]) + scale[1] + (unit ? ` ${unit}` : "");
 }
+export function formatFixed(value: number | null | undefined, digits = 2): string {
+  if (!isFiniteNumber(value)) return MISSING;
+  const raw = new Intl.NumberFormat("zh-CN", {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  }).format(value);
+  const zero = digits > 0 ? `0.${"0".repeat(digits)}` : "0";
+  return raw === `-${zero}` ? zero : raw;
+}
 export function formatPercent(value: number | null | undefined, signed = true): string {
   if (!isFiniteNumber(value)) return MISSING;
-  return `${(signed && value > 0 ? "+" : "") + formatNumber(value)}%`;
+  if (!signed) return `${formatNumber(value)}%`;
+  const formatted = formatFixed(value, 2);
+  return `${value > 0 && formatted !== "0.00" ? "+" : ""}${formatted}%`;
 }
 export function formatMultiple(value: number | null | undefined): string {
   return isFiniteNumber(value) ? `${formatNumber(value)}×` : MISSING;
