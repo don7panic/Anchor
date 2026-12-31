@@ -196,6 +196,7 @@ describe("Wave 3 UX polish & de-engineering", () => {
     mountedWrappers.push(wrapper);
 
     expect(wrapper.find('[data-testid="copy-markdown-btn"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="export-menu-btn"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="export-html-btn"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="export-markdown-btn"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="export-pdf-btn"]').exists()).toBe(false);

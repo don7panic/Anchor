@@ -486,6 +486,7 @@ test.describe("Anchor Workbench E2E", () => {
       await expect(badge1).toBeFocused();
 
       // Export offline HTML and verify body, frozen source appendix, and zero loopback links
+      await page.getByTestId("export-menu-btn").click();
       const [download] = await Promise.all([
         page.waitForEvent("download"),
         page.getByTestId("export-html-btn").click(),
@@ -536,7 +537,7 @@ test.describe("Anchor Workbench E2E", () => {
         await page.keyboard.press("Escape");
         for (const control of [
           page.getByTestId("citation-audit-badge"),
-          page.getByTestId("export-markdown-btn"),
+          page.getByTestId("export-menu-btn"),
           page.getByTestId("open-process-drawer-btn"),
           page.getByTestId("session-list").locator('[data-testid^="session-item-"]').first(),
           page.getByTestId("report-body").locator("p").first(),
@@ -644,7 +645,10 @@ test.describe("Anchor Workbench E2E", () => {
       await page.goto(bridge.baseUrl);
       await page.getByTestId("research-prompt-input").fill("AAPL 历史走势");
       await page.getByTestId("start-research-btn").click();
-      const chart = page.getByTestId("conversation-turn-1").getByTestId("price-chart");
+      const turn1 = page.getByTestId("conversation-turn-1");
+      await expect(turn1.getByTestId("report-tab-full")).toHaveAttribute("aria-selected", "true");
+      await turn1.getByTestId("report-tab-overview").click();
+      const chart = turn1.getByTestId("price-chart");
       await expect(chart).toBeVisible();
       await expect(page.getByTestId("turn-process-body")).toHaveCount(0);
       await chart.getByTestId("price-period-1Y").click();
@@ -754,6 +758,17 @@ test.describe("Anchor Workbench E2E", () => {
       await page.getByTestId("research-prompt-input").fill("分析 AAPL 估值及投资风险");
       await page.getByTestId("research-ticker-input").fill("AAPL");
       await page.getByTestId("start-research-btn").click();
+      await expect(page.getByTestId("report-tab-full")).toHaveAttribute("aria-selected", "true");
+      await expect(page.getByTestId("report-body")).toContainText("AAPL 综合研报");
+      await expect(page.getByTestId("overview-ready-banner")).toBeVisible();
+      await expect(page.getByTestId("overview-ready-dot")).toBeVisible();
+      await page.getByTestId("overview-ready-cta").click();
+      await expect(page.getByTestId("report-tab-overview")).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      await expect(page.getByTestId("overview-ready-banner")).toHaveCount(0);
+      await expect(page.getByTestId("overview-ready-dot")).toHaveCount(0);
       await expect(page.getByTestId("verdict-rating")).toHaveText("持有");
       await expect(page.getByTestId("verdict-confidence")).toHaveText("72%");
       await expect(page.getByTestId("ticker-header")).toContainText("Apple Inc.");
@@ -872,6 +887,7 @@ test.describe("Anchor Workbench E2E", () => {
       await expect(page.getByTestId("citation-drawer")).toBeVisible();
       await page.keyboard.press("Escape");
       await fundamental.getByRole("button", { name: "打开完整研报" }).click();
+      await expect(page.getByTestId("report-tab-full")).toHaveAttribute("aria-selected", "true");
       await expect(page.getByTestId("report-body")).toContainText("AAPL 综合研报");
       const sources = page.getByTestId("cited-sources-section");
       await sources.getByTestId("sources-section-toggle").click();
@@ -885,8 +901,13 @@ test.describe("Anchor Workbench E2E", () => {
       await sources.scrollIntoViewIfNeeded();
       await page.screenshot({ path: "/tmp/anchor-ar06-screenshots/sources-390.png" });
       await page.reload();
+      await expect(page.getByTestId("report-tab-overview")).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
       await expect(page.getByTestId("verdict-rating")).toHaveText("持有");
       await expect(page.getByTestId("report-body")).toHaveCount(0);
+      await expect(page.getByTestId("overview-ready-banner")).toHaveCount(0);
       await expect(risk.getByTestId("historical-risk")).toContainText("历史最大回撤");
       await expect(risk.getByTestId("risk-unconfirmed-input").locator("..")).toContainText("-15%");
       await expect(risk.getByTestId("risk-unconfirmed-input").locator("..")).not.toContainText(
@@ -987,6 +1008,12 @@ test.describe("Anchor Workbench E2E", () => {
         .getByTestId("research-prompt-input")
         .fill("分析跨市场组合 AAPL 0700.HK 与 MSFT 财务情况");
       await page.getByTestId("start-research-btn").click();
+      await expect(page.getByTestId("report-tab-full")).toHaveAttribute("aria-selected", "true");
+      await page.getByTestId("report-tab-overview").click();
+      await expect(page.getByTestId("report-tab-overview")).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
       const ticker = page.getByTestId("ticker-header");
       const chart = ticker.getByTestId("price-chart");
       const historic = ticker.getByTestId("frozen-market-history");
@@ -1488,6 +1515,7 @@ test.describe("Anchor Workbench E2E", () => {
       await expect(page.getByTestId("report-reader")).toBeVisible();
       await expect(page.getByTestId("report-body")).toContainText("Security Checked Report");
 
+      await page.getByTestId("export-menu-btn").click();
       const [download] = await Promise.all([
         page.waitForEvent("download"),
         page.getByTestId("export-html-btn").click(),
@@ -1725,7 +1753,7 @@ test.describe("Anchor Workbench E2E", () => {
       await expect(turn3).toBeVisible();
       await expect(turn3).toHaveAttribute("data-turn-status", "COMPLETED");
       await expect(turn3.getByTestId("turn-skill-chip")).toContainText("/dcf-valuation");
-      await turn3.getByTestId("full-report-toggle").click();
+      await expect(turn3.getByTestId("report-tab-full")).toHaveAttribute("aria-selected", "true");
       await expect(turn3.getByTestId("report-body")).toContainText("Follow-Up Synthesis");
       await expect(turn3.getByTestId("report-body")).toContainText("Prior context loaded: true");
       await expect(page.locator('[data-testid^="conversation-turn-"]')).toHaveCount(3);
@@ -1744,7 +1772,7 @@ test.describe("Anchor Workbench E2E", () => {
       await expect(
         page.getByTestId("conversation-turn-2").getByTestId("report-body"),
       ).toContainText("Multi-Specialist AAPL Report");
-      await page.getByTestId("conversation-turn-3").getByTestId("full-report-toggle").click();
+      await page.getByTestId("conversation-turn-3").getByTestId("report-tab-full").click();
       await expect(
         page.getByTestId("conversation-turn-3").getByTestId("report-body"),
       ).toContainText("Follow-Up Synthesis");
@@ -1979,6 +2007,7 @@ test.describe("Anchor Workbench E2E", () => {
       // Verify export menu buttons are available and HTML/Markdown exports work cleanly
       const exportActions = resumedTurn.getByTestId("report-export-actions");
       await expect(exportActions).toBeVisible();
+      await resumedTurn.getByTestId("export-menu-btn").click();
       await expect(resumedTurn.getByTestId("export-html-btn")).toBeEnabled();
       await expect(resumedTurn.getByTestId("export-markdown-btn")).toBeEnabled();
       await expect(resumedTurn.getByTestId("export-pdf-btn")).toBeEnabled();
@@ -1997,6 +2026,7 @@ test.describe("Anchor Workbench E2E", () => {
       expect(exportedHtml).not.toContain("javascript:");
       expect(exportedHtml).not.toContain("<script");
 
+      await resumedTurn.getByTestId("export-menu-btn").click();
       const [mdDownload] = await Promise.all([
         page.waitForEvent("download"),
         resumedTurn.getByTestId("export-markdown-btn").click(),
@@ -2320,6 +2350,8 @@ test.describe("AR07 R06 market navigation and follow-up", () => {
       await page.getByTestId("start-research-btn").click();
       const turn1 = page.getByTestId("conversation-turn-1");
       await expect(turn1).toHaveAttribute("data-turn-status", "COMPLETED");
+      await expect(turn1.getByTestId("report-tab-full")).toHaveAttribute("aria-selected", "true");
+      await turn1.getByTestId("report-tab-overview").click();
       const session = bridge.repository.listSessions()[0];
       expect(session?.ticker).toBe("AAPL");
       if (!session) throw new Error("Missing research session");
@@ -2375,7 +2407,7 @@ test.describe("AR07 R06 market navigation and follow-up", () => {
       const turn2 = page.getByTestId("conversation-turn-2");
       await expect(turn2).toHaveAttribute("data-turn-status", "COMPLETED");
       await expect(turn2.getByTestId("turn-skill-chip")).toContainText("dcf-valuation");
-      await turn2.getByTestId("full-report-toggle").click();
+      await expect(turn2.getByTestId("report-tab-full")).toHaveAttribute("aria-selected", "true");
       await expect(turn2.getByTestId("report-body")).toContainText("Prior context loaded: true");
       await page.getByTestId("reevaluate-btn").click();
       await expect(prompt).toBeFocused();
@@ -2391,8 +2423,9 @@ test.describe("AR07 R06 market navigation and follow-up", () => {
       const turn3 = page.getByTestId("conversation-turn-3");
       await expect(turn3).toHaveAttribute("data-turn-status", "COMPLETED");
       expect(bridge.repository.listTurns(session.id)[2]?.prompt).toContain("重新评估");
-      await turn3.getByTestId("full-report-toggle").click();
+      await expect(turn3.getByTestId("report-tab-full")).toHaveAttribute("aria-selected", "true");
       await expect(turn3.getByTestId("report-body")).toContainText("Prior context loaded: true");
+      await turn3.getByTestId("export-menu-btn").click();
       const [download] = await Promise.all([
         page.waitForEvent("download"),
         turn3.getByTestId("export-html-btn").click(),
@@ -2744,10 +2777,9 @@ test("TC-E2E-ASK-01: ask_user clarification card, reload recovery, and auto-resu
     ).toBeEnabled();
 
     await expect(page.getByTestId("report-reader")).toBeVisible();
-    await expect(page.getByTestId("verdict-rating")).toHaveText("持有");
+    await expect(page.getByTestId("report-tab-full")).toHaveAttribute("aria-selected", "true");
     await expect(page.getByTestId("citation-audit-badge")).toContainText("1 条引用已匹配");
 
-    await page.getByTestId("full-report-toggle").click();
     await expect(page.getByTestId("report-body")).toContainText("Clarified AAPL Research Report");
     await expect(page.getByTestId("report-body")).toContainText("Focus on Services margin");
 
@@ -2760,6 +2792,11 @@ test("TC-E2E-ASK-01: ask_user clarification card, reload recovery, and auto-resu
       "href",
       "https://finance.yahoo.com/quote/AAPL",
     );
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("citation-drawer")).toBeHidden();
+
+    await page.getByTestId("report-tab-overview").click();
+    await expect(page.getByTestId("verdict-rating")).toHaveText("持有");
   } finally {
     await bridge.close();
     ws.cleanup();
@@ -2940,10 +2977,10 @@ test("TC-E2E-FREE-01: free market data sources settings cards and multi-source c
     await page.getByTestId("turn-process-toggle").click();
     await expect(page.getByTestId("stage-timeline")).toContainText("获取东方财富主力资金流");
 
-    // Expand full report and inspect all 3 citations in CitationDrawer
+    // Live completion stays on full report tab; inspect all 3 citations in CitationDrawer
     await expect(page.getByTestId("report-reader")).toBeVisible();
+    await expect(page.getByTestId("report-tab-full")).toHaveAttribute("aria-selected", "true");
     await expect(page.getByTestId("citation-audit-badge")).toContainText("3 条引用已匹配");
-    await page.getByTestId("full-report-toggle").click();
     await expect(page.getByTestId("report-body")).toContainText("多市场免费数据源研究报告");
 
     // Citation 1: Tencent price history
@@ -2977,6 +3014,190 @@ test("TC-E2E-FREE-01: free market data sources settings cards and multi-source c
     );
     await expect(page.getByTestId("citation-values")).toContainText("USDT 95,250.50");
   } finally {
+    await bridge.close();
+    ws.cleanup();
+  }
+});
+
+test("E2E-NEW-01/02/03: report view tabs keep live scroll position, sync TOC, and default history to overview", async ({
+  page,
+}) => {
+  const ws = createTempWorkspace("anchor-report-view-tabs-");
+  const profiles = createMockAgentProfiles();
+  const dates = Array.from({ length: 240 }, (_, index) =>
+    new Date(Date.UTC(2026, 11, 19 - 239 + index)).toISOString().slice(0, 10),
+  );
+  const streamReady = createDeferred<void>();
+  const finishStream = createDeferred<void>();
+  const longParagraphs = Array.from(
+    { length: 24 },
+    (_, i) =>
+      `第 ${i + 1} 段研究分析：苹果公司在服务生态、现金流韧性与资本回报之间维持稳健平衡，需要结合估值分位与盈利兑现节奏持续跟踪。`,
+  ).join("\n\n");
+
+  const bridge = await startAnchorBridge({
+    port: 0,
+    dbPath: ws.dbPath,
+    credentialsPath: ws.credentialsPath,
+    discoveryHomeDir: ws.tempDir,
+    webDistDir: WEB_DIST_DIR,
+    agentProfiles: profiles,
+    detectAgents: createDetectAgents(profiles),
+    providers: {
+      yahooQuote: async (ticker) => ({
+        ticker,
+        marketTimeKnown: true,
+        marketSymbolKnown: true,
+        shortName: "Apple Inc.",
+        longName: "Apple Inc.",
+        currency: "USD",
+        price: 228.5,
+        changePercent: 1.42,
+        marketCap: 3450000000000,
+        trailingPE: 28.4,
+        fiftyTwoWeekLow: 165,
+        fiftyTwoWeekHigh: 250,
+        asOf: "2026-12-19T12:00:00.000Z",
+        sourceUrl: `https://finance.yahoo.com/quote/${ticker}`,
+      }),
+      yahooPriceHistory: async (ticker) => ({
+        ticker,
+        marketTimeKnown: true,
+        marketSymbolKnown: true,
+        currency: "USD",
+        range: "1y",
+        interval: "1d",
+        dates,
+        closes: dates.map((_, i) => 170 + i * 0.24 + 4 * Math.sin(i / 7)),
+        opens: dates.map(() => null),
+        highs: dates.map(() => null),
+        lows: dates.map(() => null),
+        volumes: dates.map(() => null),
+        perYear: 252,
+        asOf: "2026-12-19T12:00:00.000Z",
+        sourceUrl: `https://finance.yahoo.com/quote/${ticker}/history`,
+      }),
+    },
+    createRunner: (runnerOptions: AcpSessionRunnerOptions): AcpSessionRunnerLike => {
+      const inner = new AcpSessionRunner({
+        ...runnerOptions,
+        callbacks: {
+          ...runnerOptions.callbacks,
+          onAgentDelta: undefined,
+        },
+        extraEnv: { ...runnerOptions.extraEnv, MOCK_ACP_SCENARIO: "research_overview_full" },
+      });
+      return {
+        async run(prompt: string) {
+          const result = await inner.run(prompt);
+          const fullMarkdown = `${result.finalMessage}\n\n## 估值与盈利能力\n\n${longParagraphs}\n\n## 风险与催化剂\n\n${longParagraphs}`;
+          runnerOptions.callbacks?.onAgentDelta?.({
+            stream: "message",
+            text: fullMarkdown,
+          });
+          streamReady.resolve();
+          await finishStream.promise;
+          return {
+            ...result,
+            finalMessage: fullMarkdown,
+          };
+        },
+        async terminate() {
+          finishStream.resolve();
+          await inner.terminate();
+        },
+      };
+    },
+  });
+
+  try {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(bridge.baseUrl);
+    await page.getByTestId("research-prompt-input").fill("分析 AAPL 估值、盈利与风险");
+    await page.getByTestId("research-ticker-input").fill("AAPL");
+    await page.getByTestId("start-research-btn").click();
+
+    await streamReady.promise;
+    const liveStream = page.getByTestId("turn-live-stream");
+    await expect(liveStream).toContainText("第 24 段研究分析");
+
+    // E2E-NEW-01: scroll down during streaming and verify live completion preserves scrollTop > 0
+    const streamContainer = page.getByTestId("conversation-stream");
+    const scrolledBeforeComplete = await streamContainer.evaluate((el) => {
+      el.scrollTop = 320;
+      return el.scrollTop;
+    });
+    expect(scrolledBeforeComplete).toBeGreaterThan(0);
+
+    finishStream.resolve();
+    await expect(page.getByTestId("conversation-turn-1")).toHaveAttribute(
+      "data-turn-status",
+      "COMPLETED",
+    );
+    await expect(page.getByTestId("report-tab-full")).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("report-body")).toContainText("估值与盈利能力");
+    await expect(page.getByTestId("overview-ready-banner")).toBeVisible();
+    await expect(page.getByTestId("overview-ready-dot")).toBeVisible();
+
+    const scrollTopAfterComplete = await streamContainer.evaluate((el) => el.scrollTop);
+    expect(scrollTopAfterComplete).toBeGreaterThan(0);
+
+    // Inline TOC displays full-report H2 headings and does not show overview verdict section
+    const inlineToc = page.getByTestId("report-toc-inline");
+    await expect(inlineToc).toBeVisible();
+    await expect(inlineToc).toContainText("估值与盈利能力");
+    await expect(inlineToc).toContainText("风险与催化剂");
+    await expect(inlineToc.getByTestId("inline-toc-item-section-verdict")).toHaveCount(0);
+    await expect(inlineToc.getByTestId("inline-toc-item-section-sources")).toBeVisible();
+
+    // E2E-NEW-02: switching to overview permanently clears ready hint and syncs TOC to overview sections
+    await page.getByTestId("report-tab-overview").click();
+    await expect(page.getByTestId("report-tab-overview")).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("overview-ready-banner")).toHaveCount(0);
+    await expect(page.getByTestId("overview-ready-dot")).toHaveCount(0);
+    await expect(page.getByTestId("verdict-rating")).toHaveText("持有");
+    await expect(page.getByTestId("report-body")).toHaveCount(0);
+
+    await expect(inlineToc.getByTestId("inline-toc-item-section-verdict")).toBeVisible();
+    await expect(inlineToc.getByTestId("inline-toc-item-section-market")).toBeVisible();
+    await expect(inlineToc.getByTestId("inline-toc-item-section-analysts")).toBeVisible();
+    await expect(inlineToc.getByTestId("inline-toc-item-section-debate")).toBeVisible();
+    await expect(inlineToc.getByTestId("inline-toc-item-section-risk")).toBeVisible();
+    await expect(inlineToc.getByTestId("inline-toc-item-section-sources")).toBeVisible();
+
+    // Switching back to full report keeps ready hint dismissed and restores H2 TOC headings
+    await page.getByTestId("report-tab-full").click();
+    await expect(page.getByTestId("report-tab-full")).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("overview-ready-banner")).toHaveCount(0);
+    await expect(page.getByTestId("overview-ready-dot")).toHaveCount(0);
+    await expect(inlineToc).toContainText("估值与盈利能力");
+    await expect(inlineToc).toContainText("风险与催化剂");
+    await expect(inlineToc.getByTestId("inline-toc-item-section-verdict")).toHaveCount(0);
+
+    // E2E-NEW-03: leaving to home and reopening from sidebar history defaults to overview without ready hint
+    await page.getByTestId("new-research-btn").click();
+    await expect(page.getByTestId("research-home")).toBeVisible();
+    await page
+      .getByTestId("session-list")
+      .locator('[data-testid^="session-item-"]')
+      .first()
+      .click();
+
+    await expect(page.getByTestId("report-tab-overview")).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("verdict-rating")).toHaveText("持有");
+    await expect(page.getByTestId("report-body")).toHaveCount(0);
+    await expect(page.getByTestId("overview-ready-banner")).toHaveCount(0);
+    await expect(page.getByTestId("overview-ready-dot")).toHaveCount(0);
+    await expect(inlineToc.getByTestId("inline-toc-item-section-verdict")).toBeVisible();
+
+    // Reloading the session URL also defaults to overview without ready hint
+    await page.reload();
+    await expect(page.getByTestId("report-tab-overview")).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByTestId("verdict-rating")).toHaveText("持有");
+    await expect(page.getByTestId("report-body")).toHaveCount(0);
+    await expect(page.getByTestId("overview-ready-banner")).toHaveCount(0);
+  } finally {
+    finishStream.resolve();
     await bridge.close();
     ws.cleanup();
   }

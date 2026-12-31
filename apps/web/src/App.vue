@@ -27,6 +27,7 @@ import CitationDrawer, { type CitationDisplayItem } from "@/components/CitationD
 import ConversationTurn from "@/components/ConversationTurn.vue";
 import ModelSelector from "@/components/ModelSelector.vue";
 import RawTraceDrawer from "@/components/RawTraceDrawer.vue";
+import type { ReportViewTab } from "@/components/ReportReader.vue";
 import SidebarNav from "@/components/SidebarNav.vue";
 import StageTimeline from "@/components/StageTimeline.vue";
 import Alert from "@/components/ui/Alert.vue";
@@ -40,7 +41,14 @@ import {
 } from "@/composables/useBridgeClient";
 import { turnProgress } from "@/utils/adapters/research-progress";
 import { researchReportView } from "@/utils/adapters/research-report";
-import { sanitizeDisplayText } from "@/utils/export-report";
+import {
+  type ReportExportMeta,
+  buildOfflineReportHtml,
+  buildReportMarkdown,
+  downloadTextFile,
+  sanitizeDisplayText,
+  triggerPrintPdf,
+} from "@/utils/export-report";
 import { modelConfigLabel } from "@/utils/model-label";
 import {
   buildSuggestedFollowups,
@@ -68,10 +76,16 @@ import type {
 import {
   Anchor,
   ArrowRightLeft,
+  Check,
+  ChevronDown,
   Compass,
+  Copy,
+  Download,
+  FileCode2,
   Menu,
   PanelLeftOpen,
   Plus,
+  Printer,
   RefreshCw,
   Search,
   Settings,
@@ -697,6 +711,133 @@ const latestCompletedTurn = computed(() =>
   [...displayTurns.value].reverse().find((turn) => turn.status === "COMPLETED" && turn.report),
 );
 
+const headerCopied = ref(false);
+let headerCopyTimer: ReturnType<typeof setTimeout> | undefined;
+const headerExportMenuOpen = ref(false);
+const headerExportMenuRef = ref<HTMLElement | null>(null);
+const headerExportMenuBtnRef = ref<HTMLButtonElement | null>(null);
+const printingReport = ref(false);
+
+function closeHeaderExportMenu(restoreFocus = false): void {
+  if (!headerExportMenuOpen.value) return;
+  headerExportMenuOpen.value = false;
+  if (restoreFocus) {
+    void nextTick(() => headerExportMenuBtnRef.value?.focus());
+  }
+}
+
+function toggleHeaderExportMenu(): void {
+  headerExportMenuOpen.value = !headerExportMenuOpen.value;
+}
+
+function onHeaderDocumentPointerDown(event: Event): void {
+  if (!headerExportMenuOpen.value) return;
+  const target = event.target as Node | null;
+  if (target && headerExportMenuRef.value?.contains(target)) return;
+  closeHeaderExportMenu(false);
+}
+
+function onHeaderDocumentKeydown(event: KeyboardEvent): void {
+  if (!headerExportMenuOpen.value) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeHeaderExportMenu(true);
+  }
+}
+
+watch(headerExportMenuOpen, (open) => {
+  if (typeof document === "undefined") return;
+  if (open) {
+    document.addEventListener("pointerdown", onHeaderDocumentPointerDown);
+    document.addEventListener("keydown", onHeaderDocumentKeydown);
+  } else {
+    document.removeEventListener("pointerdown", onHeaderDocumentPointerDown);
+    document.removeEventListener("keydown", onHeaderDocumentKeydown);
+  }
+});
+
+watch(
+  () => bridge.activeSession.value?.id ?? null,
+  () => {
+    closeHeaderExportMenu(false);
+    headerCopied.value = false;
+    if (headerCopyTimer) {
+      clearTimeout(headerCopyTimer);
+      headerCopyTimer = undefined;
+    }
+  },
+);
+
+watch([isSettingsPage, () => latestCompletedTurn.value?.id ?? null], () => {
+  closeHeaderExportMenu(false);
+});
+
+function buildHeaderExportMeta(turn: SessionTurn): ReportExportMeta {
+  const rawTitle = turn.report?.title ?? "Anchor 金融研究报告";
+  const title =
+    stripLegacyPlainLanguageNote(sanitizeDisplayText(rawTitle)) || "Anchor 金融研究报告";
+  const ticker = bridge.activeSession.value?.ticker ?? null;
+  return {
+    title,
+    ...(ticker !== null ? { ticker } : {}),
+    ...(turn.report?.sessionId !== undefined ? { sessionId: turn.report.sessionId } : {}),
+    ...(turn.agentId ? { agentId: turn.agentId } : {}),
+    ...(turn.report?.generatedAt !== undefined ? { generatedAt: turn.report.generatedAt } : {}),
+  };
+}
+
+function headerExportBaseName(): string {
+  const rawTicker = bridge.activeSession.value?.ticker;
+  const safeTicker = rawTicker ? sanitizeDisplayText(rawTicker) : "";
+  return safeTicker ? `anchor-${safeTicker.toLowerCase()}` : "anchor-report";
+}
+
+async function handleHeaderCopyMarkdown(): Promise<void> {
+  const turn = latestCompletedTurn.value;
+  if (!turn?.report) return;
+  const md = buildReportMarkdown(turn.report, buildHeaderExportMeta(turn));
+  try {
+    await navigator.clipboard.writeText(md);
+    headerCopied.value = true;
+    toast.success("已复制研报 Markdown 到剪贴板");
+    if (headerCopyTimer) clearTimeout(headerCopyTimer);
+    headerCopyTimer = setTimeout(() => {
+      headerCopied.value = false;
+      headerCopyTimer = undefined;
+    }, 2000);
+  } catch {
+    toast.error("复制失败，请使用导出 Markdown 按钮");
+  }
+}
+
+function handleHeaderExportHtml(): void {
+  const turn = latestCompletedTurn.value;
+  if (!turn?.report) return;
+  closeHeaderExportMenu(false);
+  const html = buildOfflineReportHtml(turn.report, buildHeaderExportMeta(turn));
+  downloadTextFile(`${headerExportBaseName()}.html`, html, "text/html;charset=utf-8");
+}
+
+function handleHeaderExportMarkdown(): void {
+  const turn = latestCompletedTurn.value;
+  if (!turn?.report) return;
+  closeHeaderExportMenu(false);
+  const md = buildReportMarkdown(turn.report, buildHeaderExportMeta(turn));
+  downloadTextFile(`${headerExportBaseName()}.md`, md, "text/markdown;charset=utf-8");
+}
+
+async function handleHeaderExportPdf(): Promise<void> {
+  if (!latestCompletedTurn.value?.report) return;
+  closeHeaderExportMenu(false);
+  printingReport.value = true;
+  await nextTick();
+  try {
+    triggerPrintPdf();
+  } finally {
+    printingReport.value = false;
+  }
+}
+
 const suggestedFollowups = computed<string[]>(() => {
   const turn = latestCompletedTurn.value;
   if (
@@ -783,16 +924,36 @@ const homePulseItems = computed(() => {
   }));
 });
 
+const activeReportTabs = reactive<Record<string, ReportViewTab>>({});
+
+watch(
+  () => bridge.activeSession.value?.id ?? null,
+  () => {
+    for (const key of Object.keys(activeReportTabs)) {
+      delete activeReportTabs[key];
+    }
+  },
+);
+
+function handleReportTabChange(payload: { turnId: string; tab: ReportViewTab }): void {
+  activeReportTabs[payload.turnId] = payload.tab;
+}
+
+const activeLatestReportTab = computed<ReportViewTab>(() => {
+  const turn = latestCompletedTurn.value;
+  if (!turn) return "report";
+  const recorded = activeReportTabs[turn.id];
+  if (recorded) return recorded;
+  return activeReportView.value?.structured ? "overview" : "report";
+});
+
 const reportToc = computed<TocItem[]>(() => {
   const turn = latestCompletedTurn.value;
   if (!turn?.report) return [];
   const items: TocItem[] = [];
-  const view = researchReportView(turn.report, {
-    plan: turn.mode === "plan",
-    ticker: bridge.activeSession.value?.ticker ?? null,
-    portfolio: turn.skillId === "portfolio-review",
-  });
-  if (view.structured) {
+  const view = activeReportView.value;
+  if (!view) return [];
+  if (view.structured && activeLatestReportTab.value === "overview") {
     items.push({
       id: "section-verdict",
       label: "投委会结论",
@@ -814,6 +975,12 @@ const reportToc = computed<TocItem[]>(() => {
     });
     items.push({ id: "section-debate", label: "多空论证", level: 2, selector: "#section-debate" });
     items.push({ id: "section-risk", label: "风控与执行", level: 2, selector: "#section-risk" });
+  } else if (view.structured && activeLatestReportTab.value === "report") {
+    for (const heading of extractMarkdownHeadings(turn.report.markdown)
+      .filter((h) => h.level === 2)
+      .slice(0, 20)) {
+      items.push({ id: heading.id, label: heading.text, level: heading.level });
+    }
   } else {
     items.push({
       id: "section-summary",
@@ -1043,17 +1210,14 @@ watch(citationDrawerOpen, (isOpen, wasOpen) => {
 });
 
 watch(
-  () => {
-    const last = displayTurns.value.at(-1);
-    return [
+  () =>
+    [
       bridge.activeSession.value?.id ?? null,
       displayTurns.value.length,
       bridge.events.value.length,
       bridge.sessionStatus.value,
-      last?.mode !== "plan" && last?.report?.researchOverview ? last.id : null,
-    ] as const;
-  },
-  async ([sessionId, turnCount, , status, structuredTurnId], previous) => {
+    ] as const,
+  async ([sessionId, turnCount, , status], previous) => {
     const el = conversationScrollRef.value;
     const nearBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 100;
     await nextTick();
@@ -1063,13 +1227,6 @@ watch(
       if (status !== "RUNNING") {
         current.scrollTo?.({ top: 0, behavior: "auto" });
       }
-      return;
-    }
-    if (structuredTurnId && structuredTurnId !== previous?.[4]) {
-      const reports = current.querySelectorAll<HTMLElement>(
-        '[data-testid="turn-report-container"]',
-      );
-      reports[reports.length - 1]?.scrollIntoView?.({ block: "start" });
       return;
     }
     if (
@@ -1705,6 +1862,11 @@ onMounted(() => {
 onUnmounted(() => {
   window.removeEventListener("keydown", commandShortcut);
   if (bgPollTimer) clearInterval(bgPollTimer);
+  if (headerCopyTimer) clearTimeout(headerCopyTimer);
+  if (typeof document !== "undefined") {
+    document.removeEventListener("pointerdown", onHeaderDocumentPointerDown);
+    document.removeEventListener("keydown", onHeaderDocumentKeydown);
+  }
 });
 </script>
 
@@ -2161,7 +2323,7 @@ onUnmounted(() => {
       >
         <header
           data-testid="conversation-header"
-          class="mercury-glass flex h-14 shrink-0 items-center justify-between gap-2 border-b px-4 sm:gap-3 sm:px-6 print:hidden"
+          class="mercury-glass relative z-30 flex h-14 shrink-0 items-center justify-between gap-2 border-b px-4 sm:gap-3 sm:px-6 print:hidden"
         >
           <div class="flex min-w-0 flex-1 items-center gap-2">
             <Badge v-if="bridge.activeSession.value.ticker" variant="secondary" class="shrink-0 rounded-md font-mono text-xs font-semibold">
@@ -2190,6 +2352,112 @@ onUnmounted(() => {
           </div>
 
           <div class="flex shrink-0 items-center gap-1.5">
+            <div
+              v-if="latestCompletedTurn"
+              data-testid="header-report-actions"
+              class="flex items-center gap-0.5 print:hidden"
+            >
+              <Button
+                variant="ghost"
+                size="sm"
+                data-testid="header-copy-btn"
+                title="复制最新研报 Markdown"
+                :aria-label="headerCopied ? '已复制最新研报 Markdown' : '复制最新研报 Markdown'"
+                class="h-8 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                @click="handleHeaderCopyMarkdown"
+              >
+                <Check v-if="headerCopied" class="h-3.5 w-3.5 text-primary" />
+                <Copy v-else class="h-3.5 w-3.5" />
+                <span class="hidden sm:inline">{{ headerCopied ? "已复制" : "复制" }}</span>
+              </Button>
+
+              <div
+                v-if="latestCompletedTurn.mode !== 'plan'"
+                ref="headerExportMenuRef"
+                class="relative"
+              >
+                <button
+                  ref="headerExportMenuBtnRef"
+                  type="button"
+                  data-testid="header-export-menu-btn"
+                  aria-haspopup="menu"
+                  :aria-expanded="headerExportMenuOpen"
+                  aria-label="导出最新研报"
+                  title="导出最新研报"
+                  class="inline-flex h-8 items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  @click="toggleHeaderExportMenu"
+                >
+                  <Download class="h-3.5 w-3.5" />
+                  <span class="hidden sm:inline">导出</span>
+                  <ChevronDown
+                    class="h-3 w-3 opacity-70 transition-transform duration-150"
+                    :class="{ 'rotate-180': headerExportMenuOpen }"
+                  />
+                </button>
+
+                <div
+                  v-if="headerExportMenuOpen"
+                  role="menu"
+                  data-testid="header-export-menu"
+                  aria-label="导出格式"
+                  class="absolute right-0 top-full z-40 mt-1.5 min-w-[144px] rounded-xl border border-border/80 bg-popover p-1 text-popover-foreground shadow-lg"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="header-export-html-btn"
+                    title="导出离线自包含 HTML"
+                    class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none"
+                    @click="handleHeaderExportHtml"
+                  >
+                    <FileCode2 class="h-3.5 w-3.5 text-muted-foreground" />
+                    <span>HTML</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="header-export-markdown-btn"
+                    title="导出 Markdown"
+                    class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none"
+                    @click="handleHeaderExportMarkdown"
+                  >
+                    <Download class="h-3.5 w-3.5 text-muted-foreground" />
+                    <span>Markdown</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="header-export-pdf-btn"
+                    title="打印或导出 PDF"
+                    class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none"
+                    @click="handleHeaderExportPdf"
+                  >
+                    <Printer class="h-3.5 w-3.5 text-muted-foreground" />
+                    <span>PDF</span>
+                  </button>
+                </div>
+              </div>
+
+              <Button
+                variant="ghost"
+                size="sm"
+                data-testid="header-trace-btn"
+                title="查看研究过程与审计追踪"
+                aria-label="查看研究过程与审计追踪"
+                class="h-8 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                @click="openProcessDrawer(latestCompletedTurn.id)"
+              >
+                <Terminal class="h-3.5 w-3.5" />
+                <span class="hidden sm:inline">Trace</span>
+              </Button>
+            </div>
+
+            <span
+              v-if="latestCompletedTurn && (activeTicker || bridge.sessionStatus.value === 'RUNNING')"
+              aria-hidden="true"
+              class="mx-0.5 h-4 w-px bg-border/60"
+            />
+
             <Button
               v-if="activeTicker"
               variant="outline"
@@ -2203,7 +2471,7 @@ onUnmounted(() => {
               <span class="hidden sm:inline">{{ watchlist.symbols.value.includes(activeTicker) ? '已自选' : '加自选' }}</span>
             </Button>
             <Button
-              v-if="!isReportView"
+              v-if="!isReportView && !latestCompletedTurn"
               variant="ghost"
               size="icon"
               data-testid="header-process-drawer-btn"
@@ -2236,7 +2504,7 @@ onUnmounted(() => {
         <div
           ref="conversationScrollRef"
           data-testid="conversation-stream"
-          class="min-w-0 flex-1 overflow-y-auto px-4 pb-44 pt-5 sm:px-8"
+          class="min-w-0 flex-1 overflow-y-auto px-4 pb-44 pt-4 sm:px-8"
           @scroll.passive="handleConversationScroll"
         >
           <div class="mx-auto max-w-3xl space-y-6">
@@ -2328,12 +2596,14 @@ onUnmounted(() => {
               :is-session-running="bridge.sessionStatus.value === 'RUNNING'"
               :clarification-submitting="submittingClarification"
               :clarification-error="clarificationError"
+              :force-print-expanded="printingReport && latestCompletedTurn?.id === turn.id"
               @select-citation="openCitationFromSource"
               @select-unused-evidence="openCitationFromEvidence"
               @select-evidence="openEvidenceById"
               @open-process="openProcessDrawer"
               @execute-plan="handleExecutePlan"
               @submit-clarification="handleSubmitClarification"
+              @report-tab-change="handleReportTabChange"
             />
 
             <section

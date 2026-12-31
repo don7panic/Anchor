@@ -811,10 +811,9 @@ describe("Live streaming markdown & zero-spinner agy settings", () => {
     expect(stepItems(timeline).filter(isActiveStep)).toHaveLength(1);
     expect(stepItems(timeline)[2]?.text()).toContain("整理核心结论与核验");
 
-    // 5. Completed: 0 active stages, all 3 done when analysis ran.
+    // 5. Completed: phase stepper is removed on COMPLETED for minimal vertical timeline.
     await timeline.setProps({ sessionStatus: "COMPLETED" });
-    expect(stepItems(timeline).filter(isActiveStep)).toHaveLength(0);
-    expect(stepItems(timeline).every(isDoneStep)).toBe(true);
+    expect(timeline.find('[data-testid="timeline-phase-stepper"]').exists()).toBe(false);
 
     // 6. DeepResearchProgress: stays expanded while specialist is running even with opening text,
     //    and auto-collapses only after specialist & tools finish while streaming.
@@ -880,6 +879,180 @@ describe("Live streaming markdown & zero-spinner agy settings", () => {
     expect(progressWrapper.get('[data-testid="turn-process-toggle"]').text()).toContain(
       "正在整理核心结论与核验",
     );
+  });
+
+  it("groups adjacent steps, deduplicates localized sources, tracks aria-expanded, and preserves raw trace mode", async () => {
+    const events: WorkbenchEvent[] = [
+      {
+        seq: 1,
+        sessionId: "sess_stream_1",
+        turnId: "turn_stream_1",
+        timestamp: "2026-12-22T10:00:01Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "tool.called",
+        callId: "call_1",
+        toolName: "yahoo_quote",
+        status: "succeeded",
+        durationMs: 12,
+        evidenceId: "ev_11111111",
+      },
+      ...Array.from({ length: 7 }, (_, idx) => ({
+        seq: idx + 2,
+        sessionId: "sess_stream_1",
+        turnId: "turn_stream_1",
+        timestamp: `2026-12-22T10:00:0${idx + 2}Z`,
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "tool.called" as const,
+        callId: `call_calc_${idx + 1}`,
+        toolName: "quant_calc",
+        status: "succeeded" as const,
+        durationMs: 12,
+        evidenceId: `ev_aaaa000${idx + 1}`,
+      })),
+      {
+        seq: 9,
+        sessionId: "sess_stream_1",
+        turnId: "turn_stream_1",
+        timestamp: "2026-12-22T10:00:09Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "tool.called",
+        callId: "call_fail_1",
+        toolName: "sec_statements",
+        status: "failed",
+        durationMs: 12,
+      },
+      // Three distinct raw Longbridge sources that all localize to "Longbridge 数据源"
+      {
+        seq: 10,
+        sessionId: "sess_stream_1",
+        turnId: "turn_stream_1",
+        timestamp: "2026-12-22T10:00:10Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "evidence.recorded",
+        evidenceId: "ev_33333331",
+        kind: "data",
+        title: "Longbridge quote",
+        source: "longport:quote",
+        asOf: "2026-12-22T10:00:10Z",
+        summary: "Quote",
+      },
+      {
+        seq: 11,
+        sessionId: "sess_stream_1",
+        turnId: "turn_stream_1",
+        timestamp: "2026-12-22T10:00:11Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "evidence.recorded",
+        evidenceId: "ev_33333332",
+        kind: "data",
+        title: "Longbridge kline",
+        source: "longport:kline",
+        asOf: "2026-12-22T10:00:11Z",
+        summary: "Kline",
+      },
+      {
+        seq: 12,
+        sessionId: "sess_stream_1",
+        turnId: "turn_stream_1",
+        timestamp: "2026-12-22T10:00:12Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "evidence.recorded",
+        evidenceId: "ev_33333333",
+        kind: "data",
+        title: "Longbridge market",
+        source: "longport:market",
+        asOf: "2026-12-22T10:00:12Z",
+        summary: "Market",
+      },
+      {
+        seq: 13,
+        sessionId: "sess_stream_1",
+        turnId: "turn_stream_1",
+        timestamp: "2026-12-22T10:00:13Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "evidence.recorded",
+        evidenceId: "ev_22222222",
+        kind: "data_gap",
+        title: "SEC statements gap",
+        source: "sec:statements",
+        asOf: "2026-12-22T10:00:13Z",
+        summary: "No filing available",
+      },
+    ];
+
+    const wrapper = mount(DeepResearchProgress, {
+      props: {
+        turn: makeTurn({ status: "COMPLETED" }),
+        events,
+        sessionTurns: [makeTurn({ status: "COMPLETED" })],
+      },
+      slots: {
+        meta: '<span data-testid="meta-slot-probe">自动分析</span>',
+      },
+    });
+    mountedWrappers.push(wrapper);
+
+    const toggle = wrapper.get('[data-testid="turn-process-toggle"]');
+    expect(toggle.find('[data-testid="meta-slot-probe"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="meta-slot-probe"]').exists()).toBe(true);
+    expect(toggle.attributes("aria-expanded")).toBe("false");
+
+    await toggle.trigger("click");
+    await nextTick();
+    expect(toggle.attributes("aria-expanded")).toBe("true");
+
+    const body = wrapper.get('[data-testid="turn-process-body"]');
+    expect(body.find('[data-testid="timeline-phase-stepper"]').exists()).toBe(false);
+
+    // 1 yahoo_quote + 7 grouped quant_calc + 1 failed sec_statements => 3 grouped rows
+    const rows = body.findAll('[data-testid^="tool-call-item-"]');
+    expect(rows).toHaveLength(3);
+    expect(rows[0]?.text()).toContain("获取实时行情快照");
+    expect(rows[0]?.text()).toContain("查看证据");
+    expect(rows[1]?.text()).toContain("计算核心财务与估值指标");
+    expect(rows[1]?.get('[data-testid="tool-call-group-count"]').text()).toBe("×7");
+    expect(rows[1]?.get('[data-testid="tool-call-evidence-id"]').text()).toBe("查看 7 条证据");
+    expect(rows[2]?.text()).toContain("查询 SEC 财务报表");
+    expect(rows[2]?.text()).toContain("已跳过");
+
+    expect(body.text()).not.toContain("展开更早");
+    expect(body.text()).not.toContain("12 ms");
+    expect(body.text()).not.toContain("失败");
+    expect(body.text()).not.toContain("sec:statements");
+    expect(body.get('[data-testid="timeline-data-gaps"]').text()).toContain("SEC 财务报表");
+
+    // Bottom normal sources deduplicate 3 distinct longport:* keys into 1 "Longbridge 数据源" button
+    const sourcesBox = body.get('[data-testid="live-evidence-sources"]');
+    const normalButtons = sourcesBox
+      .findAll("button")
+      .filter((btn) => btn.text().trim() === "Longbridge 数据源");
+    expect(normalButtons).toHaveLength(1);
+
+    await normalButtons[0]?.trigger("click");
+    expect(wrapper.emitted("selectEvidence")).toEqual([["ev_33333333"]]);
+
+    // Trace mode keeps every raw call unmerged with duration, raw toolName, raw ev_ ID, and single "失败" label
+    const traceTimeline = mount(StageTimeline, {
+      props: {
+        events,
+        sessionStatus: "COMPLETED",
+        trace: true,
+      },
+    });
+    mountedWrappers.push(traceTimeline);
+
+    const traceRows = traceTimeline.findAll('[data-testid^="tool-call-item-"]');
+    expect(traceRows).toHaveLength(9);
+    expect(traceTimeline.find('[data-testid="tool-call-group-count"]').exists()).toBe(false);
+    expect(traceRows[0]?.text()).toContain("yahoo_quote");
+    expect(traceRows[0]?.text()).toContain("12 ms");
+    expect(traceRows[0]?.text()).toContain("ev_11111111");
+    expect(traceRows[1]?.text()).toContain("quant_calc");
+    expect(traceRows[1]?.text()).toContain("ev_aaaa0001");
+    const failedRowText = traceRows[8]?.text() ?? "";
+    expect(failedRowText).toContain("sec_statements");
+    expect(failedRowText).toContain("12 ms");
+    expect(failedRowText.match(/失败/g)).toHaveLength(1);
   });
 
   it("renders agent_report Markdown cleanly in CitationDrawer with inline citations, sanitization, and localized sources", async () => {
@@ -1404,6 +1577,266 @@ describe("Live streaming markdown & zero-spinner agy settings", () => {
       expect(fallbackCard.get('[data-testid="specialist-error"]').text()).toBe(
         "专家任务未完成，详情见 Trace。",
       );
+    }
+  });
+
+  it("renders initial RUNNING waiting state without nested card border or duplicate spinners", () => {
+    const turn = makeTurn({ status: "RUNNING" });
+    const wrapper = mount(DeepResearchProgress, {
+      props: {
+        turn,
+        stream: makeStream({ rawTrace: "" }),
+        events: [],
+        sessionTurns: [turn],
+      },
+    });
+    mountedWrappers.push(wrapper);
+
+    // Only the header trigger keeps the single spinning loader.
+    const toggle = wrapper.get('[data-testid="turn-process-toggle"]');
+    expect(toggle.findAll(".animate-spin")).toHaveLength(1);
+
+    const body = wrapper.get('[data-testid="turn-process-body"]');
+    expect(body.findAll(".animate-spin")).toHaveLength(0);
+
+    // Active phase indicator uses a pulsing primary dot instead of a spinner.
+    const stepper = body.get('[data-testid="timeline-phase-stepper"]');
+    expect(stepper.findAll(".animate-spin")).toHaveLength(0);
+    expect(stepper.findAll(".animate-pulse.bg-primary")).toHaveLength(1);
+
+    // Single status hint + 3 soft skeleton bars with no nested card border/background.
+    expect(body.get('[data-testid="timeline-empty-tools"]').text()).toContain("正在连接 AI 引擎");
+    const skeleton = body.get('[data-testid="turn-live-skeleton"]');
+    expect(skeleton.classes()).not.toContain("border");
+    expect(skeleton.classes()).not.toContain("rounded-lg");
+    expect(skeleton.classes()).not.toContain("rounded-xl");
+    expect(skeleton.classes()).not.toContain("bg-card");
+    expect(skeleton.text()).toBe("");
+    expect(skeleton.findAll(".animate-pulse")).toHaveLength(3);
+  });
+
+  it("never re-collapses DeepResearchProgress after user manually expands when subsequent tools start and finish", async () => {
+    const turn = makeTurn({ status: "RUNNING" });
+    const baseEvents: WorkbenchEvent[] = [
+      {
+        seq: 1,
+        sessionId: "sess_stream_1",
+        turnId: "turn_stream_1",
+        timestamp: "2026-12-22T10:00:01Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "tool.called",
+        callId: "call_1",
+        toolName: "macro_series",
+        status: "started",
+      },
+    ];
+
+    const wrapper = mount(DeepResearchProgress, {
+      props: {
+        turn,
+        stream: makeStream({ rawTrace: "## 宏观展望\n正在拉取利率曲线。" }),
+        events: baseEvents,
+        sessionTurns: [turn],
+      },
+    });
+    mountedWrappers.push(wrapper);
+
+    // Initially open while tool is active.
+    expect(wrapper.find('[data-testid="turn-process-body"]').exists()).toBe(true);
+
+    // First tool finishes while streaming -> auto-collapses once.
+    const afterTool1: WorkbenchEvent[] = [
+      ...baseEvents,
+      {
+        seq: 2,
+        sessionId: "sess_stream_1",
+        turnId: "turn_stream_1",
+        timestamp: "2026-12-22T10:00:02Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "tool.called",
+        callId: "call_1",
+        toolName: "macro_series",
+        status: "succeeded",
+      },
+    ];
+    await wrapper.setProps({ events: afterTool1 });
+    await nextTick();
+    expect(wrapper.find('[data-testid="turn-process-body"]').exists()).toBe(false);
+
+    // User manually clicks to expand the timeline.
+    await wrapper.get('[data-testid="turn-process-toggle"]').trigger("click");
+    await nextTick();
+    expect(wrapper.find('[data-testid="turn-process-body"]').exists()).toBe(true);
+
+    // Subsequent tool call starts and finishes -> must NOT auto-collapse again.
+    const tool2Started: WorkbenchEvent[] = [
+      ...afterTool1,
+      {
+        seq: 3,
+        sessionId: "sess_stream_1",
+        turnId: "turn_stream_1",
+        timestamp: "2026-12-22T10:00:03Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "tool.called",
+        callId: "call_2",
+        toolName: "markets",
+        status: "started",
+      },
+    ];
+    await wrapper.setProps({ events: tool2Started });
+    await nextTick();
+    expect(wrapper.find('[data-testid="turn-process-body"]').exists()).toBe(true);
+
+    const tool2Finished: WorkbenchEvent[] = [
+      ...tool2Started,
+      {
+        seq: 4,
+        sessionId: "sess_stream_1",
+        turnId: "turn_stream_1",
+        timestamp: "2026-12-22T10:00:04Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "tool.called",
+        callId: "call_2",
+        toolName: "markets",
+        status: "succeeded",
+      },
+    ];
+    await wrapper.setProps({ events: tool2Finished });
+    await nextTick();
+    expect(wrapper.find('[data-testid="turn-process-body"]').exists()).toBe(true);
+
+    // Even when turn transitions to COMPLETED, user's manual expand choice is respected.
+    await wrapper.setProps({
+      turn: makeTurn({ status: "COMPLETED", completedAt: "2026-12-22T10:00:10Z" }),
+    });
+    await nextTick();
+    expect(wrapper.find('[data-testid="turn-process-body"]').exists()).toBe(true);
+  });
+
+  it("auto-collapses only once across multiple tool rounds when user does not intervene", async () => {
+    const turn = makeTurn({ status: "RUNNING" });
+    const events1: WorkbenchEvent[] = [
+      {
+        seq: 1,
+        sessionId: "sess_stream_1",
+        turnId: "turn_stream_1",
+        timestamp: "2026-12-22T10:00:01Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "tool.called",
+        callId: "call_1",
+        toolName: "macro_series",
+        status: "started",
+      },
+    ];
+
+    const wrapper = mount(DeepResearchProgress, {
+      props: {
+        turn,
+        stream: makeStream({ rawTrace: "## 宏观展望\n实时输出开始。" }),
+        events: events1,
+        sessionTurns: [turn],
+      },
+    });
+    mountedWrappers.push(wrapper);
+    expect(wrapper.find('[data-testid="turn-process-body"]').exists()).toBe(true);
+
+    // Round 1 finishes -> auto-collapses.
+    const events2: WorkbenchEvent[] = [
+      ...events1,
+      {
+        seq: 2,
+        sessionId: "sess_stream_1",
+        turnId: "turn_stream_1",
+        timestamp: "2026-12-22T10:00:02Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "tool.called",
+        callId: "call_1",
+        toolName: "macro_series",
+        status: "succeeded",
+      },
+    ];
+    await wrapper.setProps({ events: events2 });
+    await nextTick();
+    expect(wrapper.find('[data-testid="turn-process-body"]').exists()).toBe(false);
+
+    // Round 2 starts and finishes -> stays collapsed stably without flipping open/closed.
+    const events3: WorkbenchEvent[] = [
+      ...events2,
+      {
+        seq: 3,
+        sessionId: "sess_stream_1",
+        turnId: "turn_stream_1",
+        timestamp: "2026-12-22T10:00:03Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "tool.called",
+        callId: "call_2",
+        toolName: "prediction_markets",
+        status: "started",
+      },
+    ];
+    await wrapper.setProps({ events: events3 });
+    await nextTick();
+    expect(wrapper.find('[data-testid="turn-process-body"]').exists()).toBe(false);
+
+    const events4: WorkbenchEvent[] = [
+      ...events3,
+      {
+        seq: 4,
+        sessionId: "sess_stream_1",
+        turnId: "turn_stream_1",
+        timestamp: "2026-12-22T10:00:04Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "tool.called",
+        callId: "call_2",
+        toolName: "prediction_markets",
+        status: "succeeded",
+      },
+    ];
+    await wrapper.setProps({ events: events4 });
+    await nextTick();
+    expect(wrapper.find('[data-testid="turn-process-body"]').exists()).toBe(false);
+  });
+
+  it("renders Chinese labels for macro, markets, prediction_markets, and research tools instead of generic fallback", () => {
+    const toolCases: Array<[string, string]> = [
+      ["macro_series", "拉取宏观经济与利率时间序列"],
+      ["markets", "获取跨市场指数与大类资产快照"],
+      ["prediction_markets", "检索预测市场隐含概率"],
+      ["yahoo_profile", "获取公司概况与估值快照"],
+      ["yahoo_estimates", "获取盈利预期与分析师评级"],
+      ["yahoo_news", "检索相关市场新闻资讯"],
+      ["yahoo_corporate_actions", "查询分红与拆股公司行动"],
+      ["yahoo_comps", "拉取同业可比公司估值"],
+      ["yahoo_ownership", "查询机构持股与内部人交易"],
+      ["screen", "执行行业财务指标筛选"],
+      ["use_skill", "加载专项投研分析框架"],
+    ];
+
+    const events: WorkbenchEvent[] = toolCases.map(([toolName], idx) => ({
+      seq: idx + 1,
+      sessionId: "sess_macro_1",
+      turnId: "turn_macro_1",
+      timestamp: `2026-12-22T10:00:${String(idx + 1).padStart(2, "0")}Z`,
+      schemaVersion: WORKBENCH_SCHEMA_VERSION,
+      type: "tool.called",
+      callId: `call_macro_${idx + 1}`,
+      toolName,
+      status: "succeeded",
+    }));
+
+    const timeline = mount(StageTimeline, {
+      props: {
+        events,
+        sessionStatus: "COMPLETED",
+        embedded: true,
+      },
+    });
+    mountedWrappers.push(timeline);
+
+    const text = timeline.text();
+    expect(text).not.toContain("执行数据源或计算调用");
+    for (const [, expectedLabel] of toolCases) {
+      expect(text).toContain(expectedLabel);
     }
   });
 });
