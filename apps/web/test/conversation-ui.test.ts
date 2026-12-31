@@ -12,7 +12,8 @@ import type {
 import { WORKBENCH_SCHEMA_VERSION } from "@anchor/shared";
 import { mount } from "@vue/test-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { nextTick } from "vue";
+import { defineComponent, h, nextTick } from "vue";
+import { createMemoryHistory, createRouter } from "vue-router";
 import App from "../src/App.vue";
 import ChatComposer, { type ChatComposerSubmitPayload } from "../src/components/ChatComposer.vue";
 import ClarificationCard from "../src/components/ClarificationCard.vue";
@@ -1769,5 +1770,294 @@ describe("Conversational Research UI (TC-P2-WEB-02 & TC-P2-WEB-03)", () => {
     expect(form.classes()).toContain("rounded-[24px]");
     expect(textarea.classes()).toContain("min-h-[48px]");
     expect(toolbarLeft().find('[data-testid="research-ticker-input"]').exists()).toBe(true);
+  });
+
+  function createMemoryAppRouter() {
+    const EmptyView = defineComponent({ name: "EmptyRouteView", render: () => h("span") });
+    return createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: "/", name: "home", component: EmptyView },
+        { path: "/sessions/:id", name: "session", component: EmptyView },
+        { path: "/settings/:tab(acp|mcp|appearance)", name: "settings", component: EmptyView },
+      ],
+    });
+  }
+
+  function createBasicAppFetch(
+    onSessionGet?: (id: string) => void,
+    onSessionCreate?: (body: Record<string, unknown>) => void,
+  ) {
+    const sessionDetail = {
+      session: {
+        id: "sess_1",
+        title: "AAPL 深度分析",
+        ticker: "AAPL",
+        status: "COMPLETED",
+        preferredAgent: "agy",
+        createdAt: "2026-12-19T09:50:00Z",
+        updatedAt: "2026-12-19T10:00:00Z",
+      },
+      turns: [
+        {
+          id: "turn_1",
+          sessionId: "sess_1",
+          turnIndex: 1,
+          prompt: "分析 AAPL",
+          mode: "auto",
+          agentId: "agy",
+          skillId: "full-analysis",
+          status: "COMPLETED",
+          report: {
+            schemaVersion: 1,
+            sessionId: "sess_1",
+            title: "AAPL 深度分析",
+            markdown: "## 核心结论\n\nAAPL 现金流稳健 [ev_11111111]。",
+            frozenEvidence: [makeEvidence({ sessionId: "sess_1" })],
+            audit: {
+              validCitations: ["ev_11111111"],
+              missingCitations: [],
+              unusedEvidenceIds: [],
+            },
+            generatedAt: "2026-12-19T10:00:00Z",
+          },
+          createdAt: "2026-12-19T09:50:00Z",
+          completedAt: "2026-12-19T10:00:00Z",
+        },
+      ],
+      events: [],
+      evidence: [makeEvidence({ sessionId: "sess_1" })],
+      report: {
+        schemaVersion: 1,
+        sessionId: "sess_1",
+        title: "AAPL 深度分析",
+        markdown: "## 核心结论\n\nAAPL 现金流稳健 [ev_11111111]。",
+        frozenEvidence: [makeEvidence({ sessionId: "sess_1" })],
+        audit: {
+          validCitations: ["ev_11111111"],
+          missingCitations: [],
+          unusedEvidenceIds: [],
+        },
+        generatedAt: "2026-12-19T10:00:00Z",
+      },
+    };
+
+    return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/auth/session") return new Response(null, { status: 204 });
+      if (url.endsWith("/api/research-preference")) {
+        return new Response(typeof init?.body === "string" ? init.body : "{}", { status: 200 });
+      }
+      if (url.endsWith("/api/preflight")) {
+        return new Response(
+          JSON.stringify({
+            preference: { agentId: "agy" },
+            agents: [{ id: "agy", name: "Antigravity", available: true, command: "agy" }],
+            datasources: { yahoo: true, longport: { configured: false } },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/datasources")) {
+        return new Response(JSON.stringify({ yahoo: { enabled: true } }), { status: 200 });
+      }
+      if (url.endsWith("/api/skills")) {
+        return new Response(JSON.stringify({ skills: ALL_16_SKILLS }), { status: 200 });
+      }
+      if (url.endsWith("/api/portfolio")) {
+        return new Response(
+          JSON.stringify({
+            connectorId: "longport",
+            connectorName: "Longbridge",
+            connected: false,
+            portfolioSupported: true,
+            syncedAt: "2026-12-19T10:00:00Z",
+            positions: [],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/sessions") && method === "GET") {
+        return new Response(JSON.stringify({ sessions: [sessionDetail.session] }), { status: 200 });
+      }
+      if (url.endsWith("/api/sessions") && method === "POST") {
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        onSessionCreate?.(body);
+        return new Response(
+          JSON.stringify({
+            session: {
+              id: "sess_created_1",
+              title: "新建研究",
+              ticker: typeof body.ticker === "string" ? body.ticker : null,
+              status: "RUNNING",
+              preferredAgent: "agy",
+              createdAt: "2026-12-19T10:05:00Z",
+              updatedAt: "2026-12-19T10:05:00Z",
+            },
+            turn: {
+              id: "turn_created_1",
+              sessionId: "sess_created_1",
+              turnIndex: 1,
+              prompt: String(body.prompt ?? ""),
+              mode: "auto",
+              agentId: "agy",
+              skillId: typeof body.skillId === "string" ? body.skillId : null,
+              status: "RUNNING",
+              report: null,
+              createdAt: "2026-12-19T10:05:00Z",
+              completedAt: null,
+            },
+          }),
+          { status: 201 },
+        );
+      }
+      const match = url.match(/\/api\/sessions\/([^/?]+)$/);
+      if (match?.[1] && method === "GET") {
+        onSessionGet?.(match[1]);
+        return new Response(JSON.stringify(sessionDetail), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+  }
+
+  it("TC-F4-01 & TC-F4-02: visiting '/' opens clean home without restoring sessionStorage; '/sessions/:id' restores session", async () => {
+    class StubWs implements BridgeWebSocket {
+      readyState = 1;
+      send(): void {}
+      close(): void {}
+    }
+
+    // TC-F4-01: "/" with persisted sessionStorage does NOT auto-load sess_1
+    window.sessionStorage.setItem("anchor.activeSessionId", "sess_1");
+    const loadedIdsHome: string[] = [];
+    useBridgeClient({
+      fetchImpl: createBasicAppFetch((id) => loadedIdsHome.push(id)),
+      WebSocketImpl: StubWs as unknown as WebSocketConstructor,
+      autoReconnect: false,
+    });
+    const homeRouter = createMemoryAppRouter();
+    await homeRouter.push("/");
+    await homeRouter.isReady();
+
+    const homeApp = mount(App, { global: { plugins: [homeRouter] } });
+    mountedWrappers.push(homeApp);
+    await vi.waitFor(() =>
+      expect(homeApp.find('[data-testid="quick-examples"]').exists()).toBe(true),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(loadedIdsHome).toEqual([]);
+    expect(homeApp.find('[data-testid="research-home"]').exists()).toBe(true);
+
+    homeApp.unmount();
+    mountedWrappers.pop();
+    resetBridgeClient();
+
+    // TC-F4-02: "/sessions/sess_1" restores sess_1
+    const loadedIdsSession: string[] = [];
+    useBridgeClient({
+      fetchImpl: createBasicAppFetch((id) => loadedIdsSession.push(id)),
+      WebSocketImpl: StubWs as unknown as WebSocketConstructor,
+      autoReconnect: false,
+    });
+    const sessionRouter = createMemoryAppRouter();
+    await sessionRouter.push("/sessions/sess_1");
+    await sessionRouter.isReady();
+
+    const sessionApp = mount(App, { global: { plugins: [sessionRouter] } });
+    mountedWrappers.push(sessionApp);
+    await vi.waitFor(() => expect(loadedIdsSession).toContain("sess_1"));
+    await vi.waitFor(() =>
+      expect(sessionApp.find('[data-testid="report-view"]').exists()).toBe(true),
+    );
+    window.sessionStorage.removeItem("anchor.activeSessionId");
+  });
+
+  it("TC-F5-01 ~ TC-F5-04: home 6 quick examples include 2 novice plain-language cards and reset on non-novice / goHome / createSession", async () => {
+    class StubWs implements BridgeWebSocket {
+      readyState = 1;
+      send(): void {}
+      close(): void {}
+    }
+
+    // TC-F5-04 part 1: ChatComposer controlled v-model:plainLanguage emits update:plainLanguage
+    const emittedPlain: boolean[] = [];
+    const composer = mount(ChatComposer, {
+      props: {
+        modelValue: "测试问题",
+        plainLanguage: false,
+        "onUpdate:plainLanguage": (val: boolean) => {
+          emittedPlain.push(val);
+          void composer.setProps({ plainLanguage: val });
+        },
+      },
+    });
+    mountedWrappers.push(composer);
+    const controlledToggle = composer.get('[data-testid="plain-language-toggle"]');
+    expect(controlledToggle.attributes("aria-pressed")).toBe("false");
+    await controlledToggle.trigger("click");
+    await nextTick();
+    expect(emittedPlain).toEqual([true]);
+    expect(controlledToggle.attributes("aria-pressed")).toBe("true");
+
+    // Full App integration for TC-F5-01 ~ TC-F5-04
+    const createdPayloads: Array<Record<string, unknown>> = [];
+    useBridgeClient({
+      fetchImpl: createBasicAppFetch(undefined, (body) => createdPayloads.push(body)),
+      WebSocketImpl: StubWs as unknown as WebSocketConstructor,
+      autoReconnect: false,
+    });
+    const router = createMemoryAppRouter();
+    await router.push("/");
+    await router.isReady();
+
+    const app = mount(App, { global: { plugins: [router] } });
+    mountedWrappers.push(app);
+    await vi.waitFor(() => expect(app.find('[data-testid="quick-examples"]').exists()).toBe(true));
+
+    // TC-F5-01: 6 cards total, [2] and [3] are novice ("新手入门")
+    for (let i = 0; i < 6; i += 1) {
+      expect(app.find(`[data-testid="quick-example-${i}"]`).exists()).toBe(true);
+    }
+    expect(app.find('[data-testid="quick-example-6"]').exists()).toBe(false);
+    expect(app.get('[data-testid="quick-example-2"]').text()).toContain("新手入门");
+    expect(app.get('[data-testid="quick-example-3"]').text()).toContain("新手入门");
+
+    // TC-F5-02: clicking quick-example-2 populates prompt, NVDA ticker, risk-assessment skill, and enables plainLanguage
+    await app.get('[data-testid="quick-example-2"]').trigger("click");
+    await nextTick();
+    const promptInput = app.get<HTMLTextAreaElement>('[data-testid="research-prompt-input"]');
+    const tickerInput = app.get<HTMLInputElement>('[data-testid="research-ticker-input"]');
+    expect(promptInput.element.value).toContain("3 万元");
+    expect(tickerInput.element.value).toBe("NVDA");
+    expect(app.get('[data-testid="selected-skill-chip"]').text()).toContain("风险评估");
+    expect(app.get('[data-testid="plain-language-toggle"]').attributes("aria-pressed")).toBe(
+      "true",
+    );
+
+    // TC-F5-03: clicking quick-example-0 resets plainLanguage to false
+    await app.get('[data-testid="quick-example-0"]').trigger("click");
+    await nextTick();
+    expect(app.get('[data-testid="plain-language-toggle"]').attributes("aria-pressed")).toBe(
+      "false",
+    );
+
+    // TC-F5-04 part 2: submit novice example -> createSession succeeds -> returning home resets plainLanguage to false
+    await app.get('[data-testid="quick-example-3"]').trigger("click");
+    await nextTick();
+    expect(app.get('[data-testid="plain-language-toggle"]').attributes("aria-pressed")).toBe(
+      "true",
+    );
+    await app.get('[data-testid="new-research-form"]').trigger("submit");
+    await vi.waitFor(() => expect(createdPayloads.length).toBe(1));
+    expect(createdPayloads[0]?.plainLanguage).toBe(true);
+    expect(createdPayloads[0]?.skillId).toBe("company-snapshot");
+
+    // Navigate back home via sidebar new-research button -> plainLanguage is reset to false
+    await app.get('[data-testid="new-research-btn"]').trigger("click");
+    await vi.waitFor(() => expect(app.find('[data-testid="research-home"]').exists()).toBe(true));
+    expect(app.get('[data-testid="plain-language-toggle"]').attributes("aria-pressed")).toBe(
+      "false",
+    );
   });
 });
