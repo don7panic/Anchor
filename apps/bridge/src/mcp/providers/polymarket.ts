@@ -304,7 +304,9 @@ export async function fetchPolymarketPredictionMarkets(
     });
   }
 
-  const observedAt = (options.now ?? (() => new Date()))().toISOString();
+  const observedAtDate = (options.now ?? (() => new Date()))();
+  const observedAt = observedAtDate.toISOString();
+  const observedAtMs = observedAtDate.getTime();
   const gaps = new Map<string, number>();
   const events = Array.isArray(body.events) ? body.events : [];
   const directMarkets = Array.isArray(body.markets) ? body.markets : [];
@@ -318,7 +320,7 @@ export async function fetchPolymarketPredictionMarkets(
     }
     const rawMarkets = Array.isArray(eventValue.markets) ? eventValue.markets : [];
     for (const rawMarket of rawMarkets) {
-      const market = toMarket(eventValue, rawMarket, observedAt, sourceUrl, Date.now(), gaps);
+      const market = toMarket(eventValue, rawMarket, observedAt, sourceUrl, observedAtMs, gaps);
       if (!market) continue;
       if (seen.has(market.id)) {
         addGap(gaps, "duplicate_market");
