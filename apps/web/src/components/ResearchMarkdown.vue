@@ -46,29 +46,119 @@ const missing = computed(() => new Set(props.missingCitations));
 
 const EVIDENCE_ID_PATTERN = /^ev_[0-9a-f]{8}$/;
 const CJK_PUNCT_LEADING_SPACE_RE = /^[ \t]+(?=[。，；：！？、])/;
+const BRACKETED_URL_RE =
+  /(?<!!)\[\s*(https?:\/\/[^\s\[\]<>|]+)\s*\](?!\s*[\(:]|\[(?!(?:\s*https?:\/\/)))/gi;
+const randomToken =
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+const bracketedUrlMarker = `__anchor_bracketed_url_${customId}_${randomToken}__`;
+const escapedBracketedUrlMarker = bracketedUrlMarker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const PILL_CJK_PUNCT_RE = new RegExp(
+  `[ \\t]*(\\[[^\\[\\]]+\\]\\(<[^<>]+> "${escapedBracketedUrlMarker}"\\))[ \\t]*([。，；：！？、])`,
+  "g",
+);
+
+function formatBracketedUrlLabel(safeUrl: string): string {
+  const host = new URL(safeUrl).hostname.replace(/^www\./i, "").replace(/[\[\]]/g, "");
+  return host || "外部来源";
+}
+
+function transformOutsideInlineCode(line: string, transform: (plain: string) => string): string {
+  let result = "";
+  let plainStart = 0;
+  let i = 0;
+  const unclosedLengths = new Set<number>();
+
+  while (i < line.length) {
+    if (line[i] !== "`") {
+      i += 1;
+      continue;
+    }
+    let tickEnd = i;
+    while (tickEnd < line.length && line[tickEnd] === "`") {
+      tickEnd += 1;
+    }
+    const tickLen = tickEnd - i;
+
+    if (unclosedLengths.has(tickLen)) {
+      i = tickEnd;
+      continue;
+    }
+
+    let scan = tickEnd;
+    let closeEnd = -1;
+    while (scan < line.length) {
+      if (line[scan] !== "`") {
+        scan += 1;
+        continue;
+      }
+      let runEnd = scan;
+      while (runEnd < line.length && line[runEnd] === "`") {
+        runEnd += 1;
+      }
+      if (runEnd - scan === tickLen) {
+        closeEnd = runEnd;
+        break;
+      }
+      scan = runEnd;
+    }
+
+    if (closeEnd === -1) {
+      unclosedLengths.add(tickLen);
+      i = tickEnd;
+      continue;
+    }
+
+    result += transform(line.slice(plainStart, i));
+    result += line.slice(i, closeEnd);
+    i = closeEnd;
+    plainStart = closeEnd;
+  }
+
+  if (plainStart < line.length) {
+    result += transform(line.slice(plainStart));
+  }
+  return result;
+}
 
 function normalizeMarkdownCitations(raw: string): string {
   const lines = raw.split(/\r?\n/);
-  let inFence = false;
+  let fence: { char: "`" | "~"; len: number } | null = null;
   return lines
     .map((line) => {
-      if (line.trimStart().startsWith("```")) {
-        inFence = !inFence;
+      if (fence) {
+        const closeRe = new RegExp(`^\\s{0,3}${fence.char}{${fence.len},}\\s*$`);
+        if (closeRe.test(line)) {
+          fence = null;
+        }
         return line;
       }
-      if (inFence) return line;
-      // Preserve inline code spans while normalizing angle-bracketed <ev_...> tags and stray CJK punctuation spaces
-      return line
-        .split(/(`[^`]*`)/g)
-        .map((segment, idx) => {
-          if (idx % 2 === 1) return segment;
-          return segment
-            .replace(/<\s*(ev_[0-9a-f]{8})\s*>/gi, "[$1]")
-            .replace(/(\[(?:\s*ev_[0-9a-f]{8}\s*[,;]?)+\])[ \t]+([。，；：！？、])/gi, "$1$2")
-            .replace(/[ \t]+(\[(?:\s*ev_[0-9a-f]{8}\s*[,;]?)+\])([。，；：！？、])/gi, "$1$2")
-            .replace(/[ \t]+([。，；：！？、])/g, "$1");
-        })
-        .join("");
+      const openMatch = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
+      if (openMatch?.[1]) {
+        const marker = openMatch[1];
+        const info = openMatch[2] ?? "";
+        if (marker[0] === "~" || !info.includes("`")) {
+          fence = { char: marker[0] as "`" | "~", len: marker.length };
+          return line;
+        }
+      }
+      // Preserve inline code spans while normalizing angle-bracketed <ev_...> tags,
+      // bracketed bare URLs, and stray CJK punctuation spaces.
+      return transformOutsideInlineCode(line, (segment) =>
+        segment
+          .replace(/<\s*(ev_[0-9a-f]{8})\s*>/gi, "[$1]")
+          .replace(BRACKETED_URL_RE, (match, rawUrl: string) => {
+            const safeUrl = sanitizeUrl(rawUrl);
+            if (!safeUrl) return match;
+            const label = formatBracketedUrlLabel(safeUrl);
+            return `[${label}](<${safeUrl}> "${bracketedUrlMarker}")`;
+          })
+          .replace(PILL_CJK_PUNCT_RE, "$1$2")
+          .replace(/(\[(?:\s*ev_[0-9a-f]{8}\s*[,;]?)+\])[ \t]+([。，；：！？、])/gi, "$1$2")
+          .replace(/[ \t]+(\[(?:\s*ev_[0-9a-f]{8}\s*[,;]?)+\])([。，；：！？、])/gi, "$1$2")
+          .replace(/[ \t]+([。，；：！？、])/g, "$1"),
+      );
     })
     .join("\n");
 }
@@ -209,8 +299,18 @@ function textWithCitations(text: string): RenderedNode[] {
 }
 
 const Text = defineComponent({
-  props: { node: { type: Object as () => { content: string }, required: true } },
-  setup: (p) => () => h("span", textWithCitations(p.node.content)),
+  props: {
+    node: {
+      type: Object as () => { type?: string; content?: string; code?: string },
+      required: true,
+    },
+  },
+  setup: (p) => () => {
+    if (p.node.type === "code_block") {
+      return h("pre", [h("code", p.node.code ?? "")]);
+    }
+    return h("span", textWithCitations(p.node.content ?? ""));
+  },
 });
 const Reference = defineComponent({
   props: { node: { type: Object as () => { raw: string }, required: true } },
@@ -319,6 +419,25 @@ function renderLinkChild(node: ParsedNode): RenderedNode[] {
 
 function renderLink(node: ResearchLink): VNode {
   if (node.markup === "html") return h("span", safeHtml(node.raw));
+  if (node.title === bracketedUrlMarker) {
+    const safeHref = sanitizeUrl(node.href);
+    if (!safeHref) return h("span", node.children.flatMap(renderLinkChild));
+    const label = formatBracketedUrlLabel(safeHref);
+    return h(
+      "a",
+      {
+        href: safeHref,
+        target: "_blank",
+        rel: "noopener noreferrer",
+        title: safeHref,
+        "aria-label": `打开外部来源 ${label}`,
+        class: "research-source-pill",
+        "data-testid": "bracketed-source-link",
+        "data-bracketed-source-link": "",
+      },
+      [h("span", { class: "research-source-pill-label" }, label)],
+    );
+  }
   return linkWithCitations(
     node.children.flatMap(renderLinkChild),
     node.href,
@@ -421,7 +540,7 @@ function isNumericTableCell(rawText: string): "numeric" | "placeholder" | "text"
 function extractCleanCellText(cell: HTMLElement): string {
   const clone = cell.cloneNode(true) as HTMLElement;
   for (const el of clone.querySelectorAll(
-    'button, sup, [data-citation-group], [data-testid^="citation-badge-"], [data-missing-citation], [data-pending-citation]',
+    'button, sup, [data-citation-group], [data-testid^="citation-badge-"], [data-missing-citation], [data-pending-citation], [data-bracketed-source-link]',
   )) {
     el.remove();
   }
@@ -579,6 +698,44 @@ onBeforeUnmount(() => removeCustomComponents(customId));
   color: hsl(var(--primary));
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+.research-markdown :deep(a.research-source-pill) {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.15rem;
+  vertical-align: -0.15em;
+  max-width: 14rem;
+  margin-left: 0.15rem;
+  margin-right: 0.1rem;
+  padding: 0.05rem 0.4rem;
+  border-radius: 9999px;
+  border: 1px solid hsl(var(--border) / 0.85);
+  background: hsl(var(--muted) / 0.55);
+  color: hsl(var(--muted-foreground));
+  font-size: 0.78em;
+  line-height: 1.35;
+  text-decoration: none;
+  transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease;
+}
+.research-markdown :deep(a.research-source-pill:hover) {
+  border-color: hsl(var(--primary) / 0.45);
+  background: hsl(var(--primary) / 0.1);
+  color: hsl(var(--primary));
+}
+.research-markdown :deep(a.research-source-pill:focus-visible) {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 1px;
+}
+.research-markdown :deep(.research-source-pill-label) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.research-markdown :deep(a.research-source-pill::after) {
+  content: "↗";
+  font-size: 0.85em;
+  opacity: 0.7;
+  flex-shrink: 0;
 }
 .research-markdown :deep(pre),
 .research-markdown :deep(.table-wrapper),
