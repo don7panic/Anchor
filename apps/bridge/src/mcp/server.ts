@@ -28,6 +28,7 @@ import {
   executeQuantTool,
   isQuantToolName,
 } from "./compute-tools.js";
+import type { FuyaoLifecycle } from "./fuyao-lifecycle.js";
 import type { LongportLifecycle } from "./longport-lifecycle.js";
 import {
   type PassthroughMcpProxy,
@@ -46,6 +47,27 @@ import {
   MIN_FUND_FLOW_DAYS,
   fetchEastmoneyFundFlow,
 } from "./providers/eastmoney-fund-flow.js";
+import {
+  ANNOUNCEMENT_CATEGORIES,
+  type AnnouncementCategory,
+  DEFAULT_ANNOUNCEMENTS_LIMIT,
+  DEFAULT_ANNOUNCEMENTS_PAGE,
+  DEFAULT_FUNDAMENTALS_PERIODS,
+  EASTMONEY_ANNOUNCEMENTS_SOURCE,
+  EASTMONEY_FUNDAMENTALS_SOURCE,
+  type EastmoneyAnnouncementsOptions,
+  type EastmoneyAnnouncementsResult,
+  type EastmoneyFundamentalsOptions,
+  type EastmoneyFundamentalsResult,
+  MAX_ANNOUNCEMENTS_LIMIT,
+  MAX_ANNOUNCEMENTS_PAGE,
+  MAX_FUNDAMENTALS_PERIODS,
+  MIN_ANNOUNCEMENTS_LIMIT,
+  MIN_ANNOUNCEMENTS_PAGE,
+  MIN_FUNDAMENTALS_PERIODS,
+  fetchEastmoneyAnnouncements,
+  fetchEastmoneyFundamentals,
+} from "./providers/eastmoney-fundamentals.js";
 import {
   ALL_MACRO_SERIES_IDS,
   MARKET_PRESET_NAMES,
@@ -143,6 +165,8 @@ const DEDUP_CACHEABLE_TOOLS: ReadonlySet<string> = new Set([
   "yahoo_comps",
   "yahoo_news",
   "eastmoney_fund_flow",
+  "cn_hk_fundamentals",
+  "cn_hk_announcements",
   "longport_financial_report",
   "longport_financial_report_latest",
   "longport_filings",
@@ -301,6 +325,12 @@ export interface BuiltinDataProviders {
   yahooPriceHistory?: (ticker: string, options?: YahooPriceHistoryOptions) => Promise<unknown>;
   marketRouter?: MarketRouterProviders | undefined;
   eastmoneyFundFlow?: (options: EastmoneyFundFlowOptions) => Promise<EastmoneyFundFlowResult>;
+  eastmoneyFundamentals?: (
+    options: EastmoneyFundamentalsOptions,
+  ) => Promise<EastmoneyFundamentalsResult>;
+  eastmoneyAnnouncements?: (
+    options: EastmoneyAnnouncementsOptions,
+  ) => Promise<EastmoneyAnnouncementsResult>;
   marketView?: (options?: MarketViewOptions) => Promise<unknown>;
   macroSeries?: (options: MacroSeriesOptions) => Promise<unknown>;
   predictionMarkets?: (options: PredictionMarketSearchOptions) => Promise<unknown>;
@@ -322,6 +352,7 @@ export interface AnchorMcpHttpServerOptions {
   passthroughProxy?: PassthroughMcpProxy | undefined;
   passthroughProxies?: readonly PassthroughMcpProxy[] | undefined;
   longport?: LongportLifecycle | undefined;
+  fuyao?: FuyaoLifecycle | undefined;
   onEvidenceRecorded?: ((record: EvidenceRecord) => void) | undefined;
   onToolCalled?: ((event: McpToolCalledEvent) => void) | undefined;
   onDataSourceError?: ((event: McpDataSourceErrorEvent) => void) | undefined;
@@ -580,6 +611,69 @@ const BUILTIN_TOOLS: readonly McpToolDefinition[] = [
           minimum: MIN_FUND_FLOW_DAYS,
           maximum: MAX_FUND_FLOW_DAYS,
           description: `Number of recent points to return (${MIN_FUND_FLOW_DAYS}–${MAX_FUND_FLOW_DAYS}, default ${DEFAULT_FUND_FLOW_DAYS}).`,
+        },
+      },
+      required: ["ticker"],
+    },
+  },
+  {
+    name: "cn_hk_fundamentals",
+    description:
+      "Fetch free Eastmoney multi-period core financial indicators (revenue, profit, EPS, ROE, margins, leverage, cash flow ratios) plus optional A-share earnings forecasts for A-shares (SH/SZ/BJ) and HK equities. For HK equities, reportingCurrency is null (reporting_currency_unverified) and valuationCurrency is HKD — never mix unverified financial statement figures with HKD valuation. Automatically persisted as ev_<8hex>.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ticker: {
+          type: "string",
+          maxLength: 32,
+          description:
+            "A-share or HK equity symbol (e.g. 600519.SS, 000001.SZ, 835185.BJ, 0700.HK).",
+        },
+        periods: {
+          type: "integer",
+          minimum: MIN_FUNDAMENTALS_PERIODS,
+          maximum: MAX_FUNDAMENTALS_PERIODS,
+          description: `Number of recent reporting periods (${MIN_FUNDAMENTALS_PERIODS}–${MAX_FUNDAMENTALS_PERIODS}, default ${DEFAULT_FUNDAMENTALS_PERIODS}).`,
+        },
+        includeForecast: {
+          type: "boolean",
+          description:
+            "Whether to include A-share earnings forecasts (default true; ignored for HK equities).",
+        },
+      },
+      required: ["ticker"],
+    },
+  },
+  {
+    name: "cn_hk_announcements",
+    description:
+      "Fetch free Eastmoney official announcement metadata (title, noticeDate, publishedAt, categories, official detail URL) for A-shares (SH/SZ/CYB/BJ) and HK equities. Full text and PDFs are unavailable (coverage.gaps always includes full_text_unavailable). Automatically persisted as ev_<8hex>.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ticker: {
+          type: "string",
+          maxLength: 32,
+          description:
+            "A-share or HK equity symbol (e.g. 600519.SS, 000001.SZ, 835185.BJ, 0700.HK).",
+        },
+        limit: {
+          type: "integer",
+          minimum: MIN_ANNOUNCEMENTS_LIMIT,
+          maximum: MAX_ANNOUNCEMENTS_LIMIT,
+          description: `Number of announcements per page (${MIN_ANNOUNCEMENTS_LIMIT}–${MAX_ANNOUNCEMENTS_LIMIT}, default ${DEFAULT_ANNOUNCEMENTS_LIMIT}).`,
+        },
+        page: {
+          type: "integer",
+          minimum: MIN_ANNOUNCEMENTS_PAGE,
+          maximum: MAX_ANNOUNCEMENTS_PAGE,
+          description: `Page index (${MIN_ANNOUNCEMENTS_PAGE}–${MAX_ANNOUNCEMENTS_PAGE}, default ${DEFAULT_ANNOUNCEMENTS_PAGE}).`,
+        },
+        category: {
+          type: "string",
+          enum: [...ANNOUNCEMENT_CATEGORIES],
+          description:
+            'Announcement category filter: "all" (default), "financial_report", "major_event", or "financing" (A-shares only; HK always returns all).',
         },
       },
       required: ["ticker"],
@@ -1076,6 +1170,9 @@ function createSpecialistToolAllowlist(role: SpecialistRole): ReadonlySet<string
 }
 
 function isToolAllowedForRun(run: RunContext, toolName: string): boolean {
+  if (run.specialistRole && toolName.startsWith("ths_fuyao_")) {
+    return false;
+  }
   return run.specialistToolAllowlist?.has(toolName) ?? true;
 }
 
@@ -1739,6 +1836,10 @@ export class AnchorMcpHttpServer {
         const longportTools = await this.options.longport.listTools();
         tools.push(...longportTools.filter((tool) => isToolAllowedForRun(run, tool.name)));
       }
+      if (this.options.fuyao) {
+        const fuyaoTools = await this.options.fuyao.listTools();
+        tools.push(...fuyaoTools.filter((tool) => isToolAllowedForRun(run, tool.name)));
+      }
       run.toolsListed = true;
       return { tools };
     });
@@ -2151,6 +2252,10 @@ export class AnchorMcpHttpServer {
         return await this.handleYahooComps(run, rawArgs);
       case "eastmoney_fund_flow":
         return await this.handleEastmoneyFundFlow(run, rawArgs);
+      case "cn_hk_fundamentals":
+        return await this.handleCnHkFundamentals(run, rawArgs);
+      case "cn_hk_announcements":
+        return await this.handleCnHkAnnouncements(run, rawArgs);
       case "markets":
         return await this.handleMarkets(run, rawArgs);
       case "prediction_markets":
@@ -3415,6 +3520,161 @@ export class AnchorMcpHttpServer {
     }
   }
 
+  private async handleCnHkFundamentals(
+    run: RunContext,
+    rawArgs: Record<string, unknown>,
+  ): Promise<InternalToolExecution> {
+    const tool = "cn_hk_fundamentals";
+    const source = EASTMONEY_FUNDAMENTALS_SOURCE;
+    const ticker = typeof rawArgs.ticker === "string" ? rawArgs.ticker.trim() : "";
+    const periods = rawArgs.periods;
+    const includeForecast = rawArgs.includeForecast;
+
+    const validTicker = ticker.length > 0 && ticker.length <= 32;
+    const validPeriods =
+      periods === undefined ||
+      (typeof periods === "number" &&
+        Number.isInteger(periods) &&
+        periods >= MIN_FUNDAMENTALS_PERIODS &&
+        periods <= MAX_FUNDAMENTALS_PERIODS);
+    const validIncludeForecast =
+      includeForecast === undefined || typeof includeForecast === "boolean";
+
+    if (!validTicker || !validPeriods || !validIncludeForecast) {
+      return {
+        result: textResult(
+          {
+            error: `Invalid cn_hk_fundamentals arguments: expected ticker (1–32 chars), optional periods (${MIN_FUNDAMENTALS_PERIODS}–${MAX_FUNDAMENTALS_PERIODS}), and optional boolean includeForecast.`,
+            code: "INVALID_ARGUMENTS",
+          },
+          true,
+        ),
+        failed: true,
+        errorMessage: "Invalid cn_hk_fundamentals arguments",
+      };
+    }
+
+    try {
+      const provider =
+        this.options.providers?.eastmoneyFundamentals ??
+        ((opts: EastmoneyFundamentalsOptions): Promise<EastmoneyFundamentalsResult> =>
+          fetchEastmoneyFundamentals(opts));
+      const result = await provider({
+        ticker,
+        ...(periods !== undefined ? { periods } : {}),
+        ...(includeForecast !== undefined ? { includeForecast } : {}),
+        now: this.now,
+      });
+
+      if (result.coverage.empty || result.periods.length === 0) {
+        return this.recordDataGap(
+          run,
+          tool,
+          source,
+          rawArgs,
+          new DataSourceError({
+            source,
+            message: `Eastmoney fundamentals returned no readable periods for "${result.ticker}" (${result.coverage.gaps.join(", ") || "empty_result"}).`,
+            guidance:
+              "东方财富未返回该标的的有效财务指标记录（可能为新上市、退市或暂无财务覆盖）。",
+          }),
+        );
+      }
+
+      return this.recordAndFormatDataTool(
+        run,
+        tool,
+        source,
+        expectedMarketTitle("eastmoney", "fundamentals", result.ticker),
+        result,
+      );
+    } catch (error) {
+      return this.recordDataGap(run, tool, source, rawArgs, error);
+    }
+  }
+
+  private async handleCnHkAnnouncements(
+    run: RunContext,
+    rawArgs: Record<string, unknown>,
+  ): Promise<InternalToolExecution> {
+    const tool = "cn_hk_announcements";
+    const source = EASTMONEY_ANNOUNCEMENTS_SOURCE;
+    const ticker = typeof rawArgs.ticker === "string" ? rawArgs.ticker.trim() : "";
+    const limit = rawArgs.limit;
+    const page = rawArgs.page;
+    const category = rawArgs.category;
+
+    const validTicker = ticker.length > 0 && ticker.length <= 32;
+    const validLimit =
+      limit === undefined ||
+      (typeof limit === "number" &&
+        Number.isInteger(limit) &&
+        limit >= MIN_ANNOUNCEMENTS_LIMIT &&
+        limit <= MAX_ANNOUNCEMENTS_LIMIT);
+    const validPage =
+      page === undefined ||
+      (typeof page === "number" &&
+        Number.isInteger(page) &&
+        page >= MIN_ANNOUNCEMENTS_PAGE &&
+        page <= MAX_ANNOUNCEMENTS_PAGE);
+    const validCategory =
+      category === undefined ||
+      (typeof category === "string" &&
+        (ANNOUNCEMENT_CATEGORIES as readonly string[]).includes(category));
+
+    if (!validTicker || !validLimit || !validPage || !validCategory) {
+      return {
+        result: textResult(
+          {
+            error: `Invalid cn_hk_announcements arguments: expected ticker (1–32 chars), optional limit (${MIN_ANNOUNCEMENTS_LIMIT}–${MAX_ANNOUNCEMENTS_LIMIT}), optional page (${MIN_ANNOUNCEMENTS_PAGE}–${MAX_ANNOUNCEMENTS_PAGE}), and optional category (${ANNOUNCEMENT_CATEGORIES.join("|")}).`,
+            code: "INVALID_ARGUMENTS",
+          },
+          true,
+        ),
+        failed: true,
+        errorMessage: "Invalid cn_hk_announcements arguments",
+      };
+    }
+
+    try {
+      const provider =
+        this.options.providers?.eastmoneyAnnouncements ??
+        ((opts: EastmoneyAnnouncementsOptions): Promise<EastmoneyAnnouncementsResult> =>
+          fetchEastmoneyAnnouncements(opts));
+      const result = await provider({
+        ticker,
+        ...(limit !== undefined ? { limit } : {}),
+        ...(page !== undefined ? { page } : {}),
+        ...(category !== undefined ? { category: category as AnnouncementCategory } : {}),
+        now: this.now,
+      });
+
+      if (result.coverage.empty || result.items.length === 0) {
+        return this.recordDataGap(
+          run,
+          tool,
+          source,
+          rawArgs,
+          new DataSourceError({
+            source,
+            message: `Eastmoney announcements returned no readable items for "${result.ticker}" (${result.coverage.gaps.join(", ") || "empty_result"}).`,
+            guidance: "东方财富未返回该标的的有效官方公告记录（可能该分类或页码下暂无公告）。",
+          }),
+        );
+      }
+
+      return this.recordAndFormatDataTool(
+        run,
+        tool,
+        source,
+        expectedMarketTitle("eastmoney", "announcements", result.ticker),
+        result,
+      );
+    } catch (error) {
+      return this.recordDataGap(run, tool, source, rawArgs, error);
+    }
+  }
+
   private async handleYahooCorporateActions(
     run: RunContext,
     rawArgs: Record<string, unknown>,
@@ -4186,8 +4446,13 @@ export class AnchorMcpHttpServer {
     toolName: string,
     rawArgs: Record<string, unknown>,
   ): Promise<InternalToolExecution> {
-    const managedProxy = this.options.longport?.activeProxy;
-    const proxies = [...this.proxies, ...(managedProxy ? [managedProxy] : [])];
+    const longportProxy = this.options.longport?.activeProxy;
+    const fuyaoProxy = this.options.fuyao?.activeProxy;
+    const proxies = [
+      ...this.proxies,
+      ...(longportProxy ? [longportProxy] : []),
+      ...(fuyaoProxy ? [fuyaoProxy] : []),
+    ];
     if (BUILTIN_TOOL_NAMES.has(toolName) || proxies.length === 0) {
       return {
         result: textResult({ error: `Unknown tool "${toolName}".`, code: "UNKNOWN_TOOL" }, true),

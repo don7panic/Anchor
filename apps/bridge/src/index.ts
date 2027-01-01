@@ -10,6 +10,7 @@ import {
 import type { AcpSessionRunnerOptions } from "./acp/session-runner.js";
 import { CredentialsStore } from "./config/credentials.js";
 import { AnchorRepository } from "./db/repository.js";
+import { FuyaoLifecycle } from "./mcp/fuyao-lifecycle.js";
 import { LongbridgeOAuth } from "./mcp/longbridge-oauth.js";
 import { LongportLifecycle } from "./mcp/longport-lifecycle.js";
 import type { PassthroughMcpProxy } from "./mcp/passthrough-proxy.js";
@@ -68,6 +69,7 @@ export interface StartAnchorBridgeOptions {
   providers?: BuiltinDataProviders | undefined;
   passthroughProxies?: readonly PassthroughMcpProxy[] | undefined;
   longportFetch?: typeof fetch | undefined;
+  fuyaoFetch?: typeof fetch | undefined;
   discoveryHomeDir?: string | undefined;
   detectAgents?: (() => readonly (DetectedAgent | PreflightAgent)[]) | undefined;
   createRunner?: ((options: AcpSessionRunnerOptions) => AcpSessionRunnerLike) | undefined;
@@ -105,6 +107,7 @@ export async function startAnchorBridge(
   const reconciledCount = repository.reconcileInterruptedSessions();
   const credentialsStore = new CredentialsStore(options.credentialsPath);
   const longport = new LongportLifecycle(credentialsStore, repository, options.longportFetch);
+  const fuyao = new FuyaoLifecycle(credentialsStore, repository, options.fuyaoFetch);
   const longbridgeOAuth = new LongbridgeOAuth(credentialsStore, options.longportFetch ?? fetch);
 
   const refs: { runManager?: RunManager; server?: AnchorHttpWsServer } = {};
@@ -113,6 +116,7 @@ export async function startAnchorBridge(
   const mcpOptions: AnchorMcpHttpServerOptions = {
     repository,
     longport,
+    fuyao,
     ...(requestedPort > 0 ? { expectedPort: requestedPort } : {}),
     ...(options.maxToolCalls !== undefined ? { maxToolCalls: options.maxToolCalls } : {}),
     ...(options.skillsDir !== undefined ? { skillsDir: options.skillsDir } : {}),
@@ -166,6 +170,7 @@ export async function startAnchorBridge(
     repository,
     credentialsStore,
     longport,
+    fuyao,
     longbridgeOAuth,
     discoveryHomeDir: options.discoveryHomeDir,
     mcpServer,
@@ -196,6 +201,7 @@ export async function startAnchorBridge(
   // Synchronize actual bound port (important when port === 0) into embedded MCP server options
   mcpOptions.expectedPort = listenInfo.port;
   void longport.refresh();
+  void fuyao.refresh();
 
   let closed = false;
   const close = async (): Promise<void> => {
@@ -205,6 +211,7 @@ export async function startAnchorBridge(
     closed = true;
     try {
       await longport.close();
+      await fuyao.close();
       await runManager.shutdown();
       await server.close();
       await mcpServer.close();
