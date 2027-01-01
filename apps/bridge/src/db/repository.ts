@@ -16,6 +16,12 @@ import {
   type SessionStatus,
   type SessionTurn,
   type SessionTurnStatus,
+  type ThesisAssumption,
+  type ThesisRating,
+  type ThesisRecord,
+  type ThesisReviewOutcome,
+  type ThesisStatus,
+  type UpdateThesisRequest,
   WORKBENCH_SCHEMA_VERSION,
   type WorkbenchEvent,
   clarificationAnswerSchema,
@@ -23,6 +29,7 @@ import {
   clarificationSetSchema,
   reportBundleSchema,
   researchPreferenceSchema,
+  thesisSchema,
   workbenchEventSchema,
 } from "@anchor/shared";
 import type Database from "better-sqlite3";
@@ -89,6 +96,27 @@ export interface CreateTurnInput {
 export interface UpdateTurnStatusOptions {
   reportSnapshotId?: string | null;
   completedAt?: string | null;
+}
+
+export interface ListThesesFilters {
+  status?: ThesisStatus;
+  symbol?: string;
+}
+
+export interface CreateThesisInput {
+  id?: string;
+  symbol: string;
+  name?: string | null | undefined;
+  rating: ThesisRating;
+  coreClaim: string;
+  assumptions?: ThesisAssumption[];
+  killCriteria?: string[];
+  baselinePrice?: number | null | undefined;
+  baselineCurrency?: ThesisRecord["baselineCurrency"] | undefined;
+  baselineAt?: string | null | undefined;
+  sourceSessionId?: string | null | undefined;
+  sourceTurnId?: string | null | undefined;
+  now?: string;
 }
 
 interface SessionRow {
@@ -159,6 +187,27 @@ interface ClarificationSetRow {
   answered_at: string | null;
   expires_at: string | null;
   answers_json?: string | null;
+}
+
+interface ThesisRow {
+  id: string;
+  symbol: string;
+  name: string | null;
+  rating: ThesisRating;
+  core_claim: string;
+  assumptions_json: string;
+  kill_criteria_json: string;
+  baseline_price: number | null;
+  baseline_currency: ThesisRecord["baselineCurrency"];
+  baseline_at: string | null;
+  source_session_id: string | null;
+  source_turn_id: string | null;
+  status: ThesisStatus;
+  review_outcome: ThesisReviewOutcome | null;
+  review_note: string | null;
+  created_at: string;
+  updated_at: string;
+  archived_at: string | null;
 }
 
 function isClarificationExpired(expiresAt: string | null, nowMs: number): boolean {
@@ -307,6 +356,47 @@ function mapTurnRow(row: SessionTurnRow): SessionTurn {
     ...(row.requested_config ? { requestedConfig: JSON.parse(row.requested_config) } : {}),
     ...(row.actual_config ? { actualConfig: JSON.parse(row.actual_config) } : {}),
     ...(row.plain_language === 1 ? { plainLanguage: true } : {}),
+  };
+}
+
+function parseAssumptionsJson(raw: string): ThesisAssumption[] {
+  try {
+    const parsed = thesisSchema.shape.assumptions.safeParse(JSON.parse(raw) as unknown);
+    return parsed.success ? parsed.data : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseKillCriteriaJson(raw: string): string[] {
+  try {
+    const parsed = thesisSchema.shape.killCriteria.safeParse(JSON.parse(raw) as unknown);
+    return parsed.success ? parsed.data : [];
+  } catch {
+    return [];
+  }
+}
+
+function mapThesisRow(row: ThesisRow): ThesisRecord {
+  return {
+    id: row.id,
+    symbol: row.symbol,
+    name: row.name,
+    rating: row.rating,
+    coreClaim: row.core_claim,
+    assumptions: parseAssumptionsJson(row.assumptions_json),
+    killCriteria: parseKillCriteriaJson(row.kill_criteria_json),
+    baselinePrice: row.baseline_price,
+    baselineCurrency: row.baseline_currency,
+    baselineAt: row.baseline_at,
+    sourceSessionId: row.source_session_id,
+    sourceTurnId: row.source_turn_id,
+    status: row.status,
+    reviewOutcome: row.review_outcome,
+    reviewNote: row.review_note,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    archivedAt: row.archived_at,
   };
 }
 
@@ -1044,6 +1134,201 @@ export class AnchorRepository {
       .get(sessionId) as ReportSnapshotRow | undefined;
 
     return row ? mapReportSnapshotRow(row) : null;
+  }
+
+  listTheses(filters?: ListThesesFilters): ThesisRecord[] {
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+
+    if (filters?.status !== undefined) {
+      conditions.push("status = ?");
+      params.push(filters.status);
+    }
+    const normalizedSymbol = filters?.symbol?.trim().toUpperCase();
+    if (normalizedSymbol) {
+      conditions.push("symbol = ?");
+      params.push(normalizedSymbol);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(
+        `SELECT id, symbol, name, rating, core_claim, assumptions_json, kill_criteria_json,
+                baseline_price, baseline_currency, baseline_at, source_session_id, source_turn_id,
+                status, review_outcome, review_note, created_at, updated_at, archived_at
+         FROM theses
+         ${whereClause}
+         ORDER BY updated_at DESC, created_at DESC`,
+      )
+      .all(...params) as ThesisRow[];
+
+    return rows.map(mapThesisRow);
+  }
+
+  getThesis(id: string): ThesisRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, symbol, name, rating, core_claim, assumptions_json, kill_criteria_json,
+                baseline_price, baseline_currency, baseline_at, source_session_id, source_turn_id,
+                status, review_outcome, review_note, created_at, updated_at, archived_at
+         FROM theses
+         WHERE id = ?`,
+      )
+      .get(id) as ThesisRow | undefined;
+
+    return row ? mapThesisRow(row) : null;
+  }
+
+  createThesis(input: CreateThesisInput): ThesisRecord {
+    const id = input.id ?? `thesis_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const now = input.now ?? new Date().toISOString();
+    const symbol = input.symbol.trim().toUpperCase();
+    const name = input.name ?? null;
+    const assumptions = input.assumptions ?? [];
+    const killCriteria = input.killCriteria ?? [];
+    const baselinePrice = input.baselinePrice ?? null;
+    const baselineCurrency = input.baselineCurrency ?? null;
+    const baselineAt =
+      input.baselineAt ?? (baselinePrice !== null && baselineCurrency !== null ? now : null);
+
+    let resolvedSessionId: string | null = null;
+    let resolvedTurnId: string | null = null;
+
+    const rawSessionId = input.sourceSessionId?.trim() || null;
+    const rawTurnId = input.sourceTurnId?.trim() || null;
+
+    if (rawSessionId !== null) {
+      const sessionExists = this.db
+        .prepare("SELECT 1 FROM research_sessions WHERE id = ?")
+        .get(rawSessionId);
+      if (sessionExists !== undefined) {
+        resolvedSessionId = rawSessionId;
+        if (rawTurnId !== null) {
+          const turnExists = this.db
+            .prepare("SELECT 1 FROM session_turns WHERE id = ? AND session_id = ?")
+            .get(rawTurnId, rawSessionId);
+          if (turnExists !== undefined) {
+            resolvedTurnId = rawTurnId;
+          }
+        }
+      }
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO theses (
+          id, symbol, name, rating, core_claim, assumptions_json, kill_criteria_json,
+          baseline_price, baseline_currency, baseline_at, source_session_id, source_turn_id,
+          status, review_outcome, review_note, created_at, updated_at, archived_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, NULL, ?, ?, NULL)`,
+      )
+      .run(
+        id,
+        symbol,
+        name,
+        input.rating,
+        input.coreClaim,
+        JSON.stringify(assumptions),
+        JSON.stringify(killCriteria),
+        baselinePrice,
+        baselineCurrency,
+        baselineAt,
+        resolvedSessionId,
+        resolvedTurnId,
+        now,
+        now,
+      );
+
+    return {
+      id,
+      symbol,
+      name,
+      rating: input.rating,
+      coreClaim: input.coreClaim,
+      assumptions,
+      killCriteria,
+      baselinePrice,
+      baselineCurrency,
+      baselineAt,
+      sourceSessionId: resolvedSessionId,
+      sourceTurnId: resolvedTurnId,
+      status: "active",
+      reviewOutcome: null,
+      reviewNote: null,
+      createdAt: now,
+      updatedAt: now,
+      archivedAt: null,
+    };
+  }
+
+  updateThesis(id: string, patch: UpdateThesisRequest, now?: string): ThesisRecord | null {
+    const updateTx = this.db.transaction((): ThesisRecord | null => {
+      const existing = this.getThesis(id);
+      if (!existing) {
+        return null;
+      }
+
+      const updatedAt = now ?? new Date().toISOString();
+      const nextStatus = patch.status ?? existing.status;
+      let nextArchivedAt = existing.archivedAt;
+      if (patch.status === "archived" && existing.status !== "archived") {
+        nextArchivedAt = updatedAt;
+      } else if (patch.status === "active") {
+        nextArchivedAt = null;
+      }
+
+      const nextName = patch.name !== undefined ? patch.name : existing.name;
+      const nextRating = patch.rating ?? existing.rating;
+      const nextCoreClaim = patch.coreClaim ?? existing.coreClaim;
+      const nextAssumptions = patch.assumptions ?? existing.assumptions;
+      const nextKillCriteria = patch.killCriteria ?? existing.killCriteria;
+      const nextReviewOutcome =
+        patch.reviewOutcome !== undefined ? patch.reviewOutcome : existing.reviewOutcome;
+      const nextReviewNote =
+        patch.reviewNote !== undefined ? patch.reviewNote : existing.reviewNote;
+
+      this.db
+        .prepare(
+          `UPDATE theses
+           SET name = ?, rating = ?, core_claim = ?, assumptions_json = ?, kill_criteria_json = ?,
+               status = ?, review_outcome = ?, review_note = ?, updated_at = ?, archived_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          nextName,
+          nextRating,
+          nextCoreClaim,
+          JSON.stringify(nextAssumptions),
+          JSON.stringify(nextKillCriteria),
+          nextStatus,
+          nextReviewOutcome,
+          nextReviewNote,
+          updatedAt,
+          nextArchivedAt,
+          id,
+        );
+
+      return {
+        ...existing,
+        name: nextName,
+        rating: nextRating,
+        coreClaim: nextCoreClaim,
+        assumptions: nextAssumptions,
+        killCriteria: nextKillCriteria,
+        status: nextStatus,
+        reviewOutcome: nextReviewOutcome,
+        reviewNote: nextReviewNote,
+        updatedAt,
+        archivedAt: nextArchivedAt,
+      };
+    });
+
+    return updateTx();
+  }
+
+  deleteThesis(id: string): boolean {
+    const result = this.db.prepare("DELETE FROM theses WHERE id = ?").run(id);
+    return result.changes > 0;
   }
 
   close(): void {

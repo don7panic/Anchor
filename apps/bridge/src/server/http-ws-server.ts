@@ -12,20 +12,24 @@ import {
   type ClarificationAnswer,
   type DatasourceConfig,
   type PreflightAgent,
+  type ThesisStatus,
   type WorkbenchEvent,
   cancelSessionResponseSchema,
   catalogRequestSchema,
   clarificationAnswerRequestSchema,
   createSessionRequestSchema,
   createSessionResponseSchema,
+  createThesisRequestSchema,
   createTurnRequestSchema,
   createTurnResponseSchema,
   datasourceConfigSchema,
   deleteSessionResponseSchema,
+  deleteThesisResponseSchema,
   enginePolicySchema,
   importLongportRequestSchema,
   listSessionsResponseSchema,
   listSkillsResponseSchema,
+  listThesesResponseSchema,
   marketSearchQuerySchema,
   marketSymbolSchema,
   mcpDiscoveryResponseSchema,
@@ -36,7 +40,11 @@ import {
   resumeSessionResponseSchema,
   sessionDetailResponseSchema,
   submitClarificationResponseSchema,
+  thesisResponseSchema,
+  thesisStatusSchema,
+  thesisSymbolSchema,
   updateDatasourcesRequestSchema,
+  updateThesisRequestSchema,
   wsClientFrameSchema,
   wsEventFrameSchema,
   wsPongFrameSchema,
@@ -256,6 +264,17 @@ function decodePathParam(raw: string): string | null {
   } catch {
     return null;
   }
+}
+
+function formatThesisValidationError(
+  issues: readonly { message: string }[],
+  fallback: string,
+): string {
+  const first = issues[0]?.message;
+  if (first && /[\u4e00-\u9fff]/.test(first)) {
+    return first;
+  }
+  return fallback;
 }
 
 function deriveSessionTitle(input: {
@@ -935,6 +954,42 @@ export class AnchorHttpWsServer {
       return;
     }
 
+    // GET /api/theses | POST /api/theses
+    if (pathname === "/api/theses") {
+      if (method === "GET") {
+        this.handleListTheses(res, url);
+        return;
+      }
+      if (method === "POST") {
+        await this.handleCreateThesis(req, res);
+        return;
+      }
+      res.setHeader("Allow", "GET, POST");
+      sendJson(res, 405, { error: "Method Not Allowed" });
+      return;
+    }
+
+    // PATCH /api/theses/:id | DELETE /api/theses/:id
+    const thesisMatch = /^\/api\/theses\/([^/]+)$/.exec(pathname);
+    if (thesisMatch) {
+      if (method !== "PATCH" && method !== "DELETE") {
+        res.setHeader("Allow", "PATCH, DELETE");
+        sendJson(res, 405, { error: "Method Not Allowed" });
+        return;
+      }
+      const thesisId = decodePathParam(thesisMatch[1] as string);
+      if (thesisId === null || thesisId.trim().length === 0) {
+        sendJson(res, 400, { error: "逻辑卡 ID 无效。" });
+        return;
+      }
+      if (method === "PATCH") {
+        await this.handleUpdateThesis(req, res, thesisId);
+        return;
+      }
+      this.handleDeleteThesis(res, thesisId);
+      return;
+    }
+
     // GET /api/sessions | POST /api/sessions
     if (pathname === "/api/sessions") {
       if (method === "GET") {
@@ -1503,6 +1558,103 @@ export class AnchorHttpWsServer {
     const payload = deleteSessionResponseSchema.parse({
       id: sessionId,
       deleted,
+    });
+    sendJson(res, 200, payload);
+  }
+
+  private handleListTheses(res: ServerResponse, url: URL): void {
+    const filters: { status?: ThesisStatus; symbol?: string } = {};
+
+    const rawStatus = url.searchParams.get("status");
+    if (rawStatus !== null) {
+      const parsedStatus = thesisStatusSchema.safeParse(rawStatus);
+      if (!parsedStatus.success) {
+        sendJson(res, 400, { error: "无效的状态筛选参数，仅支持 active 或 archived。" });
+        return;
+      }
+      filters.status = parsedStatus.data;
+    }
+
+    const rawSymbol = url.searchParams.get("symbol");
+    if (rawSymbol !== null) {
+      const parsedSymbol = thesisSymbolSchema.safeParse(rawSymbol);
+      if (!parsedSymbol.success) {
+        sendJson(res, 400, { error: "无效的标的代码参数。" });
+        return;
+      }
+      filters.symbol = parsedSymbol.data;
+    }
+
+    const theses = this.repository.listTheses(filters);
+    const payload = listThesesResponseSchema.parse({ theses });
+    sendJson(res, 200, payload);
+  }
+
+  private async handleCreateThesis(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const bodyResult = await readJsonBody(req);
+    if (!bodyResult.ok) {
+      sendJson(res, bodyResult.statusCode, { error: bodyResult.message });
+      return;
+    }
+
+    const parsed = createThesisRequestSchema.safeParse(bodyResult.value);
+    if (!parsed.success) {
+      sendJson(res, 400, {
+        error: formatThesisValidationError(
+          parsed.error.issues,
+          "逻辑卡参数校验失败，请检查必填项与字数限制。",
+        ),
+      });
+      return;
+    }
+
+    const created = this.repository.createThesis(parsed.data);
+    const payload = thesisResponseSchema.parse({ thesis: created });
+    sendJson(res, 201, payload);
+  }
+
+  private async handleUpdateThesis(
+    req: IncomingMessage,
+    res: ServerResponse,
+    thesisId: string,
+  ): Promise<void> {
+    const bodyResult = await readJsonBody(req);
+    if (!bodyResult.ok) {
+      sendJson(res, bodyResult.statusCode, { error: bodyResult.message });
+      return;
+    }
+
+    const parsed = updateThesisRequestSchema.safeParse(bodyResult.value);
+    if (!parsed.success) {
+      sendJson(res, 400, {
+        error: formatThesisValidationError(
+          parsed.error.issues,
+          "逻辑卡更新参数校验失败，请检查字段格式与字数限制。",
+        ),
+      });
+      return;
+    }
+
+    const updated = this.repository.updateThesis(thesisId, parsed.data);
+    if (updated === null) {
+      sendJson(res, 404, { error: "逻辑卡不存在。" });
+      return;
+    }
+
+    const payload = thesisResponseSchema.parse({ thesis: updated });
+    sendJson(res, 200, payload);
+  }
+
+  private handleDeleteThesis(res: ServerResponse, thesisId: string): void {
+    const deleted = this.repository.deleteThesis(thesisId);
+    if (!deleted) {
+      sendJson(res, 404, { error: "逻辑卡不存在。" });
+      return;
+    }
+
+    const payload = deleteThesisResponseSchema.parse({
+      id: thesisId,
+      deleted: true,
     });
     sendJson(res, 200, payload);
   }
