@@ -39,6 +39,7 @@ import {
 import {
   AlertTriangle,
   ArrowRight,
+  BookmarkPlus,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -72,6 +73,7 @@ interface Props {
   defaultTab?: ReportViewTab;
   justCompletedLive?: boolean;
   forcePrintExpanded?: boolean;
+  canSaveThesis?: boolean;
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -85,12 +87,14 @@ const props = withDefaults(defineProps<Props>(), {
   defaultTab: "overview",
   justCompletedLive: false,
   forcePrintExpanded: false,
+  canSaveThesis: false,
 });
 
 const emit = defineEmits<{
   selectCitation: [payload: { source: CitationSource; evidence: EvidenceRecord | null }];
   selectUnusedEvidence: [evidence: EvidenceRecord];
   openProcess: [];
+  saveThesis: [];
   tabChange: [tab: ReportViewTab];
 }>();
 
@@ -732,6 +736,19 @@ const displayModelName = computed(() => {
                 </div>
               </div>
             </div>
+
+            <Button
+              v-if="!plan && canSaveThesis"
+              variant="ghost"
+              size="sm"
+              data-testid="report-save-thesis-btn"
+              title="将本篇研报沉淀为投研逻辑卡"
+              class="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+              @click="emit('saveThesis')"
+            >
+              <BookmarkPlus class="h-3.5 w-3.5" />
+              <span>沉淀逻辑卡</span>
+            </Button>
 
             <Button
               v-if="processEvidenceCount !== null"

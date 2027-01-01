@@ -6,10 +6,11 @@ import type { WatchlistItem } from "@/composables/useWatchlist";
 import { sanitizeDisplayText } from "@/utils/export-report";
 import { formatDateTime } from "@/utils/format";
 import { stripLegacyPlainLanguageNote } from "@/utils/report-helpers";
-import type { ResearchSession, SessionStatus } from "@anchor/shared";
+import type { ResearchSession, SessionStatus, ThesisRecord } from "@anchor/shared";
 import dayjs from "dayjs";
 import {
   Anchor,
+  BookMarked,
   ChevronRight,
   GitCompareArrows,
   PanelLeftClose,
@@ -33,6 +34,9 @@ interface Props {
   envStatus: EnvStatusSummary;
   testIdPrefix?: string;
   watchlist?: readonly WatchlistItem[];
+  activeThesisCount?: number;
+  isThesesActive?: boolean;
+  activeThesesBySymbol?: Record<string, ThesisRecord>;
   historyGrouping?: "time" | "symbol";
   collapsible?: boolean;
 }
@@ -41,6 +45,9 @@ const props = withDefaults(defineProps<Props>(), {
   activeTurnCount: null,
   testIdPrefix: "",
   watchlist: () => [],
+  activeThesisCount: 0,
+  isThesesActive: false,
+  activeThesesBySymbol: () => ({}),
   historyGrouping: "time",
   collapsible: false,
 });
@@ -49,6 +56,8 @@ const emit = defineEmits<{
   toggleCollapse: [];
   newResearch: [];
   openCommand: [];
+  openTheses: [];
+  openThesis: [thesisId: string];
   addSymbol: [];
   removeSymbol: [symbol: string];
   researchSymbol: [symbol: string];
@@ -212,16 +221,41 @@ function envDotClass(tone: EnvStatusSummary["tone"]): string {
         <span>搜索标的与研报</span>
         <kbd class="ml-auto rounded border border-border/80 bg-muted px-1.5 py-0.5 font-mono text-[10px] text-foreground/70">⌘K</kbd>
       </Button>
+      <Button
+        variant="ghost"
+        size="sm"
+        class="h-8 w-full justify-start gap-2 rounded-xl px-2.5 text-xs font-medium transition-colors"
+        :class="
+          isThesesActive
+            ? 'bg-accent/80 text-primary ring-1 ring-primary/15 hover:bg-accent/80 hover:text-primary'
+            : 'text-muted-foreground hover:bg-muted/70 hover:text-foreground'
+        "
+        :data-testid="testId('sidebar-theses-btn')"
+        :aria-current="isThesesActive ? 'page' : undefined"
+        @click="emit('openTheses')"
+      >
+        <BookMarked class="size-3.5 shrink-0" />
+        <span class="truncate">投研逻辑库</span>
+        <Badge
+          v-if="activeThesisCount > 0"
+          variant="secondary"
+          class="ml-auto shrink-0 px-1.5 py-0 font-mono text-[10px] font-semibold tabular-nums"
+        >
+          {{ activeThesisCount }}
+        </Badge>
+      </Button>
     </div>
 
     <div class="sidebar-scroll fade-mask-bottom min-h-0 flex-1 overflow-y-auto pb-6">
       <WatchlistPanel
         :items="watchlist"
+        :active-theses-by-symbol="activeThesesBySymbol"
         :test-id-prefix="testIdPrefix"
         @add="emit('addSymbol')"
         @remove="emit('removeSymbol', $event)"
         @research="emit('researchSymbol', $event)"
         @new-research="emit('newResearchSymbol', $event)"
+        @open-thesis="emit('openThesis', $event)"
         @refresh="emit('refreshQuotes')"
       />
 
