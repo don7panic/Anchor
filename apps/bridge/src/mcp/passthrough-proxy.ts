@@ -98,10 +98,21 @@ export interface PassthroughMcpProxyOptions {
   prefix?: string | undefined;
   isToolAllowed?: ((upstreamToolName: string) => boolean) | undefined;
   sourceNamespace?: string | undefined;
+  providerLabel?: string | undefined;
+  maxTools?: number | undefined;
   maxPreviewBytes?: number | undefined;
   now?: (() => string) | undefined;
   secrets?: (() => readonly string[]) | undefined;
   onConnectionFailure?: ((error: unknown) => void) | undefined;
+}
+
+export interface ConnectStreamableHttpProxyOptions
+  extends Omit<ConnectStdioProxyOptions, "env" | "command" | "args" | "onStderr" | "cwd"> {
+  endpointUrl: string | URL;
+  headers?: Record<string, string> | undefined;
+  providerLabel?: string | undefined;
+  maxTools?: number | undefined;
+  fetch?: typeof fetch | undefined;
 }
 
 export interface ConnectStdioProxyOptions {
@@ -529,6 +540,8 @@ export class PassthroughMcpProxy {
   private readonly prefix: string;
   private readonly isToolAllowed: (upstreamToolName: string) => boolean;
   private readonly sourceNamespace: string;
+  private readonly providerLabel: string;
+  private readonly maxTools: number | undefined;
   private readonly maxPreviewBytes: number;
   private readonly now: () => string;
   private closed = false;
@@ -544,6 +557,8 @@ export class PassthroughMcpProxy {
     this.prefix = options.prefix ?? LONGPORT_TOOL_PREFIX;
     this.isToolAllowed = options.isToolAllowed ?? isLongportToolAllowed;
     this.sourceNamespace = options.sourceNamespace ?? "longport";
+    this.providerLabel = options.providerLabel ?? "Longbridge";
+    this.maxTools = options.maxTools;
     this.maxPreviewBytes = options.maxPreviewBytes ?? MAX_PROXY_PREVIEW_BYTES;
     this.now = options.now ?? (() => new Date().toISOString());
     this.secrets = options.secrets ?? (() => []);
@@ -621,20 +636,21 @@ export class PassthroughMcpProxy {
     });
   }
 
-  static async connectHosted(
-    options: Omit<ConnectStdioProxyOptions, "env" | "command" | "args" | "onStderr" | "cwd"> & {
-      accessToken: string;
-      fetch?: typeof fetch | undefined;
-    },
+  static async connectStreamableHttp(
+    options: ConnectStreamableHttpProxyOptions,
   ): Promise<PassthroughMcpProxy> {
-    const endpoint = new URL(LONGPORT_HOSTED_URL);
+    const endpoint = new URL(options.endpointUrl);
+    const providerLabel = options.providerLabel ?? "Upstream MCP";
+    const headers = options.headers ? { ...options.headers } : undefined;
     const transport = new StreamableHTTPClientTransport(endpoint, {
       requestInit: {
-        headers: { Authorization: `Bearer ${options.accessToken}` },
+        ...(headers ? { headers } : {}),
         redirect: "error",
       },
       fetch: async (url, init) => {
-        if (new URL(url).href !== endpoint.href) throw new Error("Unexpected Longbridge endpoint");
+        if (new URL(url).href !== endpoint.href) {
+          throw new Error(`Unexpected ${providerLabel} endpoint`);
+        }
         const response = await (options.fetch ?? fetch)(url, {
           ...init,
           redirect: "error",
@@ -644,9 +660,16 @@ export class PassthroughMcpProxy {
             ...(init?.method === "GET" ? [] : [AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)]),
           ]),
         });
+        if (response.status >= 300 && response.status < 400) {
+          await response.body?.cancel();
+          throw new Error(`Unexpected ${providerLabel} redirect (HTTP ${response.status})`);
+        }
         if (response.status === 401 || response.status === 403) {
           await response.body?.cancel();
-          const error = new StreamableHTTPError(response.status, "Longbridge authorization denied");
+          const error = new StreamableHTTPError(
+            response.status,
+            `${providerLabel} authorization denied`,
+          );
           if (init?.method === "GET") options.onConnectionFailure?.(error);
           throw error;
         }
@@ -676,13 +699,31 @@ export class PassthroughMcpProxy {
           await transport.close();
         }
       }),
-      secrets: options.secrets ?? (() => [options.accessToken]),
+      secrets: options.secrets ?? (() => Object.values(headers ?? {})),
       prefix: options.prefix,
       isToolAllowed: options.isToolAllowed,
       sourceNamespace: options.sourceNamespace,
+      providerLabel,
+      maxTools: options.maxTools,
       maxPreviewBytes: options.maxPreviewBytes,
       onConnectionFailure: options.onConnectionFailure,
       now: options.now,
+    });
+  }
+
+  static async connectHosted(
+    options: Omit<ConnectStdioProxyOptions, "env" | "command" | "args" | "onStderr" | "cwd"> & {
+      accessToken: string;
+      fetch?: typeof fetch | undefined;
+    },
+  ): Promise<PassthroughMcpProxy> {
+    const { accessToken, ...rest } = options;
+    return PassthroughMcpProxy.connectStreamableHttp({
+      ...rest,
+      endpointUrl: LONGPORT_HOSTED_URL,
+      headers: { Authorization: `Bearer ${accessToken}` },
+      providerLabel: "Longbridge",
+      secrets: options.secrets ?? (() => [accessToken]),
     });
   }
 
@@ -705,7 +746,7 @@ export class PassthroughMcpProxy {
     try {
       const response = await this.client.listTools();
       if (this.closed) return [];
-      this.catalog = response.tools
+      const allowed = response.tools
         .filter((tool) => this.isToolAllowed(tool.name))
         .map((tool) => ({
           name: this.prefix + tool.name,
@@ -717,6 +758,8 @@ export class PassthroughMcpProxy {
             this.secrets(),
           ) as UpstreamMcpTool["inputSchema"],
         }));
+      this.catalog =
+        this.maxTools !== undefined ? allowed.slice(0, Math.max(0, this.maxTools)) : allowed;
       return this.catalog;
     } catch (error) {
       this.onConnectionFailure?.(error);
@@ -801,7 +844,7 @@ export class PassthroughMcpProxy {
         }),
       );
       assertRunActive();
-      if (this.closed) throw new Error("Longbridge configuration changed");
+      if (this.closed) throw new Error(`${this.providerLabel} configuration changed`);
     } catch (error) {
       assertRunActive();
       const errorMessage = redactCredentialText(

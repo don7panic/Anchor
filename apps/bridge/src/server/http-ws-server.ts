@@ -53,6 +53,7 @@ import {
   extractDiscoveredLongportCredentials,
 } from "../config/mcp-discovery.js";
 import type { AnchorRepository } from "../db/repository.js";
+import type { FuyaoLifecycle } from "../mcp/fuyao-lifecycle.js";
 import type { LongbridgeOAuth } from "../mcp/longbridge-oauth.js";
 import type { LongportLifecycle } from "../mcp/longport-lifecycle.js";
 import { syncLongbridgePortfolio } from "../mcp/portfolio-sync.js";
@@ -95,6 +96,7 @@ export interface AnchorHttpWsServerOptions {
   repository: AnchorRepository;
   credentialsStore: CredentialsStore;
   longport?: LongportLifecycle | undefined;
+  fuyao?: FuyaoLifecycle | undefined;
   longbridgeOAuth?: LongbridgeOAuth | undefined;
   discoveryHomeDir?: string | undefined;
   mcpServer: AnchorMcpHttpServer;
@@ -701,6 +703,7 @@ export class AnchorHttpWsServer {
       }
       try {
         await this.options.longbridgeOAuth.complete(code, state);
+        this.options.fuyao?.rememberCredentials(this.credentialsStore.read());
         await this.options.longport?.refresh();
         sendHtml(
           res,
@@ -880,7 +883,7 @@ export class AnchorHttpWsServer {
         });
         return;
       }
-      this.credentialsStore.updateFromRequest({
+      const updated = this.credentialsStore.updateFromRequest({
         longport: {
           enabled: true,
           transport: "stdio",
@@ -889,6 +892,8 @@ export class AnchorHttpWsServer {
           accessToken: creds.accessToken,
         },
       });
+      this.options.longport?.rememberCredentials(updated);
+      this.options.fuyao?.rememberCredentials(updated);
       await this.options.longport?.refresh();
       const masked = datasourceConfigSchema.parse(this.datasourceConfig());
       sendJson(res, 200, masked);
@@ -1226,6 +1231,9 @@ export class AnchorHttpWsServer {
       config.longport.transport = this.options.longport.transport;
       config.longport.runtime = this.options.longport.status;
     }
+    if (this.options.fuyao && config.fuyao) {
+      config.fuyao.runtime = this.options.fuyao.status;
+    }
     return {
       ...config,
       freeMarketSources: [...FREE_MARKET_SOURCE_DESCRIPTORS],
@@ -1250,8 +1258,10 @@ export class AnchorHttpWsServer {
     try {
       const updated = this.credentialsStore.updateFromRequest(parsed.data);
       this.options.longport?.rememberCredentials(updated);
+      this.options.fuyao?.rememberCredentials(updated);
       if (parsed.data.longport) await this.options.longport?.refresh();
-    } catch (error) {
+      if (parsed.data.fuyao) await this.options.fuyao?.refresh();
+    } catch {
       sendJson(res, 400, { error: "无法保存数据源配置，请检查配置值及本地凭证文件权限。" });
       return;
     }

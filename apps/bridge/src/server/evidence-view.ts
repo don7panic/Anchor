@@ -11,6 +11,18 @@ import {
   MAX_FUND_FLOW_DAYS,
 } from "../mcp/providers/eastmoney-fund-flow.js";
 import {
+  ANNOUNCEMENT_CATEGORIES,
+  EASTMONEY_ANNOUNCEMENTS_SOURCE,
+  EASTMONEY_FUNDAMENTALS_SOURCE,
+  MAX_ANNOUNCEMENTS_LIMIT,
+  MAX_ANNOUNCEMENTS_PAGE,
+  MAX_FORECAST_ITEMS,
+  MAX_FUNDAMENTALS_PERIODS,
+  MIN_ANNOUNCEMENTS_LIMIT,
+  MIN_ANNOUNCEMENTS_PAGE,
+  MIN_FUNDAMENTALS_PERIODS,
+} from "../mcp/providers/eastmoney-fundamentals.js";
+import {
   FRED_SERIES,
   MACRO_SERIES_META,
   MARKET_PRESET_NAMES,
@@ -1077,7 +1089,13 @@ function publicUrl(url: string | null | undefined): string | null {
       /^\/(?:center\/|(?:[a-z]{2}\d{6}|hk\/\d{5}|us\/[A-Za-z0-9._-]+)\.html)$/.test(parsed.pathname)
     )
       return parsed.href;
-    if (parsed.hostname === "data.eastmoney.com" && /^\/zjlx\/\d{6}\.html$/.test(parsed.pathname))
+    if (
+      parsed.hostname === "data.eastmoney.com" &&
+      (/^\/zjlx\/\d{6}\.html$/.test(parsed.pathname) ||
+        /^\/bbsj\/yjbb\/\d{6}\.html$/.test(parsed.pathname) ||
+        /^\/notices\/stock\/(?:\d{5}|\d{6})\.html$/.test(parsed.pathname) ||
+        /^\/notices\/detail\/(?:\d{5}|\d{6})\/AN[A-Za-z0-9]{10,32}\.html$/.test(parsed.pathname))
+    )
       return parsed.href;
     if (
       parsed.hostname === "stock.finance.sina.com.cn" &&
@@ -1110,6 +1128,367 @@ const SAFE_MARKET_KINDS = new Set([
   "crypto",
   "index_or_other",
 ]);
+const EASTMONEY_UNSAFE_TEXT_RE = /[<>\p{Cc}\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
+const EASTMONEY_ART_CODE_RE = /^AN[A-Za-z0-9]{10,32}$/;
+const ANNOUNCEMENT_PUBLISHED_AT_RE = /^(\d{4}-\d{2}-\d{2}) (\d{2}):(\d{2}):(\d{2})$/;
+const EASTMONEY_FUNDAMENTALS_GAPS = new Set([
+  "reporting_currency_unverified",
+  "forecast_not_supported_for_hk",
+  "forecast_unavailable",
+  "forecast_empty",
+  "empty_result",
+  "all_rows_malformed",
+]);
+const EASTMONEY_ANNOUNCEMENTS_GAPS = new Set([
+  "full_text_unavailable",
+  "empty_result",
+  "all_rows_malformed",
+  "category_filter_ignored_for_hk",
+]);
+const ANNOUNCEMENT_CATEGORY_SET = new Set<string>(ANNOUNCEMENT_CATEGORIES);
+const EASTMONEY_FUNDAMENTALS_METRIC_KEYS = [
+  "revenue",
+  "revenueYoY",
+  "netProfit",
+  "netProfitYoY",
+  "deductedNetProfit",
+  "deductedNetProfitYoY",
+  "epsBasic",
+  "epsDiluted",
+  "epsDeducted",
+  "bvps",
+  "ocfPerShare",
+  "capitalReservePerShare",
+  "undistributedProfitPerShare",
+  "roeWeighted",
+  "roeDiluted",
+  "roa",
+  "grossMargin",
+  "netMargin",
+  "debtToAssetRatio",
+  "currentRatio",
+  "quickRatio",
+  "equityMultiplier",
+  "operatingCashFlowToRevenue",
+  "operatingCashFlowToNetProfit",
+  "inventoryTurnoverDays",
+  "receivablesTurnoverDays",
+] as const;
+
+function sanitizeEastmoneyText(value: unknown, maxLength: number): string | null {
+  if (typeof value !== "string") return null;
+  const cleaned = value.replace(EASTMONEY_UNSAFE_TEXT_RE, "").trim();
+  if (cleaned.length === 0) return null;
+  return cleaned.slice(0, maxLength);
+}
+
+function isValidAnnouncementPublishedAt(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const match = ANNOUNCEMENT_PUBLISHED_AT_RE.exec(value);
+  if (!match?.[1] || !isDate(match[1])) return false;
+  const hour = Number(match[2]);
+  const minute = Number(match[3]);
+  const second = Number(match[4]);
+  return hour <= 23 && minute <= 59 && second <= 59;
+}
+
+function parseCnHkIdentity(raw: Record<string, unknown>): {
+  market: "a_share" | "hk_equity";
+  ticker: string;
+  securityCode: string;
+} | null {
+  const market = raw.market === "a_share" || raw.market === "hk_equity" ? raw.market : null;
+  const ticker =
+    typeof raw.ticker === "string" && FUND_FLOW_TICKER_RE.test(raw.ticker) ? raw.ticker : null;
+  const securityCode = typeof raw.securityCode === "string" ? raw.securityCode : null;
+  if (!market || !ticker || !securityCode) return null;
+
+  if (market === "a_share") {
+    const match = /^(\d{6})\.(?:SS|SZ|BJ)$/.exec(ticker);
+    if (!match?.[1] || securityCode !== match[1]) return null;
+  } else {
+    const match = /^(\d{4,5})\.HK$/.exec(ticker);
+    if (
+      !match?.[1] ||
+      !/^\d{5}$/.test(securityCode) ||
+      securityCode !== match[1].padStart(5, "0")
+    ) {
+      return null;
+    }
+  }
+  return { market, ticker, securityCode };
+}
+
+function finiteNumberOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function eastmoneyFundamentalsView(rawPayload: unknown): Record<string, unknown> | null {
+  if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) return null;
+  const raw = rawPayload as Record<string, unknown>;
+  if (raw.provider !== "eastmoney") return null;
+
+  const identity = parseCnHkIdentity(raw);
+  if (!identity) return null;
+  const { market, ticker, securityCode } = identity;
+
+  const expectedSourceUrl =
+    market === "a_share"
+      ? `https://data.eastmoney.com/bbsj/yjbb/${securityCode}.html`
+      : `https://quote.eastmoney.com/hk/${securityCode}.html`;
+  const sourceUrl =
+    typeof raw.sourceUrl === "string" && publicUrl(raw.sourceUrl) === expectedSourceUrl
+      ? expectedSourceUrl
+      : null;
+  const asOf = macroTimestamp(raw.asOf);
+  if (!sourceUrl || !asOf || !Array.isArray(raw.periods)) return null;
+
+  if (market === "a_share" && raw.valuationCurrency !== "CNY") return null;
+  const valuationCurrency: "CNY" | "HKD" = market === "hk_equity" ? "HKD" : "CNY";
+  const reportingCurrency: "CNY" | null =
+    market === "hk_equity" ? null : raw.reportingCurrency === "CNY" ? "CNY" : null;
+
+  const name = sanitizeEastmoneyText(raw.name, 64);
+
+  const periods: Array<Record<string, unknown>> = [];
+  for (const entry of raw.periods.slice(0, 100)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const row = entry as Record<string, unknown>;
+    if (!isDate(row.reportDate)) continue;
+    const projectedPeriod: Record<string, unknown> = {
+      reportDate: row.reportDate,
+      reportType: sanitizeEastmoneyText(row.reportType, 32),
+      noticeDate: isDate(row.noticeDate) ? row.noticeDate : null,
+    };
+    for (const key of EASTMONEY_FUNDAMENTALS_METRIC_KEYS) {
+      projectedPeriod[key] = finiteNumberOrNull(row[key]);
+    }
+    periods.push(projectedPeriod);
+    if (periods.length >= MAX_FUNDAMENTALS_PERIODS) break;
+  }
+
+  const forecasts: Array<Record<string, unknown>> = [];
+  if (market === "a_share" && Array.isArray(raw.forecasts)) {
+    for (const entry of raw.forecasts.slice(0, 100)) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const item = entry as Record<string, unknown>;
+      if (!isDate(item.reportDate)) continue;
+      forecasts.push({
+        reportDate: item.reportDate,
+        noticeDate: isDate(item.noticeDate) ? item.noticeDate : null,
+        metricName: sanitizeEastmoneyText(item.metricName, 48),
+        forecastType: sanitizeEastmoneyText(item.forecastType, 24),
+        lowerAmount: finiteNumberOrNull(item.lowerAmount),
+        upperAmount: finiteNumberOrNull(item.upperAmount),
+        lowerChangePct: finiteNumberOrNull(item.lowerChangePct),
+        upperChangePct: finiteNumberOrNull(item.upperChangePct),
+        summary: sanitizeEastmoneyText(item.summary, 240),
+      });
+      if (forecasts.length >= MAX_FORECAST_ITEMS) break;
+    }
+  }
+
+  const rawCov =
+    raw.coverage && typeof raw.coverage === "object" && !Array.isArray(raw.coverage)
+      ? (raw.coverage as Record<string, unknown>)
+      : null;
+  const requestedPeriods =
+    typeof rawCov?.requestedPeriods === "number" &&
+    Number.isInteger(rawCov.requestedPeriods) &&
+    rawCov.requestedPeriods >= MIN_FUNDAMENTALS_PERIODS &&
+    rawCov.requestedPeriods <= MAX_FUNDAMENTALS_PERIODS
+      ? rawCov.requestedPeriods
+      : Math.max(MIN_FUNDAMENTALS_PERIODS, periods.length);
+  const droppedMalformedRows =
+    typeof rawCov?.droppedMalformedRows === "number" &&
+    Number.isInteger(rawCov.droppedMalformedRows) &&
+    rawCov.droppedMalformedRows >= 0
+      ? rawCov.droppedMalformedRows
+      : 0;
+  const rawGaps = Array.isArray(rawCov?.gaps)
+    ? rawCov.gaps.filter(
+        (g): g is string => typeof g === "string" && EASTMONEY_FUNDAMENTALS_GAPS.has(g),
+      )
+    : [];
+  const gapsSet = new Set<string>(rawGaps);
+  if (market === "hk_equity") {
+    gapsSet.add("reporting_currency_unverified");
+    gapsSet.add("forecast_not_supported_for_hk");
+  } else if (reportingCurrency === null) {
+    gapsSet.add("reporting_currency_unverified");
+  }
+
+  return {
+    provider: "eastmoney",
+    market,
+    ticker,
+    securityCode,
+    name,
+    reportingCurrency,
+    valuationCurrency,
+    periods,
+    forecasts,
+    asOf,
+    sourceUrl,
+    coverage: {
+      source: EASTMONEY_FUNDAMENTALS_SOURCE,
+      requestedPeriods,
+      returnedPeriods: periods.length,
+      returnedForecasts: forecasts.length,
+      droppedMalformedRows,
+      empty: periods.length === 0,
+      gaps: [...gapsSet],
+    },
+  };
+}
+
+function eastmoneyAnnouncementsView(rawPayload: unknown): Record<string, unknown> | null {
+  if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) return null;
+  const raw = rawPayload as Record<string, unknown>;
+  if (raw.provider !== "eastmoney") return null;
+
+  const identity = parseCnHkIdentity(raw);
+  if (!identity) return null;
+  const { market, ticker, securityCode } = identity;
+
+  const expectedSourceUrl = `https://data.eastmoney.com/notices/stock/${securityCode}.html`;
+  const sourceUrl =
+    typeof raw.sourceUrl === "string" && publicUrl(raw.sourceUrl) === expectedSourceUrl
+      ? expectedSourceUrl
+      : null;
+  const asOf = macroTimestamp(raw.asOf);
+  const category =
+    typeof raw.category === "string" && ANNOUNCEMENT_CATEGORY_SET.has(raw.category)
+      ? raw.category
+      : null;
+  const page =
+    typeof raw.page === "number" &&
+    Number.isInteger(raw.page) &&
+    raw.page >= MIN_ANNOUNCEMENTS_PAGE &&
+    raw.page <= MAX_ANNOUNCEMENTS_PAGE
+      ? raw.page
+      : null;
+  const limit =
+    typeof raw.limit === "number" &&
+    Number.isInteger(raw.limit) &&
+    raw.limit >= MIN_ANNOUNCEMENTS_LIMIT &&
+    raw.limit <= MAX_ANNOUNCEMENTS_LIMIT
+      ? raw.limit
+      : null;
+
+  if (
+    !sourceUrl ||
+    !asOf ||
+    !category ||
+    page === null ||
+    limit === null ||
+    !Array.isArray(raw.items)
+  ) {
+    return null;
+  }
+
+  const totalHits =
+    typeof raw.totalHits === "number" && Number.isInteger(raw.totalHits) && raw.totalHits >= 0
+      ? raw.totalHits
+      : null;
+
+  const items: Array<Record<string, unknown>> = [];
+  const seenArtCodes = new Set<string>();
+  for (const entry of raw.items.slice(0, 100)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const item = entry as Record<string, unknown>;
+    const artCode =
+      typeof item.artCode === "string" && EASTMONEY_ART_CODE_RE.test(item.artCode)
+        ? item.artCode
+        : null;
+    if (!artCode || seenArtCodes.has(artCode)) continue;
+
+    const expectedItemUrl = `https://data.eastmoney.com/notices/detail/${securityCode}/${artCode}.html`;
+    if (typeof item.url !== "string" || publicUrl(item.url) !== expectedItemUrl) continue;
+
+    const title = sanitizeEastmoneyText(item.title, 200);
+    if (!title || !isDate(item.noticeDate)) continue;
+
+    const publishedAt = isValidAnnouncementPublishedAt(item.publishedAt) ? item.publishedAt : null;
+    const categories: string[] = [];
+    if (Array.isArray(item.categories)) {
+      const seenCats = new Set<string>();
+      for (const rawCat of item.categories.slice(0, 20)) {
+        const cleaned = sanitizeEastmoneyText(rawCat, 40);
+        if (cleaned !== null && !seenCats.has(cleaned)) {
+          seenCats.add(cleaned);
+          categories.push(cleaned);
+          if (categories.length >= 5) break;
+        }
+      }
+    }
+
+    seenArtCodes.add(artCode);
+    items.push({
+      artCode,
+      title,
+      noticeDate: item.noticeDate,
+      publishedAt,
+      categories,
+      url: expectedItemUrl,
+    });
+    if (items.length >= MAX_ANNOUNCEMENTS_LIMIT) break;
+  }
+
+  const rawCov =
+    raw.coverage && typeof raw.coverage === "object" && !Array.isArray(raw.coverage)
+      ? (raw.coverage as Record<string, unknown>)
+      : null;
+  const requestedLimit =
+    typeof rawCov?.requestedLimit === "number" &&
+    Number.isInteger(rawCov.requestedLimit) &&
+    rawCov.requestedLimit >= MIN_ANNOUNCEMENTS_LIMIT &&
+    rawCov.requestedLimit <= MAX_ANNOUNCEMENTS_LIMIT
+      ? rawCov.requestedLimit
+      : limit;
+  const requestedPage =
+    typeof rawCov?.requestedPage === "number" &&
+    Number.isInteger(rawCov.requestedPage) &&
+    rawCov.requestedPage >= MIN_ANNOUNCEMENTS_PAGE &&
+    rawCov.requestedPage <= MAX_ANNOUNCEMENTS_PAGE
+      ? rawCov.requestedPage
+      : page;
+  const droppedMalformedRows =
+    typeof rawCov?.droppedMalformedRows === "number" &&
+    Number.isInteger(rawCov.droppedMalformedRows) &&
+    rawCov.droppedMalformedRows >= 0
+      ? rawCov.droppedMalformedRows
+      : 0;
+  const rawGaps = Array.isArray(rawCov?.gaps)
+    ? rawCov.gaps.filter(
+        (g): g is string => typeof g === "string" && EASTMONEY_ANNOUNCEMENTS_GAPS.has(g),
+      )
+    : [];
+  const gaps = [...new Set(["full_text_unavailable", ...rawGaps])];
+
+  return {
+    provider: "eastmoney",
+    market,
+    ticker,
+    securityCode,
+    category,
+    page,
+    limit,
+    totalHits,
+    items,
+    asOf,
+    sourceUrl,
+    coverage: {
+      source: EASTMONEY_ANNOUNCEMENTS_SOURCE,
+      requestedLimit,
+      requestedPage,
+      returnedItems: items.length,
+      droppedMalformedRows,
+      empty: items.length === 0,
+      gaps,
+    },
+  };
+}
 
 function isValidFundFlowTime(value: unknown, period: "daily" | "min"): value is string {
   if (typeof value !== "string") return false;
@@ -1698,17 +2077,21 @@ export function evidenceView(record: EvidenceRecord): EvidenceRecord {
       ? eastmoneyFindInstrumentView(record.rawPayload)
       : record.kind === "data" && record.source === EASTMONEY_FUND_FLOW_SOURCE
         ? eastmoneyFundFlowView(record.rawPayload)
-        : record.kind === "data" && record.source === "macro:series"
-          ? macroSeriesView(record.rawPayload)
-          : record.kind === "data" && record.source === "sec:statements"
-            ? secStatementsView(record.rawPayload)
-            : record.kind === "data" && record.source === "yahoo:markets"
-              ? yahooMarketsView(record.rawPayload)
-              : record.kind === "data" && record.source === "polymarket:prediction_markets"
-                ? predictionMarketView(record.rawPayload)
-                : fields
-                  ? (project(record.rawPayload, fields) ?? null)
-                  : null;
+        : record.kind === "data" && record.source === EASTMONEY_FUNDAMENTALS_SOURCE
+          ? eastmoneyFundamentalsView(record.rawPayload)
+          : record.kind === "data" && record.source === EASTMONEY_ANNOUNCEMENTS_SOURCE
+            ? eastmoneyAnnouncementsView(record.rawPayload)
+            : record.kind === "data" && record.source === "macro:series"
+              ? macroSeriesView(record.rawPayload)
+              : record.kind === "data" && record.source === "sec:statements"
+                ? secStatementsView(record.rawPayload)
+                : record.kind === "data" && record.source === "yahoo:markets"
+                  ? yahooMarketsView(record.rawPayload)
+                  : record.kind === "data" && record.source === "polymarket:prediction_markets"
+                    ? predictionMarketView(record.rawPayload)
+                    : fields
+                      ? (project(record.rawPayload, fields) ?? null)
+                      : null;
   const raw = record.rawPayload as Record<string, unknown> | null;
   const dcfInputs =
     record.kind === "compute" && record.source === "quant:dcf" && raw?.dcfInputs !== undefined

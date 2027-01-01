@@ -11,7 +11,12 @@ import {
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { DatasourceConfig, MaskedSecret, UpdateDatasourcesRequest } from "@anchor/shared";
-import { LONGPORT_READONLY_ALLOWLIST } from "./mcp-presets.js";
+import {
+  FUYAO_DEFAULT_ENDPOINT_URL,
+  LONGPORT_READONLY_ALLOWLIST,
+  validateFuyaoApiKey,
+  validateFuyaoEndpointUrl,
+} from "./mcp-presets.js";
 
 export const CREDENTIALS_ENV_PATH = "ANCHOR_CREDENTIALS_PATH";
 export const MASKED_SECRET_VALUE = "****";
@@ -27,17 +32,30 @@ export interface LongportCredentials {
   accessToken?: string;
 }
 
+export interface FuyaoCredentials {
+  enabled?: boolean;
+  endpointUrl?: string;
+  apiKey?: string;
+}
+
 export interface SecCredentials {
   userAgent?: string;
 }
 
 export interface StoredCredentials {
   longport?: LongportCredentials;
+  fuyao?: FuyaoCredentials;
   sec?: SecCredentials;
 }
 
 export interface SecCredentialsInput {
   userAgent?: string | undefined;
+}
+
+export interface FuyaoCredentialsInput {
+  enabled?: boolean | undefined;
+  endpointUrl?: string | undefined;
+  apiKey?: string | undefined;
 }
 
 export interface LongportCredentialsInput {
@@ -53,6 +71,7 @@ export interface LongportCredentialsInput {
 
 export interface SaveCredentialsInput {
   longport?: LongportCredentialsInput | undefined;
+  fuyao?: FuyaoCredentialsInput | undefined;
   sec?: SecCredentialsInput | undefined;
 }
 
@@ -160,6 +179,37 @@ function parseStoredCredentials(raw: unknown): StoredCredentials {
     parsed.longport = longport;
   }
 
+  const rawFuyao = raw.fuyao;
+  if (rawFuyao !== undefined) {
+    if (!isPlainObject(rawFuyao)) {
+      throw new Error('Invalid credentials field "credentials.fuyao": expected object');
+    }
+
+    const fuyao: FuyaoCredentials = {};
+    if (rawFuyao.enabled !== undefined) {
+      if (typeof rawFuyao.enabled !== "boolean") {
+        throw new Error('Invalid credentials field "fuyao.enabled": expected boolean');
+      }
+      fuyao.enabled = rawFuyao.enabled;
+    }
+
+    if (rawFuyao.endpointUrl !== undefined) {
+      if (typeof rawFuyao.endpointUrl !== "string") {
+        throw new Error('Invalid credentials field "fuyao.endpointUrl": expected string');
+      }
+      fuyao.endpointUrl = validateFuyaoEndpointUrl(rawFuyao.endpointUrl).href;
+    }
+
+    if (rawFuyao.apiKey !== undefined) {
+      if (typeof rawFuyao.apiKey !== "string") {
+        throw new Error('Invalid credentials field "fuyao.apiKey": expected string');
+      }
+      fuyao.apiKey = validateFuyaoApiKey(rawFuyao.apiKey);
+    }
+
+    parsed.fuyao = fuyao;
+  }
+
   const rawSec = raw.sec;
   if (rawSec !== undefined) {
     if (!isPlainObject(rawSec)) {
@@ -206,14 +256,24 @@ export function isLongportConfigured(lp: LongportCredentials | undefined): boole
     : hasAllLongportKeys(lp);
 }
 
+export function fuyaoEndpointUrl(fuyao: FuyaoCredentials | undefined): string {
+  return fuyao?.endpointUrl ?? FUYAO_DEFAULT_ENDPOINT_URL;
+}
+
+export function isFuyaoConfigured(fuyao: FuyaoCredentials | undefined): boolean {
+  return Boolean(fuyao?.apiKey && fuyao.apiKey.length > 0);
+}
+
 export function credentialValues(credentials: StoredCredentials): string[] {
   const lp = credentials.longport;
+  const fuyao = credentials.fuyao;
   return [
     lp?.appKey,
     lp?.appSecret,
     lp?.accessToken,
     lp?.oauthAccessToken,
     lp?.oauthRefreshToken,
+    fuyao?.apiKey,
   ].filter((value): value is string => Boolean(value));
 }
 
@@ -299,6 +359,32 @@ export class CredentialsStore {
       next.longport = { ...existing.longport };
     }
 
+    if (input.fuyao !== undefined) {
+      const merged: FuyaoCredentials = {};
+      const endpointUrl =
+        input.fuyao.endpointUrl !== undefined
+          ? validateFuyaoEndpointUrl(input.fuyao.endpointUrl).href
+          : existing.fuyao?.endpointUrl;
+      if (endpointUrl !== undefined) {
+        merged.endpointUrl = endpointUrl;
+      }
+
+      const apiKey =
+        input.fuyao.apiKey !== undefined
+          ? validateFuyaoApiKey(input.fuyao.apiKey)
+          : existing.fuyao?.apiKey;
+      if (apiKey !== undefined) {
+        merged.apiKey = apiKey;
+      }
+
+      const enabled = input.fuyao.enabled ?? existing.fuyao?.enabled ?? true;
+      merged.enabled = enabled;
+
+      next.fuyao = merged;
+    } else if (existing.fuyao !== undefined) {
+      next.fuyao = { ...existing.fuyao };
+    }
+
     if (input.sec !== undefined) {
       const sec: SecCredentials = {};
       const userAgent =
@@ -331,11 +417,22 @@ export class CredentialsStore {
         accessToken: request.longport.accessToken,
       };
     }
+    if (request.fuyao !== undefined) {
+      input.fuyao = {
+        enabled: request.fuyao.enabled,
+        endpointUrl: request.fuyao.endpointUrl,
+        apiKey: request.fuyao.apiKey,
+      };
+    }
     return this.save(input);
   }
 
   isLongportConfigured(): boolean {
     return isLongportConfigured(this.read().longport);
+  }
+
+  isFuyaoConfigured(): boolean {
+    return isFuyaoConfigured(this.read().fuyao);
   }
 
   getSecUserAgent(): string | undefined {
@@ -350,6 +447,8 @@ export class CredentialsStore {
     const creds = this.read();
     const longportConfigured = isLongportConfigured(creds.longport);
     const longportMask = maskSecret(longportConfigured);
+    const fuyaoConfigured = isFuyaoConfigured(creds.fuyao);
+    const fuyaoMask = maskSecret(fuyaoConfigured);
 
     return {
       yahoo: {
@@ -360,6 +459,12 @@ export class CredentialsStore {
         configured: longportMask.configured,
         masked: longportMask.masked,
         readOnlyAllowlist: [...LONGPORT_READONLY_ALLOWLIST],
+      },
+      fuyao: {
+        enabled: creds.fuyao?.enabled ?? fuyaoConfigured,
+        configured: fuyaoMask.configured,
+        masked: fuyaoMask.masked,
+        endpointUrl: fuyaoEndpointUrl(creds.fuyao),
       },
     };
   }
