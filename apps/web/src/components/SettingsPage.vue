@@ -87,6 +87,20 @@ const emit = defineEmits<{
   refreshCatalog: [agentId: "codex" | "agy"];
 }>();
 
+const FUYAO_DEFAULT_ENDPOINT_URL = "https://fuyao.aicubes.cn/mcp/a-share";
+const FUYAO_PATH_RE = /^\/mcp\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/;
+const FUYAO_API_KEY_RE = /^[\x21-\x7e]{1,512}$/;
+
+function hasControlOrSpace(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f || /\s/.test(value[i] ?? "")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 const searchQuery = ref("");
 const longportConfigOpen = ref(false);
 const longportEnabled = ref(false);
@@ -97,12 +111,22 @@ const longportAppSecret = ref("");
 const longportAccessToken = ref("");
 const localValidationError = ref<string | null>(null);
 
+const fuyaoConfigOpen = ref(false);
+const fuyaoEnabled = ref(false);
+const fuyaoEndpointUrl = ref(FUYAO_DEFAULT_ENDPOINT_URL);
+const fuyaoApiKey = ref("");
+const fuyaoValidationError = ref<string | null>(null);
+
 watch(
   () => props.datasources,
   (next) => {
     if (next) {
       longportEnabled.value = next.longport.enabled;
       longportTransport.value = next.longport.transport ?? "stdio";
+      if (next.fuyao) {
+        fuyaoEnabled.value = next.fuyao.enabled;
+        fuyaoEndpointUrl.value = next.fuyao.endpointUrl || FUYAO_DEFAULT_ENDPOINT_URL;
+      }
     }
   },
   { immediate: true },
@@ -179,6 +203,107 @@ function handleSaveDatasources(): void {
   longportOAuthToken.value = "";
 }
 
+function validateFuyaoEndpointInput(rawUrl: string): string | null {
+  if (!rawUrl || rawUrl.length > 256 || hasControlOrSpace(rawUrl)) {
+    return "请输入合法的同花顺扶摇官方 HTTPS 服务地址（仅支持 fuyao.aicubes.cn 官方只读路径，不支持端口、查询参数或特殊字符）。";
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return "请输入合法的同花顺扶摇官方 HTTPS 服务地址（仅支持 fuyao.aicubes.cn 官方只读路径，不支持端口、查询参数或特殊字符）。";
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.hostname.toLowerCase() !== "fuyao.aicubes.cn" ||
+    parsed.port !== "" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.search !== "" ||
+    parsed.hash !== "" ||
+    parsed.pathname.length > 128 ||
+    !FUYAO_PATH_RE.test(parsed.pathname)
+  ) {
+    return "请输入合法的同花顺扶摇官方 HTTPS 服务地址（仅支持 fuyao.aicubes.cn 官方只读路径，不支持端口、查询参数或特殊字符）。";
+  }
+  return null;
+}
+
+const fuyaoRuntimeState = computed(() => props.datasources?.fuyao?.runtime?.state);
+
+const fuyaoStatusLabel = computed(() => {
+  switch (fuyaoRuntimeState.value) {
+    case "ready":
+      return "已连接";
+    case "connecting":
+      return "连接中";
+    case "unauthorized":
+      return "鉴权失败";
+    case "unavailable":
+      return "服务不可用";
+    case "disabled":
+      return "已停用";
+    default:
+      return props.datasources?.fuyao?.configured ? "已配置" : "未连接";
+  }
+});
+
+const fuyaoStatusBadgeClass = computed(() => {
+  switch (fuyaoRuntimeState.value) {
+    case "ready":
+      return "bg-primary/10 text-primary";
+    case "connecting":
+      return "bg-amber-500/10 text-amber-700 dark:text-amber-300";
+    case "unauthorized":
+    case "unavailable":
+      return "bg-destructive/10 text-destructive";
+    default:
+      return "bg-muted text-muted-foreground";
+  }
+});
+
+const fuyaoStatusDotClass = computed(() => {
+  switch (fuyaoRuntimeState.value) {
+    case "ready":
+      return "bg-primary";
+    case "connecting":
+      return "bg-amber-500";
+    case "unauthorized":
+    case "unavailable":
+      return "bg-destructive";
+    default:
+      return "bg-muted-foreground/50";
+  }
+});
+
+function handleSaveFuyao(): void {
+  fuyaoValidationError.value = null;
+  const trimmedEndpoint = fuyaoEndpointUrl.value.trim() || FUYAO_DEFAULT_ENDPOINT_URL;
+  const endpointErr = validateFuyaoEndpointInput(trimmedEndpoint);
+  if (endpointErr) {
+    fuyaoValidationError.value = endpointErr;
+    return;
+  }
+
+  const trimmedApiKey = fuyaoApiKey.value.trim();
+  if (trimmedApiKey.length > 0 && !FUYAO_API_KEY_RE.test(trimmedApiKey)) {
+    fuyaoValidationError.value =
+      "API Key 仅支持可见 ASCII 字符且不能包含空格或换行，长度不超过 512。";
+    return;
+  }
+
+  const payload: UpdateDatasourcesRequest = {
+    fuyao: {
+      enabled: fuyaoEnabled.value,
+      endpointUrl: trimmedEndpoint,
+      ...(trimmedApiKey.length > 0 ? { apiKey: trimmedApiKey } : {}),
+    },
+  };
+
+  emit("saveDatasources", payload);
+  fuyaoApiKey.value = "";
+}
+
 const navItems: ReadonlyArray<{
   id: SettingsTab;
   label: string;
@@ -196,7 +321,7 @@ const navItems: ReadonlyArray<{
     label: "连接器 (Connectors)",
     subtitle: "账户持仓与数据源",
     keywords:
-      "connector mcp datasource portfolio yahoo longbridge longport oauth 持仓 账户 连接器 行情 数据源",
+      "connector mcp datasource portfolio yahoo longbridge longport oauth fuyao 同花顺 扶摇 持仓 账户 连接器 行情 数据源",
   },
   {
     id: "appearance",
@@ -609,6 +734,69 @@ watch(filteredNavItems, (items) => {
                 </div>
               </article>
 
+              <!-- Tonghuashun Fuyao Connector Card -->
+              <article
+                data-testid="datasource-fuyao-section"
+                class="mercury-surface flex flex-col justify-between gap-4 p-5 transition-colors"
+                :class="
+                  datasources?.fuyao?.runtime?.reachable
+                    ? 'border-primary/35'
+                    : 'hover:border-border'
+                "
+              >
+                <div class="space-y-2.5">
+                  <div class="flex min-w-0 items-start justify-between gap-2">
+                    <div class="flex min-w-0 items-center gap-2.5">
+                      <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 font-mono text-xs font-bold text-primary">
+                        FY
+                      </span>
+                      <div class="min-w-0">
+                        <p class="truncate text-sm font-semibold text-foreground">同花顺扶摇</p>
+                        <p class="truncate text-[11px] text-muted-foreground">
+                          {{
+                            datasources?.fuyao?.runtime?.reachable
+                              ? `已连接 · ${datasources.fuyao.runtime.tools.length} 项只读能力`
+                              : "A 股官方三表与公告解读"
+                          }}
+                        </p>
+                      </div>
+                    </div>
+                    <span
+                      data-testid="fuyao-status-badge"
+                      class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium"
+                      :class="fuyaoStatusBadgeClass"
+                    >
+                      <span class="h-1.5 w-1.5 rounded-full" :class="fuyaoStatusDotClass" />
+                      <span>{{ fuyaoStatusLabel }}</span>
+                    </span>
+                  </div>
+                  <p class="text-xs leading-relaxed text-muted-foreground">
+                    接入同花顺扶摇官方只读数据服务，补充 A 股财务三表、估值与公告深度解读，物理禁止下单与资金操作。
+                  </p>
+                </div>
+
+                <div class="flex items-center justify-between gap-2 border-t border-border/50 pt-3">
+                  <span class="text-[11px] text-muted-foreground">
+                    {{
+                      datasources?.fuyao?.runtime?.reachable
+                        ? `只读已就绪 · ${datasources.fuyao.runtime.tools.length} 项能力`
+                        : "可选 · API Key 接入"
+                    }}
+                  </span>
+
+                  <Button
+                    type="button"
+                    size="sm"
+                    :variant="fuyaoConfigOpen ? 'secondary' : 'outline'"
+                    data-testid="toggle-fuyao-config-btn"
+                    class="h-7 px-2.5 text-[11px]"
+                    @click="fuyaoConfigOpen = !fuyaoConfigOpen"
+                  >
+                    {{ fuyaoConfigOpen ? "收起配置" : datasources?.fuyao?.configured ? "管理" : "配置" }}
+                  </Button>
+                </div>
+              </article>
+
               <!-- Upcoming Connector: Interactive Brokers -->
               <article class="flex flex-col justify-between gap-4 rounded-xl border border-dashed border-border/70 bg-muted/15 p-4 opacity-75">
                 <div class="space-y-2.5">
@@ -661,6 +849,103 @@ watch(filteredNavItems, (items) => {
                 </div>
               </article>
             </div>
+
+            <!-- Independent Tonghuashun Fuyao Configuration Drawer -->
+            <section
+              v-if="fuyaoConfigOpen"
+              data-testid="fuyao-config-drawer"
+              class="divide-y divide-border/60 rounded-xl border border-border/80 bg-card"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+                <div>
+                  <p class="text-xs font-semibold text-foreground">同花顺扶摇连接配置</p>
+                  <p
+                    v-if="datasources?.fuyao?.runtime?.guidance"
+                    data-testid="fuyao-runtime"
+                    class="mt-0.5 text-[11px] text-muted-foreground"
+                  >
+                    {{ datasources.fuyao.runtime.guidance }}
+                  </p>
+                </div>
+                <label class="inline-flex cursor-pointer items-center gap-2 text-xs font-medium">
+                  <span class="text-[11px] text-muted-foreground">{{ fuyaoEnabled ? "已启用" : "已停用" }}</span>
+                  <span class="relative inline-flex h-5 w-9 items-center">
+                    <input
+                      v-model="fuyaoEnabled"
+                      data-testid="fuyao-enabled-toggle"
+                      type="checkbox"
+                      class="peer absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0"
+                    />
+                    <span class="h-5 w-9 rounded-full bg-muted transition-colors peer-checked:bg-primary peer-focus-visible:ring-2 peer-focus-visible:ring-ring" />
+                    <span class="pointer-events-none absolute left-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-transform peer-checked:translate-x-4" />
+                  </span>
+                </label>
+              </div>
+
+              <div class="space-y-3.5 px-5 py-4">
+                <Alert
+                  v-if="fuyaoValidationError"
+                  variant="destructive"
+                  data-testid="fuyao-error-alert"
+                  title="同花顺扶摇配置校验失败"
+                  :description="fuyaoValidationError"
+                />
+
+                <div class="grid gap-3 sm:grid-cols-2">
+                  <div class="space-y-1">
+                    <label for="settings-fuyao-endpoint" class="text-[11px] font-medium text-muted-foreground">
+                      官方服务地址
+                    </label>
+                    <input
+                      id="settings-fuyao-endpoint"
+                      v-model="fuyaoEndpointUrl"
+                      data-testid="fuyao-endpoint-input"
+                      type="url"
+                      autocomplete="off"
+                      placeholder="https://fuyao.aicubes.cn/mcp/a-share"
+                      class="flex h-9 w-full rounded-lg border border-input bg-background px-2.5 text-xs placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      @keydown.enter.prevent="handleSaveFuyao"
+                    />
+                    <p class="text-[10px] text-muted-foreground">
+                      仅支持 fuyao.aicubes.cn 官方只读 HTTPS 服务地址，禁止重定向与第三方域名。
+                    </p>
+                  </div>
+
+                  <div class="space-y-1">
+                    <label for="settings-fuyao-apikey" class="flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+                      <Lock class="size-3 shrink-0" />
+                      <span class="truncate">同花顺扶摇 API Key</span>
+                    </label>
+                    <input
+                      id="settings-fuyao-apikey"
+                      v-model="fuyaoApiKey"
+                      data-testid="fuyao-api-key-input"
+                      type="password"
+                      autocomplete="off"
+                      :placeholder="datasources?.fuyao?.configured ? '已配置（****，留空保持不变）' : '输入同花顺扶摇 API Key'"
+                      class="flex h-9 w-full rounded-lg border border-input bg-background px-2.5 text-xs placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      @keydown.enter.prevent="handleSaveFuyao"
+                    />
+                    <p class="text-[10px] text-muted-foreground">
+                      密钥仅保存在本机凭证文件，保存后自动清空明文输入框且不回传明文。
+                    </p>
+                  </div>
+                </div>
+
+                <div class="flex items-center justify-end gap-2 pt-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    data-testid="save-fuyao-btn"
+                    :disabled="savingDatasources"
+                    class="h-8 px-3.5 text-xs"
+                    @click="handleSaveFuyao"
+                  >
+                    {{ savingDatasources ? "保存中..." : "保存同花顺扶摇配置" }}
+                  </Button>
+                </div>
+              </div>
+            </section>
 
             <!-- Built-in Free Multi-Market Data Sources (Read-Only Status Cards) -->
             <section

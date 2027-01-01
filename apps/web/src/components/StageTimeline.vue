@@ -65,6 +65,8 @@ const TOOL_DISPLAY_LABELS: Record<string, string> = {
   screen: "执行行业财务指标筛选",
   use_skill: "加载专项投研分析框架",
   eastmoney_fund_flow: "获取东方财富主力资金流",
+  cn_hk_fundamentals: "查询 A/港股核心财务与业绩预告",
+  cn_hk_announcements: "查询 A/港股官方公告",
   longport_financial_report_key_metrics: "检索 Longbridge 财务报表指标",
   longport_financial_report: "查询 Longbridge 财务报表",
   longport_financial_report_latest: "获取 Longbridge 最新财报",
@@ -99,6 +101,8 @@ const SOURCE_GROUP_LABELS: Record<string, string> = {
   "eastmoney:quote": "东方财富行情",
   "eastmoney:price_history": "东方财富历史价格",
   "eastmoney:fund_flow": "东方财富主力资金流",
+  "eastmoney:fundamentals": "东方财富财务指标",
+  "eastmoney:announcements": "东方财富公司公告",
   "eastmoney:find_instrument": "东方财富证券检索",
   "sina:price_history": "新浪美股日线",
   "okx:quote": "OKX 行情",
@@ -135,6 +139,9 @@ function toolDisplayLabel(toolName: string): string {
   }
   if (toolName.startsWith("longport_")) {
     return "Longbridge 只读查询";
+  }
+  if (toolName.startsWith("ths_fuyao_")) {
+    return "同花顺扶摇只读查询";
   }
   if (toolName.startsWith("sec_")) {
     return "查询 SEC 监管数据";
@@ -319,6 +326,9 @@ const researchPhases = computed(() => {
     name.startsWith("longport_") ||
     name.startsWith("sec_") ||
     name.startsWith("eastmoney_") ||
+    name.startsWith("ths_fuyao_") ||
+    name === "cn_hk_fundamentals" ||
+    name === "cn_hk_announcements" ||
     name === "markets" ||
     name === "macro_series" ||
     name === "prediction_markets";
