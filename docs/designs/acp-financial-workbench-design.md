@@ -295,13 +295,14 @@ RP-03F, RP-04B, and RP-04C are complete. Clarification shared contracts, SQLite 
 ### 接口与数据契约规格（Zero-Decision 锁定）
 
 #### 1. SQLite 完整 DDL（`apps/bridge/src/db/schema.ts`，驱动：`better-sqlite3`）
-开启 `PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA user_version = 6;`（支持从 v2–v5 无损迁移并执行 `PRAGMA foreign_key_check`）：
+开启 `PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA user_version = 7;`（支持从 v2–v6 无损迁移并执行 `PRAGMA foreign_key_check`）：
 * `research_sessions`: `id TEXT PRIMARY KEY, title TEXT NOT NULL, ticker TEXT, status TEXT NOT NULL CHECK(status IN ('IDLE','RUNNING','AWAITING_CLARIFICATION','PAUSED_QUOTA','INTERRUPTED','COMPLETED','FAILED')), preferred_agent TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL`
 * `session_turns`: 记录每轮研究状态（含 `AWAITING_CLARIFICATION`）、`approved_plan_turn_id`、`requested_config`、`actual_config` 与 `report_snapshot_id`
 * `clarification_sets`: `id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE, turn_id TEXT NOT NULL, payload_json TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('created','pending','answered','cancelled')), created_at TEXT NOT NULL, expires_at TEXT, answered_at TEXT, answers_json TEXT`（索引：`idx_clarification_sets_session_status (session_id, status)`）
 * `event_log`: `seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL`（索引：`idx_event_log_session_seq (session_id, seq)`）
 * `evidence_records`: `evidence_id TEXT NOT NULL, session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE, kind TEXT NOT NULL CHECK(kind IN ('data','compute','data_gap','agent_report')), source TEXT NOT NULL, title TEXT NOT NULL, url TEXT, as_of TEXT NOT NULL, summary TEXT NOT NULL, payload_json TEXT NOT NULL, content_hash TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (session_id, evidence_id)`
 * `report_snapshots`: `id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE, schema_version INTEGER NOT NULL, bundle_json TEXT NOT NULL, created_at TEXT NOT NULL`
+* `theses`: 个人投研资产库逻辑卡表（`id TEXT PRIMARY KEY, symbol TEXT NOT NULL, name TEXT, rating TEXT NOT NULL CHECK(rating IN ('buy','hold','avoid','neutral')), core_claim TEXT NOT NULL, assumptions_json TEXT NOT NULL DEFAULT '[]', kill_criteria_json TEXT NOT NULL DEFAULT '[]', baseline_price REAL, baseline_currency TEXT, baseline_at TEXT, source_session_id TEXT REFERENCES research_sessions(id) ON DELETE SET NULL, source_turn_id TEXT REFERENCES session_turns(id) ON DELETE SET NULL, status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','archived')), review_outcome TEXT, review_note TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, archived_at TEXT`；索引：`idx_theses_status_updated`、`idx_theses_symbol_status_updated`）
 
 #### 2. HTTP REST & WebSocket 契约（`apps/bridge/src/server/http-ws-server.ts`）
 * **鉴权**：POST /auth/session 必须具有精确回环 Host 和同源 Origin；若有 Fetch Metadata，仅允许 same-origin fetch（mode cors/same-origin、dest empty、无 Sec-Fetch-User）。幂等返回 204、Cache-Control: no-store、Set-Cookie: anchor_sid_<port>=<random>; HttpOnly; SameSite=Strict; Path=/。端口后缀防止同一浏览器内多实例 Cookie 覆盖。旧 GET /auth/bootstrap?token=<once> 仍校验并消费一次性令牌、签发同一 Cookie 并 302 到首页。所有 /api/* 和 /ws 请求校验 Cookie、准确的 Host 及 Origin（GET/HEAD 可无 Origin）。Cookie 拒绝返回 401，REST 在业务路由前标记 X-Anchor-Auth: session-required；其余非法来源返回 403。仅明确收到该 REST 鉴权拒绝时单飞更新会话并最多重试一次；不因网络异常、超时或业务失败重放写请求。
@@ -315,6 +316,7 @@ RP-03F, RP-04B, and RP-04C are complete. Clarification shared contracts, SQLite 
   * `POST /api/sessions/:id/resume`（`{ agentId? }`）→ 切换或沿用引擎从 SQLite 证据账本续跑
   * `POST /api/sessions/:id/cancel` → 终止当前 ACP 进程组（或取消 `AWAITING_CLARIFICATION` 会话并收敛为 `INTERRUPTED`）
   * `GET /api/datasources` / `PUT /api/datasources` → 读写 `~/.anchor/credentials.json`（GET 返回脱敏掩码）
+  * `GET /api/theses`（可选 `?status=active|archived&symbol=<SYM>`） / `POST /api/theses` / `PATCH /api/theses/:id` / `DELETE /api/theses/:id` → 个人投研资产库逻辑卡 CRUD（严格 Zod 校验、回环 Cookie 鉴权与同源 `Origin` CSRF 保护、405 附带标准 `Allow` 头、`no-store`）
 * **WebSocket（`GET /ws`）**：
   * 客户端帧：`{ type: "subscribe", sessionId, lastSeq }`、`{ type: "ping" }`
   * 服务端帧：`{ type: "event", event: WorkbenchEvent }`、`{ type: "pong" }`
