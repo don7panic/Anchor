@@ -17,6 +17,8 @@ export const HOST_TO_THROTTLE_KEY: ReadonlyMap<string, HostThrottleKey> = new Ma
   ["push2.eastmoney.com", "eastmoney"],
   ["push2his.eastmoney.com", "eastmoney"],
   ["searchapi.eastmoney.com", "eastmoney"],
+  ["datacenter-web.eastmoney.com", "eastmoney"],
+  ["np-anotice-stock.eastmoney.com", "eastmoney"],
   ["stock.finance.sina.com.cn", "sina"],
   ["www.okx.com", "okx"],
   ["api.binance.com", "binance"],

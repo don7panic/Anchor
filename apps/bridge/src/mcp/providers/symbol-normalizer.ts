@@ -6,7 +6,12 @@ export type AShareExchange = "SH" | "SZ" | "BJ";
 
 export type MarketProviderId = "yahoo" | "tencent" | "sina" | "eastmoney" | "okx" | "binance";
 
-export type MarketEvidenceKind = "quote" | "price_history" | "fund_flow";
+export type MarketEvidenceKind =
+  | "quote"
+  | "price_history"
+  | "fund_flow"
+  | "fundamentals"
+  | "announcements";
 
 export interface ProviderSymbolMap {
   yahoo: string;
@@ -285,6 +290,8 @@ const EVIDENCE_KIND_TITLE: Record<MarketEvidenceKind, string> = {
   quote: "Quote",
   price_history: "Price History",
   fund_flow: "Fund Flow",
+  fundamentals: "Fundamentals",
+  announcements: "Announcements",
 };
 
 export function expectedMarketTitle(
@@ -332,6 +339,29 @@ export function expectedMarketUrl(
           source: "eastmoney:fund_flow",
           message: `Eastmoney fund flow does not support market "${normalized.market}" (${normalized.canonical}).`,
           guidance: "东方财富资金流仅支持 A 股与港股标的。",
+        });
+      }
+      if (kind === "fundamentals") {
+        if (normalized.market === "a_share") {
+          return `https://data.eastmoney.com/bbsj/yjbb/${normalized.baseCode}.html`;
+        }
+        if (normalized.market === "hk_equity") {
+          return `https://quote.eastmoney.com/hk/${normalized.baseCode}.html`;
+        }
+        throw new DataSourceError({
+          source: "eastmoney:fundamentals",
+          message: `Eastmoney fundamentals does not support market "${normalized.market}" (${normalized.canonical}).`,
+          guidance: "东方财富基本面仅支持 A 股与港股标的。",
+        });
+      }
+      if (kind === "announcements") {
+        if (normalized.market === "a_share" || normalized.market === "hk_equity") {
+          return `https://data.eastmoney.com/notices/stock/${normalized.baseCode}.html`;
+        }
+        throw new DataSourceError({
+          source: "eastmoney:announcements",
+          message: `Eastmoney announcements does not support market "${normalized.market}" (${normalized.canonical}).`,
+          guidance: "东方财富公告仅支持 A 股与港股标的。",
         });
       }
       if (normalized.market === "a_share" && normalized.exchange) {
