@@ -82,4 +82,48 @@ describe("providers/polymarket", () => {
       } satisfies Partial<DataSourceError>),
     );
   });
+
+  it("evaluates market expiry strictly against the injected now clock", async () => {
+    const marketFixture = (endDate: string) => ({
+      events: [
+        {
+          title: "Election",
+          slug: "election",
+          endDate,
+          markets: [
+            {
+              id: "market-1",
+              slug: "winner",
+              question: "Who will win?",
+              endDate,
+              outcomes: '["Yes", "No"]',
+              outcomePrices: '["0.6", "0.4"]',
+            },
+          ],
+        },
+      ],
+    });
+
+    const openWithPastClock = await fetchPolymarketPredictionMarkets({
+      query: "election",
+      fetchImpl: async () => jsonResponse(marketFixture("2020-01-01T00:00:00.000Z")),
+      now: () => new Date("2019-12-31T23:59:59.000Z"),
+    });
+    expect(openWithPastClock.observedAt).toBe("2019-12-31T23:59:59.000Z");
+    expect(openWithPastClock.markets).toHaveLength(1);
+
+    await expect(
+      fetchPolymarketPredictionMarkets({
+        query: "election",
+        fetchImpl: async () => jsonResponse(marketFixture("2099-01-01T00:00:00.000Z")),
+        now: () => new Date("2099-01-01T00:00:00.000Z"),
+      }),
+    ).rejects.toEqual(
+      expect.objectContaining({
+        name: "DataSourceError",
+        source: "polymarket",
+        message: "Polymarket returned no readable open markets.",
+      } satisfies Partial<DataSourceError>),
+    );
+  });
 });
