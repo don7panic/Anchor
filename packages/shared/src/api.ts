@@ -91,6 +91,14 @@ export const longportRuntimeSchema = z.object({
 });
 export type LongportRuntime = z.infer<typeof longportRuntimeSchema>;
 
+export const fuyaoRuntimeSchema = z.object({
+  state: z.enum(["disabled", "unconfigured", "connecting", "ready", "unauthorized", "unavailable"]),
+  reachable: z.boolean(),
+  tools: z.array(z.string()),
+  guidance: z.string(),
+});
+export type FuyaoRuntime = z.infer<typeof fuyaoRuntimeSchema>;
+
 export const preflightResponseSchema = z.object({
   preference: researchPreferenceSchema.optional(),
   agents: z.array(preflightAgentSchema),
@@ -134,6 +142,15 @@ export const datasourceConfigSchema = z.object({
     transport: longportTransportSchema.optional(),
     runtime: longportRuntimeSchema.optional(),
   }),
+  fuyao: z
+    .object({
+      enabled: z.boolean(),
+      configured: z.boolean(),
+      masked: z.string(),
+      endpointUrl: z.string().optional(),
+      runtime: fuyaoRuntimeSchema.optional(),
+    })
+    .optional(),
   freeMarketSources: z.array(freeMarketSourceSchema).optional(),
 });
 export type DatasourceConfig = z.infer<typeof datasourceConfigSchema>;
@@ -149,6 +166,13 @@ export const updateDatasourcesRequestSchema = z.object({
       appKey: z.string().min(1).optional(),
       appSecret: z.string().min(1).optional(),
       accessToken: z.string().min(1).optional(),
+    })
+    .optional(),
+  fuyao: z
+    .object({
+      enabled: z.boolean().optional(),
+      endpointUrl: z.string().min(1).optional(),
+      apiKey: z.string().min(1).optional(),
     })
     .optional(),
 });
