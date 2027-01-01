@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import Database from "better-sqlite3";
 
-export const SCHEMA_USER_VERSION = 6;
+export const SCHEMA_USER_VERSION = 7;
 
 const SESSION_TURNS_DDL = `
 CREATE TABLE IF NOT EXISTS session_turns (
@@ -87,7 +87,33 @@ CREATE TABLE IF NOT EXISTS clarification_sets (
 
 CREATE INDEX IF NOT EXISTS idx_clarification_sets_session_status
   ON clarification_sets (session_id, status);
-${SESSION_TURNS_DDL}`;
+${SESSION_TURNS_DDL}
+CREATE TABLE IF NOT EXISTS theses (
+  id TEXT PRIMARY KEY,
+  symbol TEXT NOT NULL,
+  name TEXT,
+  rating TEXT NOT NULL CHECK(rating IN ('buy','hold','avoid','neutral')),
+  core_claim TEXT NOT NULL,
+  assumptions_json TEXT NOT NULL DEFAULT '[]',
+  kill_criteria_json TEXT NOT NULL DEFAULT '[]',
+  baseline_price REAL,
+  baseline_currency TEXT,
+  baseline_at TEXT,
+  source_session_id TEXT REFERENCES research_sessions(id) ON DELETE SET NULL,
+  source_turn_id TEXT REFERENCES session_turns(id) ON DELETE SET NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','archived')),
+  review_outcome TEXT CHECK(review_outcome IS NULL OR review_outcome IN ('right_logic_profit','lucky_profit','wrong_logic_loss','discipline_breach')),
+  review_note TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  archived_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_theses_status_updated
+  ON theses (status, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_theses_symbol_status_updated
+  ON theses (symbol, status, updated_at DESC);`;
 
 function migrateV1ToV2(db: Database.Database): void {
   db.pragma("foreign_keys = OFF");
@@ -225,7 +251,7 @@ function migrateV5ToV6(db: Database.Database): void {
         CREATE INDEX IF NOT EXISTS idx_clarification_sets_session_status
           ON clarification_sets (session_id, status);
       `);
-      db.pragma(`user_version = ${SCHEMA_USER_VERSION}`);
+      db.pragma("user_version = 6");
     });
     migrate();
   } finally {
@@ -294,8 +320,17 @@ export function initDatabase(dbPath: string): Database.Database {
       );
     })();
 
-    if (currentVersion > 0 && currentVersion < SCHEMA_USER_VERSION) {
+    if (currentVersion > 0 && currentVersion < 6) {
       migrateV5ToV6(db);
+    }
+    if (currentVersion > 0 && currentVersion < SCHEMA_USER_VERSION) {
+      db.pragma(`user_version = ${SCHEMA_USER_VERSION}`);
+      const fkViolations = db.pragma("foreign_key_check") as unknown[];
+      if (fkViolations.length > 0) {
+        throw new Error(
+          `Foreign key check failed after v7 migration: ${JSON.stringify(fkViolations)}`,
+        );
+      }
     }
 
     return db;
