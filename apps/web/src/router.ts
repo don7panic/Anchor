@@ -21,6 +21,8 @@ export function createAppRouter(): Router {
     routes: [
       { path: "/", name: "home", component: EmptyView },
       { path: "/sessions/:id", name: "session", component: EmptyView },
+      { path: "/theses", name: "theses", component: EmptyView },
+      { path: "/theses/:id", name: "thesis", component: EmptyView },
       { path: "/settings", redirect: "/settings/acp" },
       { path: "/settings/:tab(acp|mcp|appearance)", name: "settings", component: EmptyView },
       { path: "/:pathMatch(.*)*", redirect: "/" },

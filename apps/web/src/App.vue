@@ -2,10 +2,12 @@
 import ReportCompareDialog from "@/components/ReportCompareDialog.vue";
 import ResearchCommand from "@/components/ResearchCommand.vue";
 import ResearchContext, { type TocItem } from "@/components/ResearchContext.vue";
+import SaveThesisDialog from "@/components/SaveThesisDialog.vue";
 import SettingsPage, {
   type AgentModelState,
   type SettingsTab,
 } from "@/components/SettingsPage.vue";
+import ThesisLibraryView from "@/components/ThesisLibraryView.vue";
 import {
   Select,
   SelectContent,
@@ -58,6 +60,8 @@ import {
   formatHeaderSessionTitle,
   stripLegacyPlainLanguageNote,
 } from "@/utils/report-helpers";
+import { type ThesisDraft, extractThesisDraftFromReport } from "@/utils/thesis-extractor";
+import { buildThesisReviewPrompt } from "@/utils/thesis-review-prompt";
 import {
   DEFAULT_RESEARCH_PREFERENCE,
   type ModelCatalog,
@@ -68,18 +72,23 @@ import type {
   CitationSource,
   ClarificationAnswerRequest,
   CreateSessionRequest,
+  CreateThesisRequest,
   CreateTurnRequest,
   EvidenceRecord,
+  MarketQuote,
   ResearchMode,
   SessionStatus,
   SessionTurn,
   SessionTurnStatus,
+  ThesisRecord,
   UpdateDatasourcesRequest,
+  UpdateThesisRequest,
 } from "@anchor/shared";
 import {
   Activity,
   Anchor,
   ArrowRightLeft,
+  BookMarked,
   Check,
   ChevronDown,
   Compass,
@@ -237,6 +246,71 @@ const activeSettingsTab = computed<SettingsTab>(() => {
     if (t === "acp" || t === "mcp" || t === "appearance") return t;
   }
   return settingsTab.value;
+});
+
+const thesesViewOpen = ref(false);
+const localThesisId = ref<string | null>(null);
+const isThesesPage = computed(() =>
+  route ? route.name === "theses" || route.name === "thesis" : thesesViewOpen.value,
+);
+const activeThesisId = computed<string | null>(() => {
+  if (route) {
+    if (route.name === "thesis" && typeof route.params.id === "string" && route.params.id) {
+      return route.params.id;
+    }
+    return null;
+  }
+  return localThesisId.value;
+});
+
+const loadingTheses = ref(false);
+const thesisQuotes = ref<Record<string, MarketQuote>>({});
+const refreshingThesisQuote = ref(false);
+const updatingThesisId = ref<string | null>(null);
+const deletingThesisId = ref<string | null>(null);
+const reviewingThesisId = ref<string | null>(null);
+
+const saveThesisDialogOpen = ref(false);
+const saveThesisDraft = ref<ThesisDraft | null>(null);
+const savingThesis = ref(false);
+const saveThesisError = ref<string | null>(null);
+
+const activeThesisCount = computed(
+  () => bridge.theses.value.filter((item) => item.status === "active").length,
+);
+
+const activeThesesBySymbol = computed<Record<string, ThesisRecord>>(() => {
+  const result: Record<string, ThesisRecord> = {};
+  for (const thesis of bridge.theses.value) {
+    if (thesis.status !== "active") continue;
+    const symbol = normalizeSymbol(thesis.symbol) ?? thesis.symbol;
+    const existing = result[symbol];
+    if (!existing || Date.parse(thesis.updatedAt) > Date.parse(existing.updatedAt)) {
+      result[symbol] = thesis;
+    }
+  }
+  return result;
+});
+
+const thesisQuotesBySymbol = computed<Map<string, MarketQuote>>(() => {
+  const map = new Map<string, MarketQuote>();
+  for (const [symbol, quote] of Object.entries(watchlist.frozen.value)) {
+    map.set(symbol, quote);
+  }
+  for (const item of watchlist.items.value) {
+    if (item.quote) {
+      map.set(item.symbol, item.quote);
+    }
+  }
+  for (const [symbol, quote] of Object.entries(thesisQuotes.value)) {
+    map.set(symbol, quote);
+  }
+  return map;
+});
+
+const saveThesisAlreadyInWatchlist = computed(() => {
+  const symbol = normalizeSymbol(saveThesisDraft.value?.symbol ?? "");
+  return symbol !== null && watchlist.symbols.value.includes(symbol);
 });
 const processDrawerOpen = ref(false);
 const processDrawerTurnId = ref<string | null>(null);
@@ -1225,16 +1299,36 @@ if (route) {
     () => route.fullPath,
     () => {
       if (route.name === "session") {
+        thesesViewOpen.value = false;
         const paramId = typeof route.params.id === "string" ? route.params.id : "";
         if (paramId && paramId !== bridge.activeSession.value?.id) {
           void selectSession(paramId, false);
         }
       } else if (route.name === "home" && bridge.activeSession.value) {
         goHome(false);
+      } else if (route.name === "theses" || route.name === "thesis") {
+        mobileSidebarOpen.value = false;
+        mobileTocOpen.value = false;
       }
     },
   );
 }
+
+watch(
+  [isThesesPage, activeThesisId, () => bridge.theses.value],
+  ([inTheses, selectedId, theses]) => {
+    if (!inTheses) return;
+    const target =
+      (selectedId ? theses.find((item) => item.id === selectedId) : null) ??
+      theses.find((item) => item.status === "active") ??
+      theses[0] ??
+      null;
+    if (target && !thesisQuotesBySymbol.value.has(target.symbol)) {
+      void fetchThesisQuoteQuietly(target.symbol);
+    }
+  },
+  { immediate: true },
+);
 
 watch(
   [selectedAgentId, () => bridge.preflight.value],
@@ -1391,6 +1485,7 @@ async function initializeWorkbench(): Promise<void> {
       }
       return [];
     }),
+    bridge.listTheses({ silent: true }).catch(() => []),
     bridge.fetchSkills().catch(() => []),
   ]);
   if (bridge.connectionError.value) return;
@@ -1422,6 +1517,8 @@ async function retryConnection(): Promise<void> {
 
 function goHome(syncRoute = true): void {
   navigationIntent += 1;
+  thesesViewOpen.value = false;
+  localThesisId.value = null;
   bridge.clearCurrentSession();
   formError.value = null;
   turnError.value = null;
@@ -1509,6 +1606,7 @@ const canReevaluate = computed(
 
 async function selectSession(id: string, syncRoute = true): Promise<void> {
   const intent = ++navigationIntent;
+  thesesViewOpen.value = false;
   mobileSidebarOpen.value = false;
   mobileTocOpen.value = false;
   processDrawerOpen.value = false;
@@ -1590,6 +1688,8 @@ async function handleCreateSession(payload: ChatComposerSubmitPayload): Promise<
     if (intent !== navigationIntent) return;
     const session = await bridge.createSession(requestBody);
     if (intent !== navigationIntent || bridge.activeSession.value?.id !== session.id) return;
+    thesesViewOpen.value = false;
+    localThesisId.value = null;
     persistActiveSessionId(session.id);
     if (router) {
       void router.push({ name: "session", params: { id: session.id } });
@@ -1822,11 +1922,184 @@ async function handleStartLongbridgeOAuth(): Promise<void> {
 
 function openSettingsTab(tab: SettingsTab): void {
   mobileSidebarOpen.value = false;
+  thesesViewOpen.value = false;
   settingsTab.value = tab;
   if (router) {
     void router.push({ name: "settings", params: { tab } });
   } else {
     settingsViewOpen.value = true;
+  }
+}
+
+async function fetchThesisQuoteQuietly(symbol: string): Promise<void> {
+  try {
+    const response = await bridge.getMarketQuote(symbol);
+    if (response.quote) {
+      thesisQuotes.value = {
+        ...thesisQuotes.value,
+        [symbol]: response.quote,
+      };
+    }
+  } catch {
+    // Non-fatal: quote refresh can be retried manually
+  }
+}
+
+async function handleRefreshThesisQuote(symbol: string): Promise<void> {
+  if (refreshingThesisQuote.value) return;
+  refreshingThesisQuote.value = true;
+  try {
+    const response = await bridge.getMarketQuote(symbol);
+    if (response.quote) {
+      thesisQuotes.value = {
+        ...thesisQuotes.value,
+        [symbol]: response.quote,
+      };
+    } else {
+      toast.info(`暂未获取到 ${symbol} 的最新报价`);
+    }
+  } catch {
+    toast.error("刷新报价失败，请稍后重试");
+  } finally {
+    refreshingThesisQuote.value = false;
+  }
+}
+
+function openTheses(thesisId: string | null = null): void {
+  mobileSidebarOpen.value = false;
+  mobileTocOpen.value = false;
+  settingsViewOpen.value = false;
+  thesesViewOpen.value = true;
+  localThesisId.value = thesisId;
+  if (router) {
+    if (thesisId) {
+      if (route?.name !== "thesis" || route.params.id !== thesisId) {
+        void router.push({ name: "thesis", params: { id: thesisId } });
+      }
+    } else if (route?.name !== "theses") {
+      void router.push({ name: "theses" });
+    }
+  }
+  if (bridge.theses.value.length === 0) {
+    loadingTheses.value = true;
+    void bridge
+      .listTheses({ silent: true })
+      .catch(() => [])
+      .finally(() => {
+        loadingTheses.value = false;
+      });
+  }
+}
+
+function handleSelectThesis(id: string | null): void {
+  localThesisId.value = id;
+  if (router) {
+    if (id) {
+      if (route?.name !== "thesis" || route.params.id !== id) {
+        void router.push({ name: "thesis", params: { id } });
+      }
+    } else if (route?.name !== "theses") {
+      void router.push({ name: "theses" });
+    }
+  }
+}
+
+function openSaveThesisForTurn(turn: SessionTurn): void {
+  if (!turn.report || turn.mode === "plan") return;
+  const sessionSymbol = normalizeSymbol(bridge.activeSession.value?.ticker ?? "");
+  const fallbackQuote = sessionSymbol
+    ? (thesisQuotesBySymbol.value.get(sessionSymbol) ?? null)
+    : null;
+  saveThesisDraft.value = extractThesisDraftFromReport({
+    bundle: turn.report,
+    session: bridge.activeSession.value,
+    turnId: turn.id,
+    fallbackQuote,
+  });
+  saveThesisError.value = null;
+  saveThesisDialogOpen.value = true;
+}
+
+async function handleSaveThesisSubmit(
+  payload: CreateThesisRequest,
+  addToWatchlist: boolean,
+): Promise<void> {
+  if (savingThesis.value) return;
+  savingThesis.value = true;
+  saveThesisError.value = null;
+  try {
+    const created = await bridge.createThesis(payload);
+    if (addToWatchlist && !watchlist.symbols.value.includes(created.symbol)) {
+      watchlist.add(created.symbol);
+    }
+    saveThesisDialogOpen.value = false;
+    toast.success("已沉淀至投研逻辑库", {
+      action: {
+        label: "查看逻辑库",
+        onClick: () => {
+          openTheses(created.id);
+        },
+      },
+    });
+  } catch (err) {
+    saveThesisError.value = err instanceof Error ? err.message : "保存逻辑卡失败";
+  } finally {
+    savingThesis.value = false;
+  }
+}
+
+async function handleUpdateThesis(id: string, patch: UpdateThesisRequest): Promise<void> {
+  if (updatingThesisId.value === id) return;
+  updatingThesisId.value = id;
+  try {
+    await bridge.updateThesis(id, patch);
+    if (patch.status === "archived") {
+      toast.success("已归档并保存复盘记录");
+    } else if (patch.status === "active") {
+      toast.success("已重新激活该逻辑卡");
+    }
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : "更新逻辑卡失败，已恢复原状态");
+  } finally {
+    updatingThesisId.value = null;
+  }
+}
+
+async function handleDeleteThesis(id: string): Promise<void> {
+  if (deletingThesisId.value === id) return;
+  deletingThesisId.value = id;
+  try {
+    await bridge.deleteThesis(id);
+    if (activeThesisId.value === id) {
+      handleSelectThesis(null);
+    }
+    toast.success("已删除逻辑卡");
+  } catch (err) {
+    toast.error(err instanceof Error ? err.message : "删除逻辑卡失败");
+  } finally {
+    deletingThesisId.value = null;
+  }
+}
+
+async function handleReviewThesis(thesis: ThesisRecord): Promise<void> {
+  if (reviewingThesisId.value || submittingSession.value) return;
+  if (!selectionReady.value || availableAgentCount.value === 0) {
+    toast.error("请先在设置中配置可用的本地 AI 引擎");
+    return;
+  }
+  reviewingThesisId.value = thesis.id;
+  try {
+    const currentQuote = thesisQuotesBySymbol.value.get(thesis.symbol) ?? null;
+    const prompt = buildThesisReviewPrompt(thesis, currentQuote);
+    await handleCreateSession({
+      prompt,
+      ticker: thesis.symbol,
+      mode: "auto",
+      agentId: selectedAgentId.value,
+      skillId: null,
+    });
+  } finally {
+    reviewingThesisId.value = null;
   }
 }
 
@@ -2006,7 +2279,7 @@ onUnmounted(() => {
     class="flex h-[100dvh] flex-col overflow-hidden bg-background text-foreground md:flex-row"
   >
     <header
-      v-if="!bridge.activeSession.value"
+      v-if="!bridge.activeSession.value || isThesesPage"
       data-testid="mobile-header"
       class="mercury-glass flex h-14 shrink-0 items-center justify-between border-b px-4 md:hidden print:hidden"
     >
@@ -2090,6 +2363,17 @@ onUnmounted(() => {
           >
             <Search class="h-4 w-4" />
           </Button>
+          <Button
+            size="icon"
+            variant="ghost"
+            class="h-8 w-8"
+            :class="isThesesPage ? 'bg-accent/80 text-primary' : 'text-muted-foreground hover:text-foreground'"
+            aria-label="投研逻辑库"
+            title="投研逻辑库"
+            @click="openTheses(null)"
+          >
+            <BookMarked class="h-4 w-4" />
+          </Button>
         </div>
 
         <div class="mt-auto flex w-full shrink-0 flex-col items-center border-t border-border/40 py-2.5">
@@ -2110,14 +2394,19 @@ onUnmounted(() => {
         v-if="!sidebarCollapsed"
         :collapsible="true"
         :sessions="bridge.sessions.value"
-        :active-session-id="bridge.activeSession.value?.id ?? null"
+        :active-session-id="isThesesPage ? null : (bridge.activeSession.value?.id ?? null)"
         :active-turn-count="bridge.activeSession.value ? displayTurns.length : null"
         :env-status="envStatus"
         :watchlist="watchlist.items.value"
+        :active-thesis-count="activeThesisCount"
+        :is-theses-active="isThesesPage"
+        :active-theses-by-symbol="activeThesesBySymbol"
         :history-grouping="historyGrouping"
         @toggle-collapse="sidebarCollapsed = true"
         @update-history-grouping="historyGrouping = $event"
         @open-command="openCommand()"
+        @open-theses="openTheses(null)"
+        @open-thesis="openTheses($event)"
         @add-symbol="openCommand('watchlist')"
         @remove-symbol="watchlist.remove"
         @research-symbol="openOrResearchSymbol"
@@ -2144,13 +2433,18 @@ onUnmounted(() => {
           class="min-h-0 flex-1"
           test-id-prefix="mobile"
           :sessions="bridge.sessions.value"
-          :active-session-id="bridge.activeSession.value?.id ?? null"
+          :active-session-id="isThesesPage ? null : (bridge.activeSession.value?.id ?? null)"
           :active-turn-count="bridge.activeSession.value ? displayTurns.length : null"
           :env-status="envStatus"
           :watchlist="watchlist.items.value"
+          :active-thesis-count="activeThesisCount"
+          :is-theses-active="isThesesPage"
+          :active-theses-by-symbol="activeThesesBySymbol"
           :history-grouping="historyGrouping"
           @update-history-grouping="historyGrouping = $event"
           @open-command="openCommand()"
+          @open-theses="openTheses(null)"
+          @open-thesis="openTheses($event)"
           @add-symbol="openCommand('watchlist')"
           @remove-symbol="watchlist.remove"
           @research-symbol="openOrResearchSymbol"
@@ -2169,8 +2463,27 @@ onUnmounted(() => {
 
     <ResearchCommand v-model:open="commandOpen" :mode="commandMode" :sessions="bridge.sessions.value" :known-symbols="knownSymbols" :watched="watchlist.symbols.value" :search-market="bridge.searchMarket" @select-symbol="researchSymbol" @select-session="selectSession" @add-symbol="watchlist.add" />
     <main data-testid="main-workspace" class="flex min-w-0 flex-1 flex-col overflow-hidden">
+      <ThesisLibraryView
+        v-if="isThesesPage"
+        :theses="bridge.theses.value"
+        :selected-id="activeThesisId"
+        :quotes-by-symbol="thesisQuotesBySymbol"
+        :sessions="bridge.sessions.value"
+        :loading="loadingTheses"
+        :refreshing-quote="refreshingThesisQuote"
+        :can-review="selectionReady && availableAgentCount > 0 && !submittingSession"
+        :reviewing-id="reviewingThesisId"
+        :updating-id="updatingThesisId"
+        :deleting-id="deletingThesisId"
+        @select="handleSelectThesis"
+        @update="handleUpdateThesis"
+        @delete="handleDeleteThesis"
+        @review="handleReviewThesis"
+        @open-session="selectSession($event)"
+        @refresh-quote="handleRefreshThesisQuote"
+      />
       <div
-        v-if="!bridge.activeSession.value"
+        v-else-if="!bridge.activeSession.value"
         data-testid="research-home"
         class="flex-1 overflow-y-auto px-4 py-6 sm:px-8 lg:px-10"
       >
@@ -2493,6 +2806,20 @@ onUnmounted(() => {
               class="flex items-center gap-0.5 print:hidden"
             >
               <Button
+                v-if="latestCompletedTurn.mode !== 'plan' && latestCompletedTurn.report"
+                variant="ghost"
+                size="sm"
+                data-testid="header-save-thesis-btn"
+                title="沉淀为投资逻辑卡"
+                aria-label="沉淀逻辑卡"
+                class="h-8 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+                @click="openSaveThesisForTurn(latestCompletedTurn)"
+              >
+                <BookMarked class="h-3.5 w-3.5" />
+                <span class="hidden sm:inline">沉淀逻辑卡</span>
+              </Button>
+
+              <Button
                 variant="ghost"
                 size="sm"
                 data-testid="header-copy-btn"
@@ -2737,6 +3064,7 @@ onUnmounted(() => {
               @select-evidence="openEvidenceById"
               @open-process="openProcessDrawer"
               @execute-plan="handleExecutePlan"
+              @save-thesis="openSaveThesisForTurn"
               @submit-clarification="handleSubmitClarification"
               @report-tab-change="handleReportTabChange"
             />
@@ -2850,6 +3178,7 @@ onUnmounted(() => {
       </div>
     </main>
     <ResearchContext
+      v-if="!isThesesPage"
       :toc="reportToc"
       :active-toc-id="activeTocId"
       :markets="activeReportView?.markets"
@@ -2912,6 +3241,15 @@ onUnmounted(() => {
     <CitationDrawer
       v-model:open="citationDrawerOpen"
       :citation="selectedCitation"
+    />
+
+    <SaveThesisDialog
+      v-model:open="saveThesisDialogOpen"
+      :draft="saveThesisDraft"
+      :already-in-watchlist="saveThesisAlreadyInWatchlist"
+      :saving="savingThesis"
+      :error="saveThesisError"
+      @submit="handleSaveThesisSubmit"
     />
   </div>
 

@@ -4,10 +4,12 @@ import {
   type ClarificationAnswerRequest,
   type ClarificationSet,
   type CreateSessionRequest,
+  type CreateThesisRequest,
   type CreateTurnRequest,
   type CreateTurnResponse,
   type DatasourceConfig,
   type DeleteSessionResponse,
+  type DeleteThesisResponse,
   type EvidenceRecord,
   type MarketQuoteResponse,
   type MarketSearchResponse,
@@ -29,9 +31,12 @@ import {
   type SpecialistStatus,
   type SpecialistStatusEvent,
   type SubmitClarificationResponse,
+  type ThesisRecord,
+  type ThesisStatus,
   type ToolCalledEvent,
   type ToolDeniedEvent,
   type UpdateDatasourcesRequest,
+  type UpdateThesisRequest,
   type WorkbenchEvent,
   type WsClientFrame,
   cancelSessionResponseSchema,
@@ -40,8 +45,10 @@ import {
   createTurnResponseSchema,
   datasourceConfigSchema,
   deleteSessionResponseSchema,
+  deleteThesisResponseSchema,
   listSessionsResponseSchema,
   listSkillsResponseSchema,
+  listThesesResponseSchema,
   marketQuoteResponseSchema,
   marketSearchResponseSchema,
   mcpDiscoveryResponseSchema,
@@ -51,6 +58,7 @@ import {
   resumeSessionResponseSchema,
   sessionDetailResponseSchema,
   submitClarificationResponseSchema,
+  thesisResponseSchema,
   wsServerFrameSchema,
 } from "@anchor/shared";
 import {
@@ -181,6 +189,7 @@ export class BridgeApiError extends Error {
 export interface BridgeClient {
   preflight: Ref<PreflightResponse | null>;
   sessions: Ref<ResearchSession[]>;
+  theses: Ref<ThesisRecord[]>;
   activeSession: Ref<ResearchSession | null>;
   sessionStatus: Ref<SessionStatus>;
   turns: Ref<SessionTurn[]>;
@@ -214,6 +223,14 @@ export interface BridgeClient {
   fetchPreflight(): Promise<PreflightResponse>;
   fetchSkills(): Promise<SkillSummary[]>;
   listSessions(): Promise<ResearchSession[]>;
+  listTheses(options?: {
+    status?: ThesisStatus;
+    symbol?: string;
+    silent?: boolean;
+  }): Promise<ThesisRecord[]>;
+  createThesis(req: CreateThesisRequest): Promise<ThesisRecord>;
+  updateThesis(id: string, req: UpdateThesisRequest): Promise<ThesisRecord>;
+  deleteThesis(id: string): Promise<DeleteThesisResponse>;
   createSession(req: CreateSessionRequest): Promise<ResearchSession>;
   createTurn(sessionId: string, req: CreateTurnRequest): Promise<CreateTurnResponse>;
   submitClarification(
@@ -594,6 +611,7 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
 
   const preflight = ref<PreflightResponse | null>(null);
   const sessions = ref<ResearchSession[]>([]);
+  const theses = ref<ThesisRecord[]>([]);
   const activeSession = ref<ResearchSession | null>(null);
   const sessionStatus = ref<SessionStatus>("IDLE");
   const turns = ref<SessionTurn[]>([]);
@@ -784,6 +802,23 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     } else {
       sessions.value = [session, ...sessions.value];
     }
+  }
+
+  function compareThesisDesc(a: ThesisRecord, b: ThesisRecord): number {
+    const timeDiff = Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+    if (timeDiff !== 0 && Number.isFinite(timeDiff)) {
+      return timeDiff;
+    }
+    return b.updatedAt.localeCompare(a.updatedAt);
+  }
+
+  function upsertThesisInList(thesis: ThesisRecord): void {
+    const idx = theses.value.findIndex((item) => item.id === thesis.id);
+    const next =
+      idx >= 0
+        ? theses.value.map((item, i) => (i === idx ? thesis : item))
+        : [thesis, ...theses.value];
+    theses.value = next.sort(compareThesisDesc);
   }
 
   function upsertEvidenceRecord(record: EvidenceRecord): void {
@@ -1253,10 +1288,14 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     init: RequestInit,
     parser: { parse: (data: unknown) => T },
     isCurrent = () => true,
+    silent = false,
   ): Promise<T> {
-    pendingRequests += 1;
-    isLoading.value = true;
-    if (isCurrent()) apiError.value = null;
+    const trackUi = !silent;
+    if (trackUi) {
+      pendingRequests += 1;
+      isLoading.value = true;
+      if (isCurrent()) apiError.value = null;
+    }
     try {
       const response = await authenticatedFetch(path, init);
 
@@ -1289,7 +1328,7 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
           isRecord(jsonBody) && typeof jsonBody.guidance === "string"
             ? jsonBody.guidance
             : undefined;
-        if (isCurrent()) apiError.value = message;
+        if (trackUi && isCurrent()) apiError.value = message;
         throw new BridgeApiError(message, response.status, {
           ...(errorCode !== undefined ? { errorCode } : {}),
           ...(guidance !== undefined ? { guidance } : {}),
@@ -1302,11 +1341,13 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
         throw err;
       }
       const message = err instanceof Error ? err.message : "Network request failed";
-      if (isCurrent() && !init.signal?.aborted) apiError.value = message;
+      if (trackUi && isCurrent() && !init.signal?.aborted) apiError.value = message;
       throw err;
     } finally {
-      pendingRequests -= 1;
-      isLoading.value = pendingRequests > 0;
+      if (trackUi) {
+        pendingRequests -= 1;
+        isLoading.value = pendingRequests > 0;
+      }
     }
   }
 
@@ -1366,6 +1407,72 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     const data = await requestJson("/api/sessions", { method: "GET" }, listSessionsResponseSchema);
     sessions.value = data.sessions;
     return data.sessions;
+  }
+
+  async function listTheses(options?: {
+    status?: ThesisStatus;
+    symbol?: string;
+    silent?: boolean;
+  }): Promise<ThesisRecord[]> {
+    const params = new URLSearchParams();
+    if (options?.status) {
+      params.set("status", options.status);
+    }
+    const normalizedSymbol = options?.symbol?.trim().toUpperCase();
+    if (normalizedSymbol) {
+      params.set("symbol", normalizedSymbol);
+    }
+    const query = params.toString();
+    const data = await requestJson(
+      query.length > 0 ? `/api/theses?${query}` : "/api/theses",
+      { method: "GET" },
+      listThesesResponseSchema,
+      () => true,
+      options?.silent === true,
+    );
+    const sorted = [...data.theses].sort(compareThesisDesc);
+    theses.value = sorted;
+    return sorted;
+  }
+
+  async function createThesis(req: CreateThesisRequest): Promise<ThesisRecord> {
+    const data = await requestJson(
+      "/api/theses",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(req),
+      },
+      thesisResponseSchema,
+    );
+    upsertThesisInList(data.thesis);
+    return data.thesis;
+  }
+
+  async function updateThesis(id: string, req: UpdateThesisRequest): Promise<ThesisRecord> {
+    const data = await requestJson(
+      `/api/theses/${encodeURIComponent(id)}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(req),
+      },
+      thesisResponseSchema,
+    );
+    upsertThesisInList(data.thesis);
+    return data.thesis;
+  }
+
+  async function deleteThesis(id: string): Promise<DeleteThesisResponse> {
+    const data = await requestJson(
+      `/api/theses/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+      deleteThesisResponseSchema,
+    );
+    if (data.deleted) {
+      theses.value = theses.value.filter((item) => item.id !== id);
+    }
+    return data;
   }
 
   async function createSession(req: CreateSessionRequest): Promise<ResearchSession> {
@@ -2015,6 +2122,7 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
   return {
     preflight,
     sessions,
+    theses,
     activeSession,
     sessionStatus,
     turns,
@@ -2047,6 +2155,10 @@ export function createBridgeClient(options: BridgeClientOptions = {}): BridgeCli
     fetchPreflight,
     fetchSkills,
     listSessions,
+    listTheses,
+    createThesis,
+    updateThesis,
+    deleteThesis,
     createSession,
     createTurn,
     submitClarification,

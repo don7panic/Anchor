@@ -2,17 +2,50 @@
 import Button from "@/components/ui/Button.vue";
 import type { WatchlistItem } from "@/composables/useWatchlist";
 import { formatDateTime, formatPercent, formatPrice } from "@/utils/format";
+import { computeThesisPerformance } from "@/utils/thesis-metrics";
+import type { ThesisRating, ThesisRecord } from "@anchor/shared";
 import { ChevronDown, Plus, RefreshCw, Sparkles, X } from "lucide-vue-next";
 import { computed, ref } from "vue";
 
-const props = defineProps<{ items: readonly WatchlistItem[]; testIdPrefix?: string }>();
+const props = withDefaults(
+  defineProps<{
+    items: readonly WatchlistItem[];
+    testIdPrefix?: string;
+    activeThesesBySymbol?: Record<string, ThesisRecord>;
+  }>(),
+  {
+    testIdPrefix: "",
+    activeThesesBySymbol: () => ({}),
+  },
+);
 const emit = defineEmits<{
   add: [];
   remove: [symbol: string];
   research: [symbol: string];
   newResearch: [symbol: string];
+  openThesis: [thesisId: string];
   refresh: [];
 }>();
+
+const RATING_SHORT_LABELS: Record<ThesisRating, string> = {
+  buy: "买",
+  hold: "持",
+  neutral: "中",
+  avoid: "避",
+};
+
+function ratingBadgeClass(rating: ThesisRating): string {
+  switch (rating) {
+    case "buy":
+      return "text-bull";
+    case "avoid":
+      return "text-bear";
+    case "hold":
+      return "text-primary";
+    default:
+      return "text-muted-foreground";
+  }
+}
 
 const COLLAPSED_LIMIT = 5;
 const expanded = ref(false);
@@ -20,6 +53,16 @@ const visibleItems = computed(() =>
   expanded.value || props.items.length <= COLLAPSED_LIMIT
     ? props.items
     : props.items.slice(0, COLLAPSED_LIMIT),
+);
+const visibleRows = computed(() =>
+  visibleItems.value.map((item) => {
+    const thesis = props.activeThesesBySymbol[item.symbol] ?? null;
+    return {
+      item,
+      thesis,
+      performance: thesis ? computeThesisPerformance(thesis, item.quote) : null,
+    };
+  }),
 );
 const hiddenCount = computed(() => Math.max(0, props.items.length - visibleItems.value.length));
 </script>
@@ -64,66 +107,95 @@ const hiddenCount = computed(() => Math.max(0, props.items.length - visibleItems
         :data-testid="(testIdPrefix ? testIdPrefix + '-' : '') + 'watchlist'"
       >
         <li
-          v-for="item in visibleItems"
-          :key="item.symbol"
-          class="group relative flex items-center overflow-hidden rounded-xl transition-colors hover:bg-accent/45"
+          v-for="row in visibleRows"
+          :key="row.item.symbol"
+          class="flex flex-col rounded-xl"
         >
-          <button
-            type="button"
-            class="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            :data-testid="(testIdPrefix ? testIdPrefix + '-' : '') + 'watchlist-symbol-' + item.symbol"
-            :title="
-              item.quote
-                ? `${item.symbol} · ${item.source === 'frozen' ? '冻结报价' : '市场报价'} · 截止 ${formatDateTime(item.quote.asOf)}`
-                : '研究 ' + item.symbol
-            "
-            @click="emit('research', item.symbol)"
-          >
-            <div class="min-w-0 flex-1">
-              <span class="block truncate font-mono text-xs font-semibold text-foreground">{{ item.symbol }}</span>
-              <span v-if="item.quote" class="block truncate text-[10px] text-muted-foreground">
-                {{ item.source === 'frozen' ? '冻结报价' : '市场报价' }} · {{ formatDateTime(item.quote.asOf, 'MM/DD') }}
+          <div class="group relative flex items-center overflow-hidden rounded-xl transition-colors hover:bg-accent/45">
+            <button
+              type="button"
+              class="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              :data-testid="(testIdPrefix ? testIdPrefix + '-' : '') + 'watchlist-symbol-' + row.item.symbol"
+              :title="
+                row.item.quote
+                  ? `${row.item.symbol} · ${row.item.source === 'frozen' ? '冻结报价' : '市场报价'} · 截止 ${formatDateTime(row.item.quote.asOf)}`
+                  : '研究 ' + row.item.symbol
+              "
+              @click="emit('research', row.item.symbol)"
+            >
+              <div class="min-w-0 flex-1">
+                <span class="block truncate font-mono text-xs font-semibold text-foreground">{{ row.item.symbol }}</span>
+                <span v-if="row.item.quote" class="block truncate text-[10px] text-muted-foreground">
+                  {{ row.item.source === 'frozen' ? '冻结报价' : '市场报价' }} · {{ formatDateTime(row.item.quote.asOf, 'MM/DD') }}
+                </span>
+              </div>
+              <div v-if="row.item.quote" class="shrink-0 text-right tabular-nums">
+                <span class="block text-xs font-medium text-foreground">{{ formatPrice(row.item.quote.price, row.item.quote.currency) }}</span>
+                <span
+                  title="当日涨跌幅"
+                  class="block text-[10px] font-medium"
+                  :class="(row.item.quote.changePercent ?? 0) > 0 ? 'text-bull' : (row.item.quote.changePercent ?? 0) < 0 ? 'text-bear' : 'text-muted-foreground'"
+                >
+                  {{ formatPercent(row.item.quote.changePercent) }}
+                </span>
+              </div>
+              <span v-else class="shrink-0 text-[11px] text-muted-foreground">
+                {{ row.item.loading ? '查询中…' : '暂无报价' }}
               </span>
-            </div>
-            <div v-if="item.quote" class="shrink-0 text-right tabular-nums">
-              <span class="block text-xs font-medium text-foreground">{{ formatPrice(item.quote.price, item.quote.currency) }}</span>
-              <span
-                title="当日涨跌幅"
-                class="block text-[10px] font-medium"
-                :class="(item.quote.changePercent ?? 0) > 0 ? 'text-bull' : (item.quote.changePercent ?? 0) < 0 ? 'text-bear' : 'text-muted-foreground'"
+            </button>
+
+            <div
+              class="pointer-events-none absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-xl bg-gradient-to-l from-accent via-accent/95 to-transparent pl-7 pr-1.5 opacity-0 transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
+            >
+              <Button
+                size="icon"
+                variant="ghost"
+                class="size-6 bg-muted/90 text-muted-foreground hover:bg-background hover:text-primary"
+                :aria-label="'新建 ' + row.item.symbol + ' 研究'"
+                :title="'发起 ' + row.item.symbol + ' 新研究'"
+                @click="emit('newResearch', row.item.symbol)"
               >
-                {{ formatPercent(item.quote.changePercent) }}
-              </span>
+                <Sparkles class="size-3" />
+              </Button>
+              <Button
+                size="icon"
+                variant="ghost"
+                class="size-6 bg-muted/90 text-muted-foreground hover:bg-background hover:text-destructive"
+                :aria-label="'移除 ' + row.item.symbol + ' 自选'"
+                :title="'移除 ' + row.item.symbol + ' 自选'"
+                @click="emit('remove', row.item.symbol)"
+              >
+                <X class="size-3" />
+              </Button>
             </div>
-            <span v-else class="shrink-0 text-[11px] text-muted-foreground">
-              {{ item.loading ? '查询中…' : '暂无报价' }}
+          </div>
+
+          <button
+            v-if="row.thesis"
+            type="button"
+            class="mx-2 mb-1.5 flex items-center justify-between gap-1.5 rounded-lg border border-border/60 bg-muted/35 px-2 py-0.5 text-left text-[10px] transition-colors hover:border-primary/30 hover:bg-accent/55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            :data-testid="(testIdPrefix ? testIdPrefix + '-' : '') + 'watchlist-thesis-pill-' + row.item.symbol"
+            :title="'查看 ' + row.item.symbol + ' 投研逻辑卡'"
+            @click="emit('openThesis', row.thesis.id)"
+          >
+            <span class="flex min-w-0 items-center gap-1">
+              <span
+                class="inline-flex shrink-0 items-center rounded border border-border/70 bg-background/80 px-1 py-0 font-semibold leading-tight"
+                :class="ratingBadgeClass(row.thesis.rating)"
+              >
+                {{ RATING_SHORT_LABELS[row.thesis.rating] }}
+              </span>
+              <span class="truncate text-muted-foreground">逻辑卡</span>
+            </span>
+            <span
+              v-if="row.performance?.available"
+              title="研判至今涨跌幅"
+              class="shrink-0 font-medium tabular-nums"
+              :class="(row.performance.returnPct ?? 0) > 0 ? 'text-bull' : (row.performance.returnPct ?? 0) < 0 ? 'text-bear' : 'text-muted-foreground'"
+            >
+              {{ formatPercent(row.performance.returnPct) }}
             </span>
           </button>
-
-          <div
-            class="pointer-events-none absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-xl bg-gradient-to-l from-accent via-accent/95 to-transparent pl-7 pr-1.5 opacity-0 transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
-          >
-            <Button
-              size="icon"
-              variant="ghost"
-              class="size-6 bg-muted/90 text-muted-foreground hover:bg-background hover:text-primary"
-              :aria-label="'新建 ' + item.symbol + ' 研究'"
-              :title="'发起 ' + item.symbol + ' 新研究'"
-              @click="emit('newResearch', item.symbol)"
-            >
-              <Sparkles class="size-3" />
-            </Button>
-            <Button
-              size="icon"
-              variant="ghost"
-              class="size-6 bg-muted/90 text-muted-foreground hover:bg-background hover:text-destructive"
-              :aria-label="'移除 ' + item.symbol + ' 自选'"
-              :title="'移除 ' + item.symbol + ' 自选'"
-              @click="emit('remove', item.symbol)"
-            >
-              <X class="size-3" />
-            </Button>
-          </div>
         </li>
       </ul>
 

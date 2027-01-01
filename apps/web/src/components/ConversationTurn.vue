@@ -63,6 +63,7 @@ const emit = defineEmits<{
   selectEvidence: [evidenceId: string, specialist?: SpecialistActivityState];
   openProcess: [turnId: string];
   executePlan: [turn: SessionTurn];
+  saveThesis: [turn: SessionTurn];
   submitClarification: [payload: { turnId: string; answer: ClarificationAnswerRequest }];
   reportTabChange: [payload: { turnId: string; tab: ReportViewTab }];
 }>();
@@ -327,9 +328,11 @@ function handleSpecialistViewEvidence(
         :default-tab="completedLive ? 'report' : 'overview'"
         :just-completed-live="completedLive"
         :force-print-expanded="forcePrintExpanded"
+        :can-save-thesis="turn.mode !== 'plan' && turn.status === 'COMPLETED' && Boolean(turn.report)"
         @select-citation="emit('selectCitation', $event)"
         @select-unused-evidence="emit('selectUnusedEvidence', $event)"
         @open-process="emit('openProcess', turn.id)"
+        @save-thesis="emit('saveThesis', turn)"
         @tab-change="emit('reportTabChange', { turnId: turn.id, tab: $event })"
       />
     </div>
