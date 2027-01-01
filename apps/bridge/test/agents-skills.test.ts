@@ -430,3 +430,92 @@ describe("TC-DISC-01: specialist & skill discovery sync for FRED/Yahoo tools wit
     }
   });
 });
+
+describe("SK-01: A/HK fundamentals & announcements guidance and Plan forbidden tool sync", () => {
+  it("guides A/HK tool priority, HK currency honesty, and Plan-mode forbidden tool names in prompts.ts", () => {
+    const summaries = listSkillSummaries();
+    expect(ANCHOR_REFERENCES).toContain("cn_hk_fundamentals");
+    expect(ANCHOR_REFERENCES).toContain("cn_hk_announcements");
+    expect(ANCHOR_REFERENCES).toContain("reporting_currency_unverified");
+    expect(ANCHOR_REFERENCES).toContain("full_text_unavailable");
+    expect(ANCHOR_REFERENCES).not.toContain("ths_fuyao");
+
+    expect(PLAN_MODE_GUIDANCE).toContain("cn_hk_fundamentals");
+    expect(PLAN_MODE_GUIDANCE).toContain("cn_hk_announcements");
+    expect(PLAN_MODE_GUIDANCE).toContain("ths_fuyao_*");
+
+    const autoPrompt = buildMainSystemPrompt({
+      mode: "auto",
+      availableSkills: summaries,
+      specialists: SPECIALISTS,
+    });
+    assertCleanAnchorPrompt(autoPrompt);
+    expect(autoPrompt).toContain("cn_hk_fundamentals");
+    expect(autoPrompt).toContain("cn_hk_announcements");
+    expect(autoPrompt).toContain("ths_fuyao_*");
+    expect(autoPrompt).toContain("reporting_currency_unverified");
+    expect(autoPrompt).toContain("HKD");
+    expect(autoPrompt).toContain("full_text_unavailable");
+
+    const planPrompt = buildMainSystemPrompt({
+      mode: "plan",
+      availableSkills: summaries,
+      specialists: SPECIALISTS,
+    });
+    assertCleanAnchorPrompt(planPrompt);
+    expect(planPrompt).toContain("cn_hk_fundamentals");
+    expect(planPrompt).toContain("cn_hk_announcements");
+    expect(planPrompt).toContain("ths_fuyao_*");
+  });
+
+  it("wires cn_hk_fundamentals/cn_hk_announcements to specialists without leaking ths_fuyao_*", () => {
+    const equity = getSpecialist("equity");
+    expect(equity.recommendedTools).toContain("cn_hk_fundamentals");
+    expect(equity.recommendedTools).toContain("cn_hk_announcements");
+    expect(equity.systemPrompt).toContain("cn_hk_fundamentals");
+    expect(equity.systemPrompt).toContain("cn_hk_announcements");
+    expect(equity.systemPrompt).toContain("reporting_currency_unverified");
+    expect(equity.systemPrompt).toContain("HKD");
+    expect(equity.systemPrompt).toContain("full_text_unavailable");
+
+    const risk = getSpecialist("risk");
+    expect(risk.recommendedTools).toContain("cn_hk_announcements");
+    expect(risk.systemPrompt).toContain("cn_hk_announcements");
+    expect(risk.systemPrompt).toContain("full_text_unavailable");
+
+    for (const specialist of SPECIALISTS) {
+      expect(specialist.recommendedTools.join(",")).not.toContain("ths_fuyao");
+      expect(specialist.systemPrompt).not.toContain("ths_fuyao");
+      expect(
+        buildSpecialistPrompt({
+          specialist,
+          brief: "Analyze recent fundamentals and official announcements.",
+        }),
+      ).not.toContain("ths_fuyao");
+    }
+  });
+
+  it("updates company-snapshot, earnings-preview, earnings-review, filing-review, full-analysis, and risk-assessment skills", () => {
+    for (const id of [
+      "company-snapshot",
+      "earnings-preview",
+      "earnings-review",
+      "filing-review",
+      "full-analysis",
+    ]) {
+      const skill = loadCatalogSkill(id);
+      expect(skill.recommendedTools).toContain("cn_hk_fundamentals");
+      expect(skill.recommendedTools).toContain("cn_hk_announcements");
+      expect(skill.body).toContain("cn_hk_fundamentals");
+      expect(skill.body).toContain("cn_hk_announcements");
+      expect(skill.body).toContain("full_text_unavailable");
+      expect(skill.recommendedTools.join(",")).not.toContain("ths_fuyao");
+    }
+
+    const riskSkill = loadCatalogSkill("risk-assessment");
+    expect(riskSkill.recommendedTools).toContain("cn_hk_announcements");
+    expect(riskSkill.body).toContain("cn_hk_announcements");
+    expect(riskSkill.body).toContain("full_text_unavailable");
+    expect(riskSkill.recommendedTools.join(",")).not.toContain("ths_fuyao");
+  });
+});

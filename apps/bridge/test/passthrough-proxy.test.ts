@@ -4,8 +4,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { EvidenceRecord } from "@anchor/shared";
+import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { describe, expect, it, vi } from "vitest";
-import { LONGPORT_READONLY_ALLOWLIST } from "../src/config/mcp-presets.js";
+import {
+  FUYAO_ALLOWED_HOST,
+  FUYAO_DEFAULT_ENDPOINT_URL,
+  FUYAO_TOOL_PREFIX,
+  LONGPORT_HOSTED_URL,
+  LONGPORT_READONLY_ALLOWLIST,
+  MAX_FUYAO_TOOLS,
+  isFuyaoToolAllowed,
+  validateFuyaoApiKey,
+  validateFuyaoEndpointUrl,
+} from "../src/config/mcp-presets.js";
 import { AnchorRepository } from "../src/db/repository.js";
 import {
   MAX_PROXY_PREVIEW_BYTES,
@@ -818,6 +829,393 @@ await server.connect(transport);
         rejectUpstream(new Error("late upstream failure"));
         await expect(pending).rejects.toThrow(ProxyRunInactiveError);
         expect(repo.listEvidence(context.sessionId)).toHaveLength(0);
+      } finally {
+        await proxy.close();
+        repo.close();
+      }
+    });
+  });
+
+  describe("FY-01 & FY-02: Fuyao security validation and generic connectStreamableHttp", () => {
+    function createMockStreamableHttpFetch(options: {
+      expectedUrl: string;
+      tools: UpstreamMcpTool[];
+      onRequest?: (url: string, init: RequestInit | undefined) => void;
+      onCallTool?: (name: string, args: Record<string, unknown> | undefined) => unknown;
+    }): typeof fetch {
+      return vi.fn(async (input, init) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        options.onRequest?.(url, init);
+        expect(url).toBe(options.expectedUrl);
+        expect(init?.redirect).toBe("error");
+
+        if (init?.method === "DELETE") {
+          return new Response(null, { status: 204 });
+        }
+        if (init?.method === "GET") {
+          return new Response(null, { status: 405 });
+        }
+
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          id?: string | number;
+          method?: string;
+          params?: Record<string, unknown>;
+        };
+
+        if (body.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+
+        let result: unknown;
+        if (body.method === "initialize") {
+          result = {
+            protocolVersion: "2025-03-26",
+            capabilities: { tools: {} },
+            serverInfo: { name: "mock-streamable-http", version: "0.1.0" },
+          };
+        } else if (body.method === "tools/list") {
+          result = { tools: options.tools };
+        } else if (body.method === "tools/call") {
+          const params = body.params as {
+            name: string;
+            arguments?: Record<string, unknown> | undefined;
+          };
+          const payload = options.onCallTool
+            ? options.onCallTool(params.name, params.arguments)
+            : { tool: params.name, ok: true };
+          result = {
+            content: [{ type: "text", text: JSON.stringify(payload) }],
+          };
+        } else {
+          result = {};
+        }
+
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? 1, result }), {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "mcp-session-id": "mock-session-1",
+          },
+        });
+      }) as typeof fetch;
+    }
+
+    it("FY-01: validates Fuyao endpoint URLs and blocks SSRF, traversal, trailing dot, ports, credentials, query/hash, and control chars", () => {
+      expect(FUYAO_ALLOWED_HOST).toBe("fuyao.aicubes.cn");
+      expect(FUYAO_DEFAULT_ENDPOINT_URL).toBe("https://fuyao.aicubes.cn/mcp/a-share");
+
+      expect(validateFuyaoEndpointUrl("https://fuyao.aicubes.cn/mcp/a-share").href).toBe(
+        "https://fuyao.aicubes.cn/mcp/a-share",
+      );
+      expect(validateFuyaoEndpointUrl("https://fuyao.aicubes.cn/mcp/v2/a-share").href).toBe(
+        "https://fuyao.aicubes.cn/mcp/v2/a-share",
+      );
+      expect(validateFuyaoEndpointUrl("https://FUYAO.AICUBES.CN/mcp/a-share").href).toBe(
+        "https://fuyao.aicubes.cn/mcp/a-share",
+      );
+
+      const invalidUrls = [
+        "",
+        "http://fuyao.aicubes.cn/mcp/a-share",
+        "https://127.0.0.1/mcp/a",
+        "https://evil.com/mcp/a",
+        "https://FUYAO.AICUBES.CN./mcp/a",
+        "https://fuyao.aicubes.cn:8443/mcp/a",
+        "https://fuyao.aicubes.cn:443/mcp/a",
+        "https://u:p@fuyao.aicubes.cn/mcp/a",
+        "https://fuyao.aicubes.cn/mcp/",
+        "https://fuyao.aicubes.cn/mcp",
+        "https://fuyao.aicubes.cn/other/a",
+        "https://fuyao.aicubes.cn/mcp/%2e%2e/admin",
+        "https://fuyao.aicubes.cn/mcp/a/../b",
+        "https://fuyao.aicubes.cn/mcp/a/./b",
+        "https://fuyao.aicubes.cn/mcp//a",
+        "https://fuyao.aicubes.cn/mcp/a\\b",
+        "https://fuyao.aicubes.cn/mcp/a\0b",
+        "https://fuyao.aicubes.cn/mcp/a\nb",
+        "https://fuyao.aicubes.cn/mcp/a b",
+        "https://fuyao.aicubes.cn/mcp/a?foo=1",
+        "https://fuyao.aicubes.cn/mcp/a?",
+        "https://fuyao.aicubes.cn/mcp/a#frag",
+        "https://fuyao.aicubes.cn/mcp/a#",
+        `https://fuyao.aicubes.cn/mcp/${"a".repeat(125)}`,
+        `https://fuyao.aicubes.cn/mcp/${"a".repeat(240)}`,
+      ];
+
+      for (const badUrl of invalidUrls) {
+        expect(() => validateFuyaoEndpointUrl(badUrl), `expected reject for ${badUrl}`).toThrow();
+      }
+    });
+
+    it("FY-01: validates Fuyao API key against HTTP header injection and non-ASCII characters", () => {
+      expect(validateFuyaoApiKey("fy_live_abc-123.XYZ!@#")).toBe("fy_live_abc-123.XYZ!@#");
+      expect(validateFuyaoApiKey("k".repeat(512))).toHaveLength(512);
+
+      const invalidKeys = [
+        "",
+        "k".repeat(513),
+        "key\r\nX-Injected: 1",
+        "key\nnext",
+        "key\rnext",
+        "key with space",
+        "key\twith\ttab",
+        "key\0null",
+        "key\x7fdel",
+        "中文密钥123",
+      ];
+
+      for (const badKey of invalidKeys) {
+        expect(() => validateFuyaoApiKey(badKey)).toThrow();
+      }
+    });
+
+    it("FY-02: enforces defense-in-depth readonly filter on tool names", () => {
+      for (const allowed of [
+        "get_financial_report",
+        "search_announcements",
+        "a_share_valuation",
+        "get_asset_balance",
+      ]) {
+        expect(isFuyaoToolAllowed(allowed), `expected allow for ${allowed}`).toBe(true);
+      }
+
+      for (const denied of [
+        "place_order",
+        "submit-trade",
+        "BUY_STOCK",
+        "orders_create",
+        "buyStock",
+        "entrust_order",
+        "xiadan",
+        "chedan",
+        "withdraw_funds",
+        "close_position",
+        "closePosition",
+        "open_position",
+        "set_config",
+        "setConfig",
+        "delete_record",
+        "post_data",
+        "put_item",
+        "patch_field",
+        "mutate_state",
+        "revoke_key",
+        "reset_account",
+        "upsert_row",
+        "swap_asset",
+        "sign_tx",
+        "",
+        "get/report",
+        "get report",
+        "get.report",
+        "a".repeat(65),
+      ]) {
+        expect(isFuyaoToolAllowed(denied), `expected deny for ${denied}`).toBe(false);
+      }
+    });
+
+    it("FY-01 & FY-02: connects via connectStreamableHttp with X-api-key, enforces dual-stage filter & maxTools cap, and uses custom providerLabel", async () => {
+      const repo = new AnchorRepository(":memory:");
+      repo.createSession({ id: "sess-fuyao", title: "Fuyao Test", preferredAgent: "agy" });
+
+      const seenHeaders: Array<Record<string, string>> = [];
+      const calledUpstreamTools: string[] = [];
+      const upstreamTools: UpstreamMcpTool[] = [
+        ...Array.from({ length: 45 }, (_, i) => makeTool(`get_metric_${i + 1}`)),
+        makeTool("place_order"),
+        makeTool("buyStock"),
+        makeTool("xiadan"),
+        makeTool("set_config"),
+        makeTool("invalid/tool"),
+      ];
+
+      const mockFetch = createMockStreamableHttpFetch({
+        expectedUrl: FUYAO_DEFAULT_ENDPOINT_URL,
+        tools: upstreamTools,
+        onRequest: (_url, init) => {
+          const headers = new Headers(init?.headers);
+          seenHeaders.push({
+            apiKey: headers.get("x-api-key") ?? "",
+          });
+        },
+        onCallTool: (name, args) => {
+          calledUpstreamTools.push(name);
+          return { tool: name, ticker: args?.symbol ?? "600519.SS" };
+        },
+      });
+
+      const proxy = await PassthroughMcpProxy.connectStreamableHttp({
+        repository: repo,
+        endpointUrl: FUYAO_DEFAULT_ENDPOINT_URL,
+        headers: { "X-api-key": "fy-secret-key-001" },
+        providerLabel: "同花顺扶摇",
+        prefix: FUYAO_TOOL_PREFIX,
+        isToolAllowed: isFuyaoToolAllowed,
+        sourceNamespace: "ths_fuyao",
+        maxTools: MAX_FUYAO_TOOLS,
+        fetch: mockFetch,
+      });
+
+      try {
+        const tools = await proxy.listAllowedTools();
+        expect(tools).toHaveLength(MAX_FUYAO_TOOLS);
+        expect(tools.every((t) => t.name.startsWith(FUYAO_TOOL_PREFIX))).toBe(true);
+        expect(tools.some((t) => t.name.includes("place_order"))).toBe(false);
+        expect(tools.some((t) => t.name.includes("xiadan"))).toBe(false);
+        expect(tools.some((t) => t.name === `${FUYAO_TOOL_PREFIX}get_metric_41`)).toBe(false);
+        expect(seenHeaders.every((h) => h.apiKey === "fy-secret-key-001")).toBe(true);
+
+        // Direct tools/call rejects write tools, invalid names, and truncated tools before touching upstream
+        for (const denied of [
+          `${FUYAO_TOOL_PREFIX}place_order`,
+          `${FUYAO_TOOL_PREFIX}buyStock`,
+          `${FUYAO_TOOL_PREFIX}xiadan`,
+          `${FUYAO_TOOL_PREFIX}set_config`,
+          `${FUYAO_TOOL_PREFIX}get_metric_41`,
+          "get_metric_1",
+        ]) {
+          await expect(proxy.callTool("sess-fuyao", denied)).rejects.toThrow(ToolNotAllowedError);
+        }
+        expect(calledUpstreamTools).toHaveLength(0);
+
+        const res = await proxy.callTool("sess-fuyao", `${FUYAO_TOOL_PREFIX}get_metric_1`, {
+          symbol: "600519.SS",
+        });
+        expect(res.isError).toBe(false);
+        expect(res.record.source).toBe("ths_fuyao:get_metric_1");
+        expect(calledUpstreamTools).toEqual(["get_metric_1"]);
+      } finally {
+        await proxy.close();
+        repo.close();
+      }
+    });
+
+    it("FY-01: blocks HTTP 302 redirects and reports custom providerLabel on 401/403 and close race", async () => {
+      const repo = new AnchorRepository(":memory:");
+      repo.createSession({ id: "sess-fuyao-err", title: "Fuyao Errors", preferredAgent: "agy" });
+
+      try {
+        const redirectFetch = vi.fn(
+          async () =>
+            new Response(null, {
+              status: 302,
+              headers: { location: "https://evil.example/mcp" },
+            }),
+        ) as typeof fetch;
+
+        await expect(
+          PassthroughMcpProxy.connectStreamableHttp({
+            repository: repo,
+            endpointUrl: FUYAO_DEFAULT_ENDPOINT_URL,
+            headers: { "X-api-key": "fy-secret-key-002" },
+            providerLabel: "同花顺扶摇",
+            fetch: redirectFetch,
+          }),
+        ).rejects.toThrow(/redirect/i);
+
+        const unauthorizedFetch = vi.fn(
+          async () => new Response("unauthorized", { status: 401 }),
+        ) as typeof fetch;
+
+        await expect(
+          PassthroughMcpProxy.connectStreamableHttp({
+            repository: repo,
+            endpointUrl: FUYAO_DEFAULT_ENDPOINT_URL,
+            headers: { "X-api-key": "fy-secret-key-002" },
+            providerLabel: "同花顺扶摇",
+            fetch: unauthorizedFetch,
+          }),
+        ).rejects.toThrow(
+          expect.objectContaining({
+            code: 401,
+            message: expect.stringContaining("同花顺扶摇 authorization denied"),
+          }),
+        );
+
+        let finishCall!: (value: { structuredContent: Record<string, unknown> }) => void;
+        const closeRaceProxy = new PassthroughMcpProxy({
+          repository: repo,
+          providerLabel: "同花顺扶摇",
+          prefix: FUYAO_TOOL_PREFIX,
+          isToolAllowed: isFuyaoToolAllowed,
+          sourceNamespace: "ths_fuyao",
+          client: {
+            listTools: async () => ({ tools: [makeTool("get_financial_report")] }),
+            callTool: () =>
+              new Promise((resolve) => {
+                finishCall = resolve;
+              }),
+            close: async () => undefined,
+          },
+        });
+        await closeRaceProxy.listAllowedTools();
+        const pendingCall = closeRaceProxy.callTool(
+          "sess-fuyao-err",
+          `${FUYAO_TOOL_PREFIX}get_financial_report`,
+        );
+        await closeRaceProxy.close();
+        finishCall({ structuredContent: { ok: true } });
+        const result = await pendingCall;
+        expect(result.record.kind).toBe("data_gap");
+        expect(result.previewText).toContain("同花顺扶摇 configuration changed");
+        expect(result.previewText).not.toContain("Longbridge");
+      } finally {
+        repo.close();
+      }
+    });
+
+    it("preserves Longbridge connectHosted behavior with zero regression", async () => {
+      const repo = new AnchorRepository(":memory:");
+      repo.createSession({
+        id: "sess-lp-hosted",
+        title: "Longbridge Hosted",
+        preferredAgent: "agy",
+      });
+
+      const seenAuthHeaders: string[] = [];
+      const mockFetch = createMockStreamableHttpFetch({
+        expectedUrl: LONGPORT_HOSTED_URL,
+        tools: [makeTool("quote"), makeTool("submit_order")],
+        onRequest: (_url, init) => {
+          seenAuthHeaders.push(new Headers(init?.headers).get("authorization") ?? "");
+        },
+        onCallTool: (name, args) => ({ tool: name, symbol: args?.symbol ?? "AAPL.US" }),
+      });
+
+      const proxy = await PassthroughMcpProxy.connectHosted({
+        repository: repo,
+        accessToken: "lp-oauth-token-123",
+        fetch: mockFetch,
+      });
+
+      try {
+        const tools = await proxy.listAllowedTools();
+        expect(tools.map((t) => t.name)).toEqual(["longport_quote"]);
+        expect(seenAuthHeaders.every((auth) => auth === "Bearer lp-oauth-token-123")).toBe(true);
+
+        const res = await proxy.callTool("sess-lp-hosted", "longport_quote", { symbol: "AAPL.US" });
+        expect(res.isError).toBe(false);
+        expect(res.record.source).toBe("longport:quote");
+        expect(res.record.rawPayload).toEqual({ tool: "quote", symbol: "AAPL.US" });
+
+        const unauthorizedFetch = vi.fn(
+          async () => new Response("denied", { status: 403 }),
+        ) as typeof fetch;
+        await expect(
+          PassthroughMcpProxy.connectHosted({
+            repository: repo,
+            accessToken: "lp-oauth-token-123",
+            fetch: unauthorizedFetch,
+          }),
+        ).rejects.toThrow(StreamableHTTPError);
+        await expect(
+          PassthroughMcpProxy.connectHosted({
+            repository: repo,
+            accessToken: "lp-oauth-token-123",
+            fetch: unauthorizedFetch,
+          }),
+        ).rejects.toThrow(/Longbridge authorization denied/);
       } finally {
         await proxy.close();
         repo.close();

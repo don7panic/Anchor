@@ -6,10 +6,14 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   CREDENTIALS_ENV_PATH,
   CredentialsStore,
+  credentialValues,
+  fuyaoEndpointUrl,
+  isFuyaoConfigured,
   maskSecret,
   resolveCredentialsPath,
 } from "../src/config/credentials.js";
 import {
+  FUYAO_DEFAULT_ENDPOINT_URL,
   LONGPORT_READONLY_ALLOWLIST,
   LONGPORT_TOOL_PREFIX,
   isLongportToolAllowed,
@@ -157,6 +161,12 @@ describe("config/credentials (TC-SEC-02)", () => {
         masked: "",
         readOnlyAllowlist: [...LONGPORT_READONLY_ALLOWLIST],
       },
+      fuyao: {
+        enabled: false,
+        configured: false,
+        masked: "",
+        endpointUrl: FUYAO_DEFAULT_ENDPOINT_URL,
+      },
     });
 
     const oauthAccessToken = "SensitiveResearchDesk/2.1 (private-contact@firm.example)";
@@ -213,6 +223,117 @@ describe("config/credentials (TC-SEC-02)", () => {
 
     writeFileSync(credFile, JSON.stringify(["not-an-object"]), "utf8");
     expect(() => store.read()).toThrow(/JSON object/);
+  });
+
+  it("FY-03: persists Fuyao credentials with 0o600, masks apiKey, includes in credentialValues, and isolates from Longbridge", () => {
+    const dir = makeTempDir();
+    const credFile = join(dir, "credentials.json");
+    const store = new CredentialsStore(credFile);
+
+    expect(store.isFuyaoConfigured()).toBe(false);
+    expect(isFuyaoConfigured(undefined)).toBe(false);
+    expect(fuyaoEndpointUrl(undefined)).toBe(FUYAO_DEFAULT_ENDPOINT_URL);
+
+    const lpToken = "lp-oauth-secret-keep-intact-123";
+    const fuyaoApiKey = "fy_live_ULTRA_SECRET_KEY_987654";
+    const customEndpoint = "https://fuyao.aicubes.cn/mcp/v2/a-share";
+
+    store.updateFromRequest({
+      longport: { enabled: true, transport: "hosted", oauthAccessToken: lpToken },
+    });
+    store.updateFromRequest({
+      fuyao: { enabled: true, endpointUrl: customEndpoint, apiKey: fuyaoApiKey },
+    });
+
+    const stats = statSync(credFile);
+    expect(stats.mode & 0o777).toBe(0o600);
+    expect(store.isFuyaoConfigured()).toBe(true);
+
+    const loaded = store.read();
+    expect(loaded.fuyao).toEqual({
+      enabled: true,
+      endpointUrl: customEndpoint,
+      apiKey: fuyaoApiKey,
+    });
+    expect(loaded.longport).toEqual({
+      enabled: true,
+      transport: "hosted",
+      oauthAccessToken: lpToken,
+    });
+
+    // Updating only Longbridge preserves Fuyao intact, and partial Fuyao disable preserves apiKey
+    store.updateFromRequest({ longport: { enabled: false } });
+    store.updateFromRequest({ fuyao: { enabled: false } });
+    expect(store.read().fuyao).toEqual({
+      enabled: false,
+      endpointUrl: customEndpoint,
+      apiKey: fuyaoApiKey,
+    });
+    expect(store.read().longport?.enabled).toBe(false);
+
+    // credentialValues includes both Longbridge and Fuyao secrets for cross-redaction
+    const secrets = credentialValues(store.read());
+    expect(secrets).toContain(lpToken);
+    expect(secrets).toContain(fuyaoApiKey);
+
+    // getMaskedDatasourceConfig never leaks plaintext fuyao.apiKey
+    const masked = store.getMaskedDatasourceConfig();
+    expect(datasourceConfigSchema.safeParse(masked).success).toBe(true);
+    expect(masked.fuyao).toEqual({
+      enabled: false,
+      configured: true,
+      masked: "****",
+      endpointUrl: customEndpoint,
+    });
+    const serialized = JSON.stringify(masked);
+    expect(serialized).not.toContain(fuyaoApiKey);
+    expect(serialized).not.toContain(fuyaoApiKey.slice(0, 10));
+    expect(serialized).not.toContain(fuyaoApiKey.slice(-8));
+  });
+
+  it("FY-03: rejects invalid Fuyao endpoint URLs, header-injecting API keys, and malformed fuyao records on disk", () => {
+    const dir = makeTempDir();
+    const credFile = join(dir, "credentials.json");
+    const store = new CredentialsStore(credFile);
+
+    for (const badUrl of [
+      "http://fuyao.aicubes.cn/mcp/a-share",
+      "https://evil.com/mcp/a-share",
+      "https://fuyao.aicubes.cn./mcp/a-share",
+      "https://fuyao.aicubes.cn:8443/mcp/a-share",
+      "https://fuyao.aicubes.cn/mcp/",
+      "https://fuyao.aicubes.cn/mcp/%2e%2e/admin",
+      "https://fuyao.aicubes.cn/mcp/a-share?token=1",
+      " https://fuyao.aicubes.cn/mcp/a-share ",
+    ]) {
+      expect(() => store.save({ fuyao: { endpointUrl: badUrl } })).toThrow();
+    }
+
+    for (const badKey of [
+      "",
+      "   ",
+      "key\r\nX-Injected: 1",
+      "key\nnext",
+      "key with space",
+      "中文密钥",
+      "k".repeat(513),
+    ]) {
+      expect(() => store.save({ fuyao: { apiKey: badKey } })).toThrow();
+      expect(() => store.updateFromRequest({ fuyao: { apiKey: badKey } })).toThrow();
+    }
+
+    // Tampered credentials file on disk is rejected on read()
+    for (const tampered of [
+      { fuyao: "not-an-object" },
+      { fuyao: { enabled: "yes" } },
+      { fuyao: { endpointUrl: 123 } },
+      { fuyao: { endpointUrl: "https://evil.com/mcp/a-share" } },
+      { fuyao: { apiKey: 123 } },
+      { fuyao: { apiKey: "bad\r\nheader" } },
+    ]) {
+      writeFileSync(credFile, JSON.stringify(tampered), "utf8");
+      expect(() => store.read()).toThrow();
+    }
   });
 });
 
