@@ -112,8 +112,16 @@ export const FREE_MARKET_SOURCE_DESCRIPTORS: readonly FreeMarketSource[] = [
     name: "东方财富 (Eastmoney)",
     enabled: true,
     markets: ["A股", "港股", "美股"],
-    capabilities: ["实时报价", "双列复权K线", "中文搜索", "主力资金流"],
-    description: "免密钥沪深京 A 股与港股行情、多周期复权 K 线、中文检索及五档主力资金流。",
+    capabilities: [
+      "实时报价",
+      "双列复权K线",
+      "中文搜索",
+      "主力资金流",
+      "核心财务与业绩预告",
+      "官方公告列表",
+    ],
+    description:
+      "免密钥沪深京 A 股与港股行情、多周期复权 K 线、中文检索、五档主力资金流、多期财务指标与业绩预告及官方公告列表。",
   },
   {
     id: "sina",
