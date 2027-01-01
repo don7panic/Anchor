@@ -47,6 +47,7 @@ describe("SQLite schema & AnchorRepository (TC-DB-01..04)", () => {
       .map((row) => row.name)
       .sort();
 
+    expect(SCHEMA_USER_VERSION).toBe(7);
     expect(tables).toEqual(
       [
         "evidence_records",
@@ -56,13 +57,14 @@ describe("SQLite schema & AnchorRepository (TC-DB-01..04)", () => {
         "research_sessions",
         "session_turns",
         "clarification_sets",
+        "theses",
       ].sort(),
     );
 
     const indexes = (
       db1
         .prepare(
-          "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_event_log_session_seq', 'idx_session_turns_session_idx', 'idx_clarification_sets_session_status')",
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_event_log_session_seq', 'idx_session_turns_session_idx', 'idx_clarification_sets_session_status', 'idx_theses_status_updated', 'idx_theses_symbol_status_updated')",
         )
         .all() as Array<{ name: string }>
     )
@@ -72,6 +74,8 @@ describe("SQLite schema & AnchorRepository (TC-DB-01..04)", () => {
       "idx_clarification_sets_session_status",
       "idx_event_log_session_seq",
       "idx_session_turns_session_idx",
+      "idx_theses_status_updated",
+      "idx_theses_symbol_status_updated",
     ]);
 
     const repo1 = new AnchorRepository(db1);
@@ -1151,7 +1155,7 @@ describe("SQLite schema & AnchorRepository (TC-DB-01..04)", () => {
 
       const repo = new AnchorRepository(dbPath);
       try {
-        expect(repo.db.pragma("user_version", { simple: true })).toBe(6);
+        expect(repo.db.pragma("user_version", { simple: true })).toBe(SCHEMA_USER_VERSION);
         expect(repo.db.pragma("foreign_keys", { simple: true })).toBe(1);
         expect(repo.db.pragma("foreign_key_check")).toEqual([]);
 
@@ -1628,6 +1632,503 @@ describe("SQLite schema & AnchorRepository (TC-DB-01..04)", () => {
         .prepare("SELECT answers_json FROM clarification_sets WHERE turn_id = ?")
         .get("turn-single") as { answers_json: string | null };
       expect(JSON.parse(singleStored.answers_json ?? "null")).toEqual([singleResult.answer]);
+    } finally {
+      repo.close();
+    }
+  });
+
+  it("TC-DB-02: migrates v6 database to v7 losslessly without rebuilding legacy tables", () => {
+    const dbPath = createTempDbPath("v6-to-v7.db");
+    mkdirSync(dirname(dbPath), { recursive: true });
+    const v6Db = new Database(dbPath);
+    try {
+      v6Db.pragma("foreign_keys = ON");
+      v6Db.exec(`
+        CREATE TABLE research_sessions (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          ticker TEXT,
+          status TEXT NOT NULL CHECK(status IN ('IDLE','RUNNING','AWAITING_CLARIFICATION','PAUSED_QUOTA','INTERRUPTED','COMPLETED','FAILED')),
+          preferred_agent TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE event_log (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE,
+          event_type TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE evidence_records (
+          evidence_id TEXT NOT NULL,
+          session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL CHECK(kind IN ('data','compute','data_gap','agent_report')),
+          source TEXT NOT NULL,
+          title TEXT NOT NULL,
+          url TEXT,
+          as_of TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          content_hash TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (session_id, evidence_id)
+        );
+
+        CREATE TABLE report_snapshots (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE,
+          schema_version INTEGER NOT NULL,
+          bundle_json TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE clarification_sets (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE,
+          turn_id TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          status TEXT NOT NULL CHECK(status IN ('created','pending','answered','cancelled')),
+          created_at TEXT NOT NULL,
+          expires_at TEXT,
+          answered_at TEXT,
+          answers_json TEXT
+        );
+
+        CREATE TABLE session_turns (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE,
+          turn_index INTEGER NOT NULL,
+          prompt TEXT NOT NULL,
+          mode TEXT NOT NULL CHECK(mode IN ('auto','plan')),
+          agent_id TEXT NOT NULL,
+          skill_id TEXT,
+          approved_plan_turn_id TEXT REFERENCES session_turns(id) ON DELETE SET NULL,
+          requested_config TEXT,
+          actual_config TEXT,
+          plain_language INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL CHECK(status IN ('RUNNING','AWAITING_CLARIFICATION','COMPLETED','PAUSED_QUOTA','INTERRUPTED','FAILED')),
+          report_snapshot_id TEXT REFERENCES report_snapshots(id) ON DELETE SET NULL,
+          created_at TEXT NOT NULL,
+          completed_at TEXT,
+          UNIQUE(session_id, turn_index)
+        );
+
+        CREATE TABLE product_settings (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+
+        CREATE TRIGGER tr_v6_no_rebuild_sentinel
+          AFTER DELETE ON research_sessions
+        BEGIN
+          SELECT 1;
+        END;
+      `);
+
+      v6Db
+        .prepare(
+          `INSERT INTO research_sessions (id, title, ticker, status, preferred_agent, created_at, updated_at)
+           VALUES (?, ?, ?, 'COMPLETED', 'codex', ?, ?)`,
+        )
+        .run("s-v6", "V6 Apple Research", "AAPL", "2026-12-20T10:00:00Z", "2026-12-20T10:05:00Z");
+
+      const sampleBundle: ReportBundle = {
+        schemaVersion: 1,
+        sessionId: "s-v6",
+        title: "AAPL Report",
+        generatedAt: "2026-12-20T10:05:00Z",
+        markdown: "Apple revenue grew [ev_12345678].",
+        frozenEvidence: [],
+        audit: {
+          validCitations: ["ev_12345678"],
+          missingCitations: [],
+          unusedEvidenceIds: [],
+        },
+      };
+      v6Db
+        .prepare(
+          `INSERT INTO report_snapshots (id, session_id, schema_version, bundle_json, created_at)
+           VALUES (?, ?, 1, ?, ?)`,
+        )
+        .run("snap-v6", "s-v6", JSON.stringify(sampleBundle), "2026-12-20T10:05:00Z");
+
+      v6Db
+        .prepare(
+          `INSERT INTO session_turns (
+             id, session_id, turn_index, prompt, mode, agent_id, skill_id,
+             approved_plan_turn_id, requested_config, actual_config, plain_language,
+             status, report_snapshot_id, created_at, completed_at
+           ) VALUES (?, ?, 1, ?, 'auto', 'codex', NULL, NULL, NULL, NULL, 0, 'COMPLETED', ?, ?, ?)`,
+        )
+        .run(
+          "turn-v6",
+          "s-v6",
+          "Analyze AAPL",
+          "snap-v6",
+          "2026-12-20T10:00:00Z",
+          "2026-12-20T10:05:00Z",
+        );
+
+      v6Db
+        .prepare(
+          `INSERT INTO evidence_records (
+             evidence_id, session_id, kind, source, title, url, as_of,
+             summary, payload_json, content_hash, created_at
+           ) VALUES (?, ?, 'data', 'yahoo:quote', 'AAPL quote', NULL, ?, ?, '{}', 'deadbeef', ?)`,
+        )
+        .run("ev_12345678", "s-v6", "2026-12-20T10:00:00Z", "Price 200", "2026-12-20T10:00:00Z");
+
+      v6Db
+        .prepare(
+          `INSERT INTO clarification_sets (
+             id, session_id, turn_id, payload_json, status, created_at, expires_at, answered_at, answers_json
+           ) VALUES (?, ?, ?, ?, 'answered', ?, ?, ?, ?)`,
+        )
+        .run(
+          "clr-v6",
+          "s-v6",
+          "turn-v6",
+          JSON.stringify({
+            sessionId: "s-v6",
+            turnId: "turn-v6",
+            questions: [
+              {
+                id: "q1",
+                prompt: "Horizon?",
+                options: [
+                  { id: "short", label: "1Y", custom: false },
+                  { id: "long", label: "3Y", custom: false },
+                ],
+                allowCustom: false,
+              },
+            ],
+            createdAt: "2026-12-20T10:00:00.000Z",
+            expiresAt: "2026-12-20T10:30:00.000Z",
+          }),
+          "2026-12-20T10:00:00.000Z",
+          "2026-12-20T10:30:00.000Z",
+          "2026-12-20T10:01:00.000Z",
+          JSON.stringify([{ answerToTurnId: "turn-v6", questionId: "q1", optionId: "short" }]),
+        );
+
+      v6Db.pragma("user_version = 6");
+    } finally {
+      v6Db.close();
+    }
+
+    const repo = new AnchorRepository(dbPath);
+    try {
+      expect(repo.db.pragma("user_version", { simple: true })).toBe(7);
+      expect(repo.db.pragma("foreign_key_check")).toEqual([]);
+
+      // Trigger on research_sessions survives, proving migrateV5ToV6 did NOT rebuild legacy tables
+      const sentinelTrigger = repo.db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = ?")
+        .get("tr_v6_no_rebuild_sentinel") as { name: string } | undefined;
+      expect(sentinelTrigger?.name).toBe("tr_v6_no_rebuild_sentinel");
+
+      // Legacy data fully preserved
+      expect(repo.getSession("s-v6")?.title).toBe("V6 Apple Research");
+      expect(repo.getTurn("turn-v6")?.report?.title).toBe("AAPL Report");
+      expect(repo.getEvidence("s-v6", "ev_12345678")?.summary).toBe("Price 200");
+      expect(repo.getLatestReportSnapshot("s-v6")?.id).toBe("snap-v6");
+      expect(repo.getClarificationSet("s-v6", "turn-v6")?.status).toBe("answered");
+
+      // New theses table works with existing v6 session/turn
+      const thesis = repo.createThesis({
+        symbol: "AAPL",
+        name: "Apple Inc.",
+        rating: "buy",
+        coreClaim: "Services margin expansion supports steady EPS compounding.",
+        sourceSessionId: "s-v6",
+        sourceTurnId: "turn-v6",
+        now: "2026-12-25T10:00:00.000Z",
+      });
+      expect(thesis.sourceSessionId).toBe("s-v6");
+      expect(thesis.sourceTurnId).toBe("turn-v6");
+      expect(repo.db.pragma("foreign_key_check")).toEqual([]);
+    } finally {
+      repo.close();
+    }
+  });
+
+  it("TC-DB-03: rejects future schema version (v99) and closes handle safely", () => {
+    const dbPath = createTempDbPath("v99-future.db");
+    mkdirSync(dirname(dbPath), { recursive: true });
+    const futureDb = new Database(dbPath);
+    try {
+      futureDb.pragma("user_version = 99");
+    } finally {
+      futureDb.close();
+    }
+
+    expect(() => initDatabase(dbPath)).toThrow(
+      `Unsupported database schema user_version 99 (expected <= ${SCHEMA_USER_VERSION})`,
+    );
+  });
+
+  it("TC-DB-04: supports theses CRUD, filtering, updated_at ordering, and corrupted JSON fallback", () => {
+    const repo = new AnchorRepository(":memory:");
+    try {
+      const t1 = repo.createThesis({
+        symbol: " aapl ",
+        name: "Apple Inc.",
+        rating: "buy",
+        coreClaim: "Services mix drives gross margin.",
+        assumptions: [{ id: "a1", text: "Services YoY > 12%", status: "pending" }],
+        killCriteria: ["Services growth < 5% for two quarters"],
+        baselinePrice: 220.5,
+        baselineCurrency: "USD",
+        now: "2026-12-20T10:00:00.000Z",
+      });
+      expect(t1.id).toMatch(/^thesis_[0-9a-f]{12}$/);
+      expect(t1.symbol).toBe("AAPL");
+      expect(t1.baselineAt).toBe("2026-12-20T10:00:00.000Z");
+      expect(t1.status).toBe("active");
+      expect(t1.archivedAt).toBeNull();
+
+      const t2 = repo.createThesis({
+        id: "thesis_custom_nvda",
+        symbol: "NVDA",
+        rating: "hold",
+        coreClaim: "Data center backlog strong but valuation full.",
+        baselinePrice: 135,
+        baselineCurrency: "USD",
+        baselineAt: "2026-12-19",
+        now: "2026-12-21T10:00:00.000Z",
+      });
+      expect(t2.id).toBe("thesis_custom_nvda");
+      expect(t2.baselineAt).toBe("2026-12-19");
+
+      const t3 = repo.createThesis({
+        symbol: "AAPL",
+        rating: "neutral",
+        coreClaim: "Watch hardware cycle before adding.",
+        now: "2026-12-22T10:00:00.000Z",
+      });
+      expect(t3.baselinePrice).toBeNull();
+      expect(t3.baselineCurrency).toBeNull();
+      expect(t3.baselineAt).toBeNull();
+
+      // Default ordering: updated_at DESC, created_at DESC
+      expect(repo.listTheses().map((item) => item.id)).toEqual([t3.id, t2.id, t1.id]);
+
+      // Filter by symbol (case-insensitive normalization) and status
+      expect(repo.listTheses({ symbol: " aapl " }).map((item) => item.id)).toEqual([t3.id, t1.id]);
+      repo.updateThesis(
+        t3.id,
+        { status: "archived", reviewOutcome: "lucky_profit" },
+        "2026-12-23T10:00:00.000Z",
+      );
+      expect(repo.listTheses({ status: "active", symbol: "AAPL" }).map((item) => item.id)).toEqual([
+        t1.id,
+      ]);
+      expect(repo.listTheses({ status: "archived" }).map((item) => item.id)).toEqual([t3.id]);
+
+      // getThesis & missing thesis
+      expect(repo.getThesis(t1.id)).toEqual(t1);
+      expect(repo.getThesis("thesis_missing")).toBeNull();
+
+      // Corrupted JSON and invalid schema in DB degrade safely to []
+      repo.db
+        .prepare("UPDATE theses SET assumptions_json = ?, kill_criteria_json = ? WHERE id = ?")
+        .run("{not-json", "[123, null]", t1.id);
+      const corrupted1 = repo.getThesis(t1.id);
+      expect(corrupted1?.assumptions).toEqual([]);
+      expect(corrupted1?.killCriteria).toEqual([]);
+
+      repo.db
+        .prepare("UPDATE theses SET assumptions_json = ?, kill_criteria_json = ? WHERE id = ?")
+        .run(JSON.stringify([{ bad: true }]), "not-valid-json", t1.id);
+      const corrupted2 = repo.getThesis(t1.id);
+      expect(corrupted2?.assumptions).toEqual([]);
+      expect(corrupted2?.killCriteria).toEqual([]);
+
+      // deleteThesis
+      expect(repo.deleteThesis(t2.id)).toBe(true);
+      expect(repo.deleteThesis(t2.id)).toBe(false);
+      expect(repo.getThesis(t2.id)).toBeNull();
+    } finally {
+      repo.close();
+    }
+  });
+
+  it("TC-DB-05: manages archivedAt, reviewOutcome, and reviewNote across active <-> archived transitions", () => {
+    const repo = new AnchorRepository(":memory:");
+    try {
+      expect(repo.updateThesis("missing-id", { rating: "buy" })).toBeNull();
+
+      const created = repo.createThesis({
+        symbol: "MSFT",
+        name: "Microsoft",
+        rating: "buy",
+        coreClaim: "Azure AI workloads drive cloud re-acceleration.",
+        assumptions: [{ id: "a1", text: "Azure growth > 30%", status: "pending" }],
+        killCriteria: ["Azure decelerates below 25%"],
+        now: "2026-12-20T09:00:00.000Z",
+      });
+
+      // Regular partial update refreshes updatedAt without setting archivedAt
+      const edited = repo.updateThesis(
+        created.id,
+        {
+          name: "Microsoft Corp.",
+          rating: "hold",
+          coreClaim: "Updated core claim.",
+          assumptions: [{ id: "a1", text: "Azure growth > 30%", status: "confirmed" }],
+          killCriteria: ["Capex ROI falls"],
+        },
+        "2026-12-21T09:00:00.000Z",
+      );
+      expect(edited?.name).toBe("Microsoft Corp.");
+      expect(edited?.rating).toBe("hold");
+      expect(edited?.coreClaim).toBe("Updated core claim.");
+      expect(edited?.assumptions[0]?.status).toBe("confirmed");
+      expect(edited?.killCriteria).toEqual(["Capex ROI falls"]);
+      expect(edited?.updatedAt).toBe("2026-12-21T09:00:00.000Z");
+      expect(edited?.archivedAt).toBeNull();
+
+      // Archive sets archivedAt
+      const archived = repo.updateThesis(
+        created.id,
+        {
+          status: "archived",
+          reviewOutcome: "right_logic_profit",
+          reviewNote: "Thesis played out cleanly.",
+        },
+        "2026-12-22T09:00:00.000Z",
+      );
+      expect(archived?.status).toBe("archived");
+      expect(archived?.archivedAt).toBe("2026-12-22T09:00:00.000Z");
+      expect(archived?.reviewOutcome).toBe("right_logic_profit");
+      expect(archived?.reviewNote).toBe("Thesis played out cleanly.");
+      expect(archived?.updatedAt).toBe("2026-12-22T09:00:00.000Z");
+
+      // Updating an already-archived thesis preserves original archivedAt
+      const archivedEdited = repo.updateThesis(
+        created.id,
+        { status: "archived", reviewNote: "Added post-mortem detail." },
+        "2026-12-23T09:00:00.000Z",
+      );
+      expect(archivedEdited?.archivedAt).toBe("2026-12-22T09:00:00.000Z");
+      expect(archivedEdited?.reviewNote).toBe("Added post-mortem detail.");
+      expect(archivedEdited?.updatedAt).toBe("2026-12-23T09:00:00.000Z");
+
+      // Reactivating clears archivedAt while preserving reviewOutcome/reviewNote by default
+      const reactivated = repo.updateThesis(
+        created.id,
+        { status: "active" },
+        "2026-12-24T09:00:00.000Z",
+      );
+      expect(reactivated?.status).toBe("active");
+      expect(reactivated?.archivedAt).toBeNull();
+      expect(reactivated?.reviewOutcome).toBe("right_logic_profit");
+      expect(reactivated?.reviewNote).toBe("Added post-mortem detail.");
+      expect(reactivated?.updatedAt).toBe("2026-12-24T09:00:00.000Z");
+
+      // Explicit null clears reviewOutcome & reviewNote
+      const cleared = repo.updateThesis(created.id, {
+        reviewOutcome: null,
+        reviewNote: null,
+      });
+      expect(cleared?.reviewOutcome).toBeNull();
+      expect(cleared?.reviewNote).toBeNull();
+    } finally {
+      repo.close();
+    }
+  });
+
+  it("TC-DB-06: enforces ON DELETE SET NULL and tolerates missing, empty, or cross-session source references", () => {
+    const repo = new AnchorRepository(":memory:");
+    try {
+      const sessionA = repo.createSession({
+        id: "sess-a",
+        title: "Session A",
+        ticker: "AAPL",
+        preferredAgent: "codex",
+      });
+      const turnA = repo.createTurn({
+        id: "turn-a",
+        sessionId: sessionA.id,
+        prompt: "Analyze AAPL",
+        agentId: "codex",
+      });
+      const sessionB = repo.createSession({
+        id: "sess-b",
+        title: "Session B",
+        ticker: "NVDA",
+        preferredAgent: "codex",
+      });
+      const turnB = repo.createTurn({
+        id: "turn-b",
+        sessionId: sessionB.id,
+        prompt: "Analyze NVDA",
+        agentId: "codex",
+      });
+
+      // 1. Non-existent sourceSessionId clears both sourceSessionId and sourceTurnId
+      const missingSessionThesis = repo.createThesis({
+        symbol: "AAPL",
+        rating: "buy",
+        coreClaim: "Orphan session reference",
+        sourceSessionId: "sess-does-not-exist",
+        sourceTurnId: turnA.id,
+      });
+      expect(missingSessionThesis.sourceSessionId).toBeNull();
+      expect(missingSessionThesis.sourceTurnId).toBeNull();
+
+      // 2. Null or empty sourceSessionId forces sourceTurnId to null
+      const nullSessionThesis = repo.createThesis({
+        symbol: "AAPL",
+        rating: "buy",
+        coreClaim: "Null session with turnId",
+        sourceSessionId: null,
+        sourceTurnId: turnA.id,
+      });
+      expect(nullSessionThesis.sourceSessionId).toBeNull();
+      expect(nullSessionThesis.sourceTurnId).toBeNull();
+
+      const emptySessionThesis = repo.createThesis({
+        symbol: "AAPL",
+        rating: "buy",
+        coreClaim: "Empty session with turnId",
+        sourceSessionId: "   ",
+        sourceTurnId: turnA.id,
+      });
+      expect(emptySessionThesis.sourceSessionId).toBeNull();
+      expect(emptySessionThesis.sourceTurnId).toBeNull();
+
+      // 3. Cross-session sourceTurnId (turnB does not belong to sessionA) clears sourceTurnId only
+      const crossSessionThesis = repo.createThesis({
+        symbol: "AAPL",
+        rating: "buy",
+        coreClaim: "Cross-session turn reference",
+        sourceSessionId: sessionA.id,
+        sourceTurnId: turnB.id,
+      });
+      expect(crossSessionThesis.sourceSessionId).toBe(sessionA.id);
+      expect(crossSessionThesis.sourceTurnId).toBeNull();
+
+      // 4. Valid sourceSessionId + sourceTurnId -> deleting session sets both to NULL via FK
+      const linkedThesis = repo.createThesis({
+        symbol: "AAPL",
+        rating: "buy",
+        coreClaim: "Linked to sessionA and turnA",
+        sourceSessionId: sessionA.id,
+        sourceTurnId: turnA.id,
+      });
+      expect(linkedThesis.sourceSessionId).toBe(sessionA.id);
+      expect(linkedThesis.sourceTurnId).toBe(turnA.id);
+
+      expect(repo.deleteSession(sessionA.id)).toBe(true);
+      const afterDelete = repo.getThesis(linkedThesis.id);
+      expect(afterDelete).not.toBeNull();
+      expect(afterDelete?.sourceSessionId).toBeNull();
+      expect(afterDelete?.sourceTurnId).toBeNull();
+      expect(repo.db.pragma("foreign_key_check")).toEqual([]);
     } finally {
       repo.close();
     }
