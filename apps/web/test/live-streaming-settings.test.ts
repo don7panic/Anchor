@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import type {
+  DatasourceConfig,
   EvidenceRecord,
   ModelCatalog,
   ReportBundle,
@@ -19,6 +20,7 @@ import ReportReferences, {
   localizeEvidenceTitle,
   localizeSourceName,
 } from "../src/components/ReportReferences.vue";
+import SettingsPage from "../src/components/SettingsPage.vue";
 import SpecialistActivityCard from "../src/components/SpecialistActivityCard.vue";
 import StageTimeline from "../src/components/StageTimeline.vue";
 import {
@@ -2030,5 +2032,249 @@ describe("Live streaming markdown & zero-spinner agy settings", () => {
     expect(rows[0]?.text()).toContain("计算核心财务与估值指标");
     expect(rows[0]?.get('[data-testid="tool-call-group-count"]').text()).toBe("×7");
     expect(rows[0]?.text()).not.toContain("市盈率 (PE)");
+  });
+
+  it("UI-01: localizes CN/HK fundamentals, announcements, and Fuyao sources & timeline actions into Chinese without leaking raw names", () => {
+    expect(localizeSourceName("eastmoney:fundamentals")).toBe("东方财富财务指标");
+    expect(localizeSourceName("eastmoney:announcements")).toBe("东方财富公司公告");
+    expect(localizeSourceName("cn_hk_fundamentals")).toBe("东方财富财务指标");
+    expect(localizeSourceName("cn_hk_announcements")).toBe("东方财富公司公告");
+    expect(localizeSourceName("ths_fuyao:get_financial_report")).toBe("同花顺扶摇");
+    expect(localizeSourceName("ths_fuyao_search_announcements")).toBe("同花顺扶摇");
+
+    expect(localizeEvidenceTitle("Eastmoney Fundamentals: 600519.SS")).toBe(
+      "东方财富财务指标 · 600519.SS",
+    );
+    expect(localizeEvidenceTitle("Eastmoney Announcements: 0700.HK")).toBe(
+      "东方财富公司公告 · 0700.HK",
+    );
+    expect(localizeEvidenceTitle("cn_hk_fundamentals data gap")).toBe(
+      "东方财富财务指标（数据缺口）",
+    );
+    expect(localizeEvidenceTitle("cn_hk_announcements data")).toBe("东方财富公司公告");
+    expect(localizeEvidenceTitle("ths_fuyao_get_financial_report")).toBe("同花顺扶摇");
+
+    const events: WorkbenchEvent[] = [
+      {
+        seq: 1,
+        sessionId: "sess_ui_01",
+        turnId: "turn_ui_01",
+        timestamp: "2026-12-22T10:00:01Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "tool.called",
+        callId: "call_cn_fund",
+        toolName: "cn_hk_fundamentals",
+        source: "eastmoney:fundamentals",
+        status: "succeeded",
+        evidenceId: "ev_1111aaaa",
+      },
+      {
+        seq: 2,
+        sessionId: "sess_ui_01",
+        turnId: "turn_ui_01",
+        timestamp: "2026-12-22T10:00:02Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "evidence.recorded",
+        evidenceId: "ev_1111aaaa",
+        kind: "data",
+        source: "eastmoney:fundamentals",
+        title: "Eastmoney Fundamentals: 600519.SS",
+        asOf: "2026-12-22T10:00:02Z",
+      },
+      {
+        seq: 3,
+        sessionId: "sess_ui_01",
+        turnId: "turn_ui_01",
+        timestamp: "2026-12-22T10:00:03Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "tool.called",
+        callId: "call_cn_ann",
+        toolName: "cn_hk_announcements",
+        source: "eastmoney:announcements",
+        status: "succeeded",
+        evidenceId: "ev_2222bbbb",
+      },
+      {
+        seq: 4,
+        sessionId: "sess_ui_01",
+        turnId: "turn_ui_01",
+        timestamp: "2026-12-22T10:00:04Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "evidence.recorded",
+        evidenceId: "ev_2222bbbb",
+        kind: "data",
+        source: "eastmoney:announcements",
+        title: "Eastmoney Announcements: 0700.HK",
+        asOf: "2026-12-22T10:00:04Z",
+      },
+      {
+        seq: 5,
+        sessionId: "sess_ui_01",
+        turnId: "turn_ui_01",
+        timestamp: "2026-12-22T10:00:05Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "tool.called",
+        callId: "call_fuyao",
+        toolName: "ths_fuyao_get_financial_report",
+        source: "ths_fuyao:get_financial_report",
+        status: "succeeded",
+        evidenceId: "ev_3333cccc",
+      },
+      {
+        seq: 6,
+        sessionId: "sess_ui_01",
+        turnId: "turn_ui_01",
+        timestamp: "2026-12-22T10:00:06Z",
+        schemaVersion: WORKBENCH_SCHEMA_VERSION,
+        type: "evidence.recorded",
+        evidenceId: "ev_3333cccc",
+        kind: "data",
+        source: "ths_fuyao:get_financial_report",
+        title: "ths_fuyao_get_financial_report",
+        asOf: "2026-12-22T10:00:06Z",
+      },
+    ];
+
+    const timeline = mount(StageTimeline, {
+      props: {
+        events,
+        sessionStatus: "COMPLETED",
+      },
+    });
+    mountedWrappers.push(timeline);
+
+    const text = timeline.text();
+    expect(text).toContain("查询 A/港股核心财务与业绩预告");
+    expect(text).toContain("查询 A/港股官方公告");
+    expect(text).toContain("同花顺扶摇只读查询");
+    expect(text).toContain("东方财富财务指标");
+    expect(text).toContain("东方财富公司公告");
+    expect(text).toContain("同花顺扶摇");
+
+    expect(text).not.toContain("cn_hk_fundamentals");
+    expect(text).not.toContain("cn_hk_announcements");
+    expect(text).not.toContain("eastmoney:fundamentals");
+    expect(text).not.toContain("eastmoney:announcements");
+    expect(text).not.toContain("ths_fuyao_get_financial_report");
+    expect(text).not.toContain("ths_fuyao:get_financial_report");
+  });
+
+  it("UI-02: renders Fuyao connector card with independent save, URL validation, secret clearing, and zero protocol jargon", async () => {
+    const baseDatasources: DatasourceConfig = {
+      yahoo: { enabled: true },
+      longport: {
+        enabled: true,
+        configured: true,
+        masked: "****",
+        transport: "hosted",
+      },
+      fuyao: {
+        enabled: false,
+        configured: false,
+        masked: "",
+        endpointUrl: "https://fuyao.aicubes.cn/mcp/a-share",
+        runtime: {
+          state: "unconfigured",
+          reachable: false,
+          tools: [],
+          guidance: "尚未配置同花顺扶摇密钥，填写后即可启用。",
+        },
+      },
+    };
+
+    const wrapper = mount(SettingsPage, {
+      props: {
+        activeTab: "mcp",
+        preflight: null,
+        datasources: baseDatasources,
+      },
+    });
+    mountedWrappers.push(wrapper);
+    await nextTick();
+
+    const fuyaoCard = wrapper.get('[data-testid="datasource-fuyao-section"]');
+    expect(fuyaoCard.text()).toContain("同花顺扶摇");
+    expect(fuyaoCard.get('[data-testid="fuyao-status-badge"]').text()).toContain("未连接");
+    expect(wrapper.find('[data-testid="fuyao-config-drawer"]').exists()).toBe(false);
+
+    // Open collapsible Fuyao config drawer.
+    await fuyaoCard.get('[data-testid="toggle-fuyao-config-btn"]').trigger("click");
+    await nextTick();
+
+    const fuyaoDrawer = wrapper.get('[data-testid="fuyao-config-drawer"]');
+    expect(fuyaoDrawer.get('[data-testid="fuyao-runtime"]').text()).toContain(
+      "尚未配置同花顺扶摇密钥",
+    );
+
+    // Verify zero protocol jargon in both card and form drawer visible copy.
+    const protocolJargonRe = /\b(mcp|acp|json-rpc|x-api-key|streamable\s+http)\b/i;
+    expect(fuyaoCard.text()).not.toMatch(protocolJargonRe);
+    expect(fuyaoDrawer.text()).not.toMatch(protocolJargonRe);
+
+    const endpointInput = fuyaoDrawer.get<HTMLInputElement>('[data-testid="fuyao-endpoint-input"]');
+    const apiKeyInput = fuyaoDrawer.get<HTMLInputElement>('[data-testid="fuyao-api-key-input"]');
+    expect(apiKeyInput.attributes("type")).toBe("password");
+    expect(endpointInput.element.value).toBe("https://fuyao.aicubes.cn/mcp/a-share");
+
+    // Reject unofficial domain, traversal path, and empty suffix before emitting.
+    for (const badUrl of [
+      "https://evil.com/mcp/a-share",
+      "http://fuyao.aicubes.cn/mcp/a-share",
+      "https://fuyao.aicubes.cn/mcp/../secret",
+      "https://fuyao.aicubes.cn/mcp/",
+    ]) {
+      await endpointInput.setValue(badUrl);
+      await fuyaoDrawer.get('[data-testid="save-fuyao-btn"]').trigger("click");
+      await nextTick();
+      const errAlert = fuyaoDrawer.get('[data-testid="fuyao-error-alert"]');
+      expect(errAlert.text()).toContain("fuyao.aicubes.cn");
+      expect(errAlert.text()).not.toMatch(protocolJargonRe);
+    }
+    expect(wrapper.emitted("saveDatasources")).toBeUndefined();
+
+    // Submit valid endpoint + API key -> emits ONLY { fuyao: ... } and clears plaintext key.
+    await fuyaoDrawer.get('[data-testid="fuyao-enabled-toggle"]').setValue(true);
+    await endpointInput.setValue("https://fuyao.aicubes.cn/mcp/v2/a-share");
+    await apiKeyInput.setValue("fuyao_secret_key_123");
+    await fuyaoDrawer.get('[data-testid="save-fuyao-btn"]').trigger("click");
+    await nextTick();
+
+    const emitted = wrapper.emitted("saveDatasources");
+    expect(emitted).toHaveLength(1);
+    expect(emitted?.[0]?.[0]).toEqual({
+      fuyao: {
+        enabled: true,
+        endpointUrl: "https://fuyao.aicubes.cn/mcp/v2/a-share",
+        apiKey: "fuyao_secret_key_123",
+      },
+    });
+    expect(apiKeyInput.element.value).toBe("");
+    expect(fuyaoDrawer.find('[data-testid="fuyao-error-alert"]').exists()).toBe(false);
+
+    // Runtime badge & tool count update when connected.
+    await wrapper.setProps({
+      datasources: {
+        ...baseDatasources,
+        fuyao: {
+          enabled: true,
+          configured: true,
+          masked: "****",
+          endpointUrl: "https://fuyao.aicubes.cn/mcp/v2/a-share",
+          runtime: {
+            state: "ready",
+            reachable: true,
+            tools: ["ths_fuyao_a", "ths_fuyao_b", "ths_fuyao_c"],
+            guidance: "同花顺扶摇已就绪，可提供 A 股只读财报与公告解读。",
+          },
+        },
+      },
+    });
+    await nextTick();
+
+    expect(fuyaoCard.get('[data-testid="fuyao-status-badge"]').text()).toContain("已连接");
+    expect(fuyaoCard.text()).toContain("3 项只读能力");
+    expect(fuyaoDrawer.get('[data-testid="fuyao-runtime"]').text()).toContain("同花顺扶摇已就绪");
+    expect(fuyaoCard.text()).not.toMatch(protocolJargonRe);
+    expect(fuyaoDrawer.text()).not.toMatch(protocolJargonRe);
   });
 });

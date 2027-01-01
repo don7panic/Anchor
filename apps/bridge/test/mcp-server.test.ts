@@ -1,14 +1,28 @@
-import { type ClarificationSet, askUserRequestSchema } from "@anchor/shared";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type ClarificationSet, type EvidenceRecord, askUserRequestSchema } from "@anchor/shared";
 import { describe, expect, it, vi } from "vitest";
+import { CredentialsStore } from "../src/config/credentials.js";
 import { AnchorRepository } from "../src/db/repository.js";
+import { startAnchorBridge } from "../src/index.js";
+import { FuyaoLifecycle } from "../src/mcp/fuyao-lifecycle.js";
+import { LongportLifecycle } from "../src/mcp/longport-lifecycle.js";
+import type { UpstreamMcpTool } from "../src/mcp/passthrough-proxy.js";
 import { DataSourceError } from "../src/mcp/providers/data-source-error.js";
 import type { EastmoneyFundFlowResult } from "../src/mcp/providers/eastmoney-fund-flow.js";
+import type {
+  EastmoneyAnnouncementsResult,
+  EastmoneyFundamentalsResult,
+} from "../src/mcp/providers/eastmoney-fundamentals.js";
 import { ALL_MACRO_SERIES_IDS, MARKET_PRESET_NAMES } from "../src/mcp/providers/market-macro.js";
 import {
   AnchorMcpHttpServer,
   MAX_MCP_PREVIEW_BYTES,
   normalizeAskUserArgs,
 } from "../src/mcp/server.js";
+import { RunManager } from "../src/orchestrator/run-manager.js";
+import { AnchorHttpWsServer } from "../src/server/http-ws-server.js";
 
 async function rpc(server: AnchorMcpHttpServer, runId: string, method: string, params: object) {
   const id = 1;
@@ -1084,6 +1098,762 @@ describe("multi-source market routing, quant price-inputs, and eastmoney_fund_fl
     } finally {
       await server.close();
       repository.close();
+    }
+  });
+});
+
+function buildFundamentalsFixture(
+  overrides: Partial<EastmoneyFundamentalsResult> = {},
+): EastmoneyFundamentalsResult {
+  return {
+    provider: "eastmoney",
+    market: "a_share",
+    ticker: "600519.SS",
+    securityCode: "600519",
+    name: "贵州茅台",
+    reportingCurrency: "CNY",
+    valuationCurrency: "CNY",
+    periods: [
+      {
+        reportDate: "2026-09-30",
+        reportType: "三季报",
+        noticeDate: "2026-10-25",
+        revenue: 120_000_000_000,
+        revenueYoY: 15.2,
+        netProfit: 60_000_000_000,
+        netProfitYoY: 14.8,
+        deductedNetProfit: 59_500_000_000,
+        deductedNetProfitYoY: 14.5,
+        epsBasic: 47.76,
+        epsDiluted: 47.76,
+        epsDeducted: 47.36,
+        bvps: 182.5,
+        ocfPerShare: 41.2,
+        capitalReservePerShare: 1.1,
+        undistributedProfitPerShare: 155.3,
+        roeWeighted: 26.4,
+        roeDiluted: 25.9,
+        roa: 20.1,
+        grossMargin: 91.5,
+        netMargin: 52.3,
+        debtToAssetRatio: 19.2,
+        currentRatio: 4.5,
+        quickRatio: 3.6,
+        equityMultiplier: 1.24,
+        operatingCashFlowToRevenue: 0.43,
+        operatingCashFlowToNetProfit: 0.86,
+        inventoryTurnoverDays: 820,
+        receivablesTurnoverDays: 0.2,
+      },
+    ],
+    forecasts: [
+      {
+        reportDate: "2026-12-31",
+        noticeDate: "2026-12-20",
+        metricName: "归属于上市公司股东的净利润",
+        forecastType: "预增",
+        lowerAmount: 85_000_000_000,
+        upperAmount: 87_000_000_000,
+        lowerChangePct: 14,
+        upperChangePct: 16,
+        summary: "预计2026年净利润同比增长约15%。",
+      },
+    ],
+    asOf: "2026-12-21T08:00:00.000Z",
+    sourceUrl: "https://data.eastmoney.com/bbsj/yjbb/600519.html",
+    coverage: {
+      source: "eastmoney:fundamentals",
+      requestedPeriods: 6,
+      returnedPeriods: 1,
+      returnedForecasts: 1,
+      droppedMalformedRows: 0,
+      empty: false,
+      gaps: [],
+    },
+    ...overrides,
+  };
+}
+
+function buildAnnouncementsFixture(
+  overrides: Partial<EastmoneyAnnouncementsResult> = {},
+): EastmoneyAnnouncementsResult {
+  return {
+    provider: "eastmoney",
+    market: "a_share",
+    ticker: "600519.SS",
+    securityCode: "600519",
+    category: "all",
+    page: 1,
+    limit: 10,
+    totalHits: 1,
+    items: [
+      {
+        artCode: "AN202612201234567890",
+        title: "贵州茅台关于2026年度利润分配方案的公告",
+        noticeDate: "2026-12-20",
+        publishedAt: "2026-12-20 18:30:00",
+        categories: ["定期报告", "利润分配"],
+        url: "https://data.eastmoney.com/notices/detail/600519/AN202612201234567890.html",
+      },
+    ],
+    asOf: "2026-12-21T08:00:00.000Z",
+    sourceUrl: "https://data.eastmoney.com/notices/stock/600519.html",
+    coverage: {
+      source: "eastmoney:announcements",
+      requestedLimit: 10,
+      requestedPage: 1,
+      returnedItems: 1,
+      droppedMalformedRows: 0,
+      empty: false,
+      gaps: ["full_text_unavailable"],
+    },
+    ...overrides,
+  };
+}
+
+function createMockFuyaoMcpFetch(options: {
+  tools: UpstreamMcpTool[];
+  onCallTool?: (name: string, args: Record<string, unknown> | undefined) => unknown;
+  onRequest?: (url: string, init: RequestInit | undefined) => void;
+}): typeof fetch {
+  return vi.fn(async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    options.onRequest?.(url, init);
+    if (init?.method === "DELETE") return new Response(null, { status: 204 });
+    if (init?.method === "GET") return new Response(null, { status: 405 });
+
+    const body = JSON.parse(String(init?.body ?? "{}")) as {
+      id?: string | number;
+      method?: string;
+      params?: Record<string, unknown>;
+    };
+
+    if (body.method === "notifications/initialized") {
+      return new Response(null, { status: 202 });
+    }
+
+    let result: unknown = {};
+    if (body.method === "initialize") {
+      result = {
+        protocolVersion: "2025-03-26",
+        capabilities: { tools: {} },
+        serverInfo: { name: "mock-fuyao-mcp", version: "0.1.0" },
+      };
+    } else if (body.method === "tools/list") {
+      result = { tools: options.tools };
+    } else if (body.method === "tools/call") {
+      const params = body.params as { name: string; arguments?: Record<string, unknown> };
+      const payload = options.onCallTool
+        ? options.onCallTool(params.name, params.arguments)
+        : { tool: params.name, ok: true };
+      result = { content: [{ type: "text", text: JSON.stringify(payload) }] };
+    }
+
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? 1, result }), {
+      status: 200,
+      headers: {
+        "content-type": "application/json",
+        "mcp-session-id": "mock-fuyao-session",
+      },
+    });
+  }) as typeof fetch;
+}
+
+describe("cn_hk_fundamentals & cn_hk_announcements MCP integration (MCP-01..MCP-04)", () => {
+  it("MCP-01: exposes cn_hk_fundamentals and cn_hk_announcements with bounded schemas and enforces specialist allowlists", async () => {
+    const repository = new AnchorRepository(":memory:");
+    const sessionId = repository.createSession({ title: "CN/HK Tools", preferredAgent: "agy" }).id;
+    const server = createServer(repository);
+    await server.listen();
+    try {
+      const mainRun = server.registerRun(sessionId, { turnId: "turn-mcp01-main" });
+      const listResponse = await rpc(server, mainRun, "tools/list", {});
+      const tools = (listResponse.result as { tools?: Array<Record<string, unknown>> }).tools ?? [];
+
+      const fundamentalsTool = tools.find((tool) => tool.name === "cn_hk_fundamentals");
+      const announcementsTool = tools.find((tool) => tool.name === "cn_hk_announcements");
+      expect(fundamentalsTool).toBeDefined();
+      expect(announcementsTool).toBeDefined();
+
+      const fundProps = (
+        fundamentalsTool?.inputSchema as { properties?: Record<string, Record<string, unknown>> }
+      )?.properties;
+      expect(fundProps?.ticker).toMatchObject({ type: "string" });
+      expect(fundProps?.periods).toMatchObject({ type: "integer", minimum: 1, maximum: 12 });
+      expect(fundProps?.includeForecast).toMatchObject({ type: "boolean" });
+
+      const annProps = (
+        announcementsTool?.inputSchema as { properties?: Record<string, Record<string, unknown>> }
+      )?.properties;
+      expect(annProps?.ticker).toMatchObject({ type: "string" });
+      expect(annProps?.limit).toMatchObject({ type: "integer", minimum: 1, maximum: 20 });
+      expect(annProps?.page).toMatchObject({ type: "integer", minimum: 1, maximum: 5 });
+      expect(annProps?.category).toMatchObject({
+        type: "string",
+        enum: ["all", "financial_report", "major_event", "financing"],
+      });
+
+      const equityRun = server.registerRun(sessionId, {
+        turnId: "turn-mcp01-eq",
+        specialistRole: "equity",
+      });
+      const riskRun = server.registerRun(sessionId, {
+        turnId: "turn-mcp01-rk",
+        specialistRole: "risk",
+      });
+      const macroRun = server.registerRun(sessionId, {
+        turnId: "turn-mcp01-mc",
+        specialistRole: "macro",
+      });
+      const quantRun = server.registerRun(sessionId, {
+        turnId: "turn-mcp01-qt",
+        specialistRole: "quant",
+      });
+
+      const equityTools = await toolNames(server, equityRun);
+      expect(equityTools).toContain("cn_hk_fundamentals");
+      expect(equityTools).toContain("cn_hk_announcements");
+
+      const riskTools = await toolNames(server, riskRun);
+      expect(riskTools).toContain("cn_hk_announcements");
+      expect(riskTools).not.toContain("cn_hk_fundamentals");
+
+      for (const restrictedRun of [macroRun, quantRun]) {
+        const names = await toolNames(server, restrictedRun);
+        expect(names).not.toContain("cn_hk_fundamentals");
+        expect(names).not.toContain("cn_hk_announcements");
+      }
+    } finally {
+      await server.close();
+      repository.close();
+    }
+  });
+
+  it("MCP-02: rejects invalid arguments with isError: true and INVALID_ARGUMENTS", async () => {
+    const repository = new AnchorRepository(":memory:");
+    const sessionId = repository.createSession({ title: "Invalid args", preferredAgent: "agy" }).id;
+    const fundProvider = vi.fn();
+    const annProvider = vi.fn();
+    const server = new AnchorMcpHttpServer({
+      repository,
+      now: () => "2026-12-21T20:00:00.000Z",
+      providers: {
+        eastmoneyFundamentals: fundProvider,
+        eastmoneyAnnouncements: annProvider,
+      },
+    });
+    await server.listen();
+    try {
+      const runId = server.registerRun(sessionId, { turnId: "turn-mcp02" });
+      for (const args of [
+        { ticker: "" },
+        { ticker: "600519.SS", periods: 0 },
+        { ticker: "600519.SS", periods: 13 },
+        { ticker: "600519.SS", periods: 1.5 },
+        { ticker: "600519.SS", includeForecast: "yes" },
+      ]) {
+        const res = await rpc(server, runId, "tools/call", {
+          name: "cn_hk_fundamentals",
+          arguments: args,
+        });
+        expect(res.result.isError).toBe(true);
+        expect(res.payload?.code).toBe("INVALID_ARGUMENTS");
+      }
+
+      for (const args of [
+        { ticker: "" },
+        { ticker: "600519.SS", limit: 0 },
+        { ticker: "600519.SS", limit: 21 },
+        { ticker: "600519.SS", page: 0 },
+        { ticker: "600519.SS", page: 6 },
+        { ticker: "600519.SS", category: "insider" },
+      ]) {
+        const res = await rpc(server, runId, "tools/call", {
+          name: "cn_hk_announcements",
+          arguments: args,
+        });
+        expect(res.result.isError).toBe(true);
+        expect(res.payload?.code).toBe("INVALID_ARGUMENTS");
+      }
+
+      expect(fundProvider).not.toHaveBeenCalled();
+      expect(annProvider).not.toHaveBeenCalled();
+    } finally {
+      await server.close();
+      repository.close();
+    }
+  });
+
+  it("MCP-03: persists ev_<8hex> evidence to SQLite and deduplicates identical in-session calls", async () => {
+    const repository = new AnchorRepository(":memory:");
+    const sessionId = repository.createSession({ title: "Dedup", preferredAgent: "agy" }).id;
+    const fundProvider = vi.fn(async () => buildFundamentalsFixture());
+    const annProvider = vi.fn(async () => buildAnnouncementsFixture());
+
+    const server = new AnchorMcpHttpServer({
+      repository,
+      now: () => "2026-12-21T20:00:00.000Z",
+      providers: {
+        eastmoneyFundamentals: fundProvider,
+        eastmoneyAnnouncements: annProvider,
+      },
+    });
+    await server.listen();
+    try {
+      const runId = server.registerRun(sessionId, { turnId: "turn-mcp03" });
+
+      const fund1 = await rpc(server, runId, "tools/call", {
+        name: "cn_hk_fundamentals",
+        arguments: { ticker: "600519.SS", periods: 6, includeForecast: true },
+      });
+      const fund2 = await rpc(server, runId, "tools/call", {
+        name: "cn_hk_fundamentals",
+        arguments: { includeForecast: true, periods: 6, ticker: "600519.SS" },
+      });
+      expect(fund1.result.isError).toBeUndefined();
+      expect(fund1.payload?.evidenceId).toMatch(/^ev_[0-9a-f]{8}$/);
+      expect(fund1.payload?.source).toBe("eastmoney:fundamentals");
+      expect(fund2.payload?.evidenceId).toBe(fund1.payload?.evidenceId);
+      expect(fundProvider).toHaveBeenCalledTimes(1);
+
+      const savedFund = repository.getEvidence(sessionId, fund1.payload?.evidenceId as string);
+      expect(savedFund?.kind).toBe("data");
+      expect(savedFund?.url).toBe("https://data.eastmoney.com/bbsj/yjbb/600519.html");
+
+      const ann1 = await rpc(server, runId, "tools/call", {
+        name: "cn_hk_announcements",
+        arguments: { ticker: "600519.SS", limit: 10, page: 1, category: "all" },
+      });
+      const ann2 = await rpc(server, runId, "tools/call", {
+        name: "cn_hk_announcements",
+        arguments: { category: "all", page: 1, limit: 10, ticker: "600519.SS" },
+      });
+      expect(ann1.result.isError).toBeUndefined();
+      expect(ann1.payload?.evidenceId).toMatch(/^ev_[0-9a-f]{8}$/);
+      expect(ann1.payload?.source).toBe("eastmoney:announcements");
+      expect(ann2.payload?.evidenceId).toBe(ann1.payload?.evidenceId);
+      expect(annProvider).toHaveBeenCalledTimes(1);
+
+      const savedAnn = repository.getEvidence(sessionId, ann1.payload?.evidenceId as string);
+      expect(savedAnn?.kind).toBe("data");
+      expect(savedAnn?.url).toBe("https://data.eastmoney.com/notices/stock/600519.html");
+    } finally {
+      await server.close();
+      repository.close();
+    }
+  });
+
+  it("MCP-04: records data_gap evidence and notifies onEvidenceRecorded on empty results or upstream errors", async () => {
+    const repository = new AnchorRepository(":memory:");
+    const sessionId = repository.createSession({ title: "Data gaps", preferredAgent: "agy" }).id;
+    const recorded: EvidenceRecord[] = [];
+    const dataErrors: Array<{ toolName: string; evidenceId: string }> = [];
+
+    const fundProvider = vi.fn(async (opts: { ticker: string }) => {
+      if (opts.ticker === "000001.SZ") {
+        return buildFundamentalsFixture({
+          ticker: "000001.SZ",
+          securityCode: "000001",
+          periods: [],
+          forecasts: [],
+          coverage: {
+            source: "eastmoney:fundamentals",
+            requestedPeriods: 6,
+            returnedPeriods: 0,
+            returnedForecasts: 0,
+            droppedMalformedRows: 0,
+            empty: true,
+            gaps: ["empty_result"],
+          },
+        });
+      }
+      throw new DataSourceError({
+        source: "eastmoney:fundamentals",
+        message: "Eastmoney fundamentals returned HTTP 502",
+        guidance: "上游服务暂时不可用",
+        status: 502,
+      });
+    });
+
+    const annProvider = vi.fn(async (opts: { ticker: string }) => {
+      if (opts.ticker === "000001.SZ") {
+        return buildAnnouncementsFixture({
+          ticker: "000001.SZ",
+          securityCode: "000001",
+          items: [],
+          coverage: {
+            source: "eastmoney:announcements",
+            requestedLimit: 10,
+            requestedPage: 1,
+            returnedItems: 0,
+            droppedMalformedRows: 0,
+            empty: true,
+            gaps: ["full_text_unavailable", "empty_result"],
+          },
+        });
+      }
+      throw new DataSourceError({
+        source: "eastmoney:announcements",
+        message: "Eastmoney announcements timed out",
+        guidance: "请求超时",
+      });
+    });
+
+    const server = new AnchorMcpHttpServer({
+      repository,
+      now: () => "2026-12-21T20:00:00.000Z",
+      providers: {
+        eastmoneyFundamentals: fundProvider,
+        eastmoneyAnnouncements: annProvider,
+      },
+      onEvidenceRecorded: (record) => recorded.push(record),
+      onDataSourceError: (event) =>
+        dataErrors.push({ toolName: event.toolName, evidenceId: event.evidenceId }),
+    });
+    await server.listen();
+    try {
+      const runId = server.registerRun(sessionId, { turnId: "turn-mcp04" });
+
+      const emptyFund = await rpc(server, runId, "tools/call", {
+        name: "cn_hk_fundamentals",
+        arguments: { ticker: "000001.SZ" },
+      });
+      expect(emptyFund.result.isError).toBe(true);
+      expect(emptyFund.payload?.kind).toBe("data_gap");
+      expect(emptyFund.payload?.source).toBe("eastmoney:fundamentals");
+
+      const errFund = await rpc(server, runId, "tools/call", {
+        name: "cn_hk_fundamentals",
+        arguments: { ticker: "600519.SS" },
+      });
+      expect(errFund.result.isError).toBe(true);
+      expect(errFund.payload?.kind).toBe("data_gap");
+      expect(errFund.payload?.source).toBe("eastmoney:fundamentals");
+
+      const emptyAnn = await rpc(server, runId, "tools/call", {
+        name: "cn_hk_announcements",
+        arguments: { ticker: "000001.SZ" },
+      });
+      expect(emptyAnn.result.isError).toBe(true);
+      expect(emptyAnn.payload?.kind).toBe("data_gap");
+      expect(emptyAnn.payload?.source).toBe("eastmoney:announcements");
+
+      const errAnn = await rpc(server, runId, "tools/call", {
+        name: "cn_hk_announcements",
+        arguments: { ticker: "600519.SS" },
+      });
+      expect(errAnn.result.isError).toBe(true);
+      expect(errAnn.payload?.kind).toBe("data_gap");
+      expect(errAnn.payload?.source).toBe("eastmoney:announcements");
+
+      expect(recorded).toHaveLength(4);
+      expect(recorded.every((item) => item.kind === "data_gap")).toBe(true);
+      expect(dataErrors).toHaveLength(4);
+    } finally {
+      await server.close();
+      repository.close();
+    }
+  });
+});
+
+describe("Fuyao MCP integration, specialist isolation & Bridge datasources API (FY-04 & FY-05)", () => {
+  it("FY-04: exposes ths_fuyao_* to main agent, persists evidence, and strictly blocks all specialists", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "anchor-mcp-fuyao-"));
+    const repository = new AnchorRepository(":memory:");
+    const store = new CredentialsStore(join(dir, "credentials.json"));
+    store.save({
+      fuyao: {
+        enabled: true,
+        endpointUrl: "https://fuyao.aicubes.cn/mcp/a-share",
+        apiKey: "fy_test_secret_key_001",
+      },
+    });
+    const sessionId = repository.createSession({ title: "Fuyao MCP", preferredAgent: "agy" }).id;
+    const mockFetch = createMockFuyaoMcpFetch({
+      tools: [
+        {
+          name: "get_financial_report",
+          description: "Read-only financial report",
+          inputSchema: { type: "object", properties: { ticker: { type: "string" } } },
+        },
+        {
+          name: "place_order",
+          description: "Forbidden write tool",
+          inputSchema: { type: "object", properties: {} },
+        },
+      ],
+      onCallTool: (name, args) => ({
+        tool: name,
+        ticker: args?.ticker ?? "600519.SS",
+        revenue: 120000,
+      }),
+    });
+    const fuyao = new FuyaoLifecycle(store, repository, mockFetch);
+    await fuyao.refresh();
+
+    const server = new AnchorMcpHttpServer({
+      repository,
+      fuyao,
+      now: () => "2026-12-21T20:00:00.000Z",
+    });
+    await server.listen();
+    try {
+      const mainRun = server.registerRun(sessionId, { turnId: "turn-fy04-main" });
+      const mainTools = await toolNames(server, mainRun);
+      expect(mainTools).toContain("ths_fuyao_get_financial_report");
+      expect(mainTools).not.toContain("ths_fuyao_place_order");
+
+      const ok = await rpc(server, mainRun, "tools/call", {
+        name: "ths_fuyao_get_financial_report",
+        arguments: { ticker: "600519.SS" },
+      });
+      expect(ok.result.isError).toBeUndefined();
+      expect(ok.payload?.evidenceId).toMatch(/^ev_[0-9a-f]{8}$/);
+      const saved = repository.getEvidence(sessionId, ok.payload?.evidenceId as string);
+      expect(saved?.source).toBe("ths_fuyao:get_financial_report");
+
+      const blockedWrite = await rpc(server, mainRun, "tools/call", {
+        name: "ths_fuyao_place_order",
+        arguments: {},
+      });
+      expect(blockedWrite.result.isError).toBe(true);
+      expect(blockedWrite.payload?.code).toBe("TOOL_NOT_ALLOWED");
+
+      for (const role of ["equity", "risk", "macro", "quant"] as const) {
+        const specialistRun = server.registerRun(sessionId, {
+          turnId: `turn-fy04-${role}`,
+          specialistRole: role,
+        });
+        const specialistTools = await toolNames(server, specialistRun);
+        expect(specialistTools.some((name) => name.startsWith("ths_fuyao_"))).toBe(false);
+
+        const denied = await rpc(server, specialistRun, "tools/call", {
+          name: "ths_fuyao_get_financial_report",
+          arguments: { ticker: "600519.SS" },
+        });
+        expect(denied.result.isError).toBe(true);
+        expect(denied.payload?.code).toBe("TOOL_NOT_ALLOWED");
+      }
+    } finally {
+      await server.close();
+      await fuyao.close();
+      repository.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("FY-04 & FY-05: startAnchorBridge auto-refreshes fuyao, serves GET/PUT /api/datasources with cross-redaction, validation, and isolation", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "anchor-bridge-fuyao-"));
+    const credentialsPath = join(dir, "credentials.json");
+    const preStore = new CredentialsStore(credentialsPath);
+    preStore.save({
+      longport: {
+        enabled: false,
+        transport: "hosted",
+        oauthAccessToken: "lp_secret_initial_999",
+      },
+      fuyao: {
+        enabled: true,
+        endpointUrl: "https://fuyao.aicubes.cn/mcp/a-share",
+        apiKey: "fy_startup_secret_111",
+      },
+    });
+
+    const fuyaoFetch = createMockFuyaoMcpFetch({
+      tools: [
+        {
+          name: "search_announcements",
+          description: "Search announcements",
+          inputSchema: { type: "object", properties: {} },
+        },
+      ],
+    });
+
+    const bridge = await startAnchorBridge({
+      port: 0,
+      dbPath: ":memory:",
+      credentialsPath,
+      fuyaoFetch,
+      sessionCookieValue: "test-session-cookie",
+    });
+
+    try {
+      const origin = bridge.baseUrl;
+      const cookieHeader = `anchor_sid_${bridge.port}=test-session-cookie`;
+
+      // Wait briefly for startup void fuyao.refresh() to settle
+      let datasources: Record<string, unknown> | undefined;
+      for (let attempt = 0; attempt < 25; attempt++) {
+        const res = await fetch(`${origin}/api/datasources`, {
+          headers: { Cookie: cookieHeader },
+        });
+        expect(res.status).toBe(200);
+        datasources = (await res.json()) as Record<string, unknown>;
+        const fuyaoSection = datasources.fuyao as { runtime?: { state?: string } } | undefined;
+        if (fuyaoSection?.runtime?.state === "ready") break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+
+      const fuyaoBefore = datasources?.fuyao as {
+        enabled: boolean;
+        configured: boolean;
+        masked: string;
+        endpointUrl: string;
+        runtime?: { state: string; reachable: boolean; tools: string[] };
+      };
+      expect(fuyaoBefore).toMatchObject({
+        enabled: true,
+        configured: true,
+        masked: "****",
+        endpointUrl: "https://fuyao.aicubes.cn/mcp/a-share",
+        runtime: {
+          state: "ready",
+          reachable: true,
+          tools: ["ths_fuyao_search_announcements"],
+        },
+      });
+      expect(JSON.stringify(datasources)).not.toContain("fy_startup_secret_111");
+      expect(JSON.stringify(datasources)).not.toContain("lp_secret_initial_999");
+
+      // Invalid fuyao endpointUrl or apiKey -> HTTP 400
+      for (const badFuyao of [
+        { endpointUrl: "https://evil.example.com/mcp/a-share", apiKey: "fy_valid_key" },
+        { endpointUrl: "https://fuyao.aicubes.cn/mcp/a-share", apiKey: "bad\r\nheader" },
+      ]) {
+        const badRes = await fetch(`${origin}/api/datasources`, {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: origin,
+            Cookie: cookieHeader,
+          },
+          body: JSON.stringify({ fuyao: badFuyao }),
+        });
+        expect(badRes.status).toBe(400);
+      }
+
+      // Independent update: updating fuyao preserves longport credentials intact
+      const updateFuyaoRes = await fetch(`${origin}/api/datasources`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: origin,
+          Cookie: cookieHeader,
+        },
+        body: JSON.stringify({
+          fuyao: {
+            enabled: true,
+            endpointUrl: "https://fuyao.aicubes.cn/mcp/v2/a-share",
+            apiKey: "fy_rotated_secret_222",
+          },
+        }),
+      });
+      expect(updateFuyaoRes.status).toBe(200);
+      const updatedBody = (await updateFuyaoRes.json()) as {
+        longport: { configured: boolean; enabled: boolean; masked: string };
+        fuyao: {
+          configured: boolean;
+          enabled: boolean;
+          masked: string;
+          endpointUrl: string;
+          runtime?: { state: string };
+        };
+      };
+      expect(updatedBody.longport).toMatchObject({
+        configured: true,
+        enabled: false,
+        masked: "****",
+      });
+      expect(updatedBody.fuyao).toMatchObject({
+        configured: true,
+        enabled: true,
+        masked: "****",
+        endpointUrl: "https://fuyao.aicubes.cn/mcp/v2/a-share",
+        runtime: { state: "ready" },
+      });
+      expect(JSON.stringify(updatedBody)).not.toContain("fy_rotated_secret_222");
+      expect(bridge.credentialsStore.read().longport?.oauthAccessToken).toBe(
+        "lp_secret_initial_999",
+      );
+      expect(bridge.credentialsStore.read().fuyao?.apiKey).toBe("fy_rotated_secret_222");
+    } finally {
+      await bridge.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("FY-05: PUT /api/datasources unconditionally calls rememberCredentials on both longport and fuyao", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "anchor-cross-redact-"));
+    const repository = new AnchorRepository(":memory:");
+    const credentialsStore = new CredentialsStore(join(dir, "credentials.json"));
+    const longport = new LongportLifecycle(credentialsStore, repository);
+    const fuyao = new FuyaoLifecycle(
+      credentialsStore,
+      repository,
+      createMockFuyaoMcpFetch({ tools: [] }),
+    );
+    const longportRemember = vi.spyOn(longport, "rememberCredentials");
+    const fuyaoRemember = vi.spyOn(fuyao, "rememberCredentials");
+    const longportRefresh = vi.spyOn(longport, "refresh").mockResolvedValue(undefined);
+    const fuyaoRefresh = vi.spyOn(fuyao, "refresh").mockResolvedValue(undefined);
+
+    const mcpServer = new AnchorMcpHttpServer({ repository, longport, fuyao });
+    const runManager = new RunManager({ repository, mcpServer });
+    const httpServer = new AnchorHttpWsServer({
+      repository,
+      credentialsStore,
+      longport,
+      fuyao,
+      mcpServer,
+      runManager,
+      sessionCookieValue: "cross-redact-cookie",
+    });
+    const listenInfo = await httpServer.listen(0);
+    try {
+      const cookieHeader = `anchor_sid_${listenInfo.port}=cross-redact-cookie`;
+
+      // Update only fuyao -> both rememberCredentials called, only fuyao.refresh called
+      const res1 = await fetch(`${listenInfo.baseUrl}/api/datasources`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: listenInfo.baseUrl,
+          Cookie: cookieHeader,
+        },
+        body: JSON.stringify({
+          fuyao: { enabled: true, apiKey: "fy_cross_key_1" },
+        }),
+      });
+      expect(res1.status).toBe(200);
+      expect(longportRemember).toHaveBeenCalledTimes(1);
+      expect(fuyaoRemember).toHaveBeenCalledTimes(1);
+      expect(fuyaoRefresh).toHaveBeenCalledTimes(1);
+      expect(longportRefresh).not.toHaveBeenCalled();
+
+      // Update only longport -> both rememberCredentials called again, only longport.refresh called
+      const res2 = await fetch(`${listenInfo.baseUrl}/api/datasources`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: listenInfo.baseUrl,
+          Cookie: cookieHeader,
+        },
+        body: JSON.stringify({
+          longport: { enabled: false, transport: "hosted", oauthAccessToken: "lp_cross_token_2" },
+        }),
+      });
+      expect(res2.status).toBe(200);
+      expect(longportRemember).toHaveBeenCalledTimes(2);
+      expect(fuyaoRemember).toHaveBeenCalledTimes(2);
+      expect(longportRefresh).toHaveBeenCalledTimes(1);
+      expect(fuyaoRefresh).toHaveBeenCalledTimes(1);
+    } finally {
+      await httpServer.close();
+      await longport.close();
+      await fuyao.close();
+      await mcpServer.close();
+      repository.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
