@@ -16,7 +16,10 @@ const SOURCE_LABELS: Record<string, string> = {
   "eastmoney:quote": "东方财富实时行情",
   "eastmoney:price_history": "东方财富历史行情",
   "eastmoney:fund_flow": "东方财富主力资金流",
+  "eastmoney:fundamentals": "东方财富财务指标",
+  "eastmoney:announcements": "东方财富公司公告",
   "eastmoney:find_instrument": "东方财富证券检索",
+  ths_fuyao: "同花顺扶摇",
   sina: "新浪财经",
   "sina:price_history": "新浪美股日线行情",
   okx: "OKX 行情",
@@ -81,6 +84,8 @@ const TOOL_LABELS: Record<string, string> = {
   yahoo_news: "Yahoo 财经新闻",
   yahoo_corporate_actions: "Yahoo 公司行动",
   eastmoney_fund_flow: "东方财富主力资金流",
+  cn_hk_fundamentals: "东方财富财务指标",
+  cn_hk_announcements: "东方财富公司公告",
 };
 
 const YAHOO_TITLE_LABELS: Record<string, string> = {
@@ -104,6 +109,8 @@ const MARKET_PROVIDER_TITLE_LABELS: Record<string, Record<string, string>> = {
     Quote: "东方财富实时行情",
     "Price History": "东方财富历史行情",
     "Fund Flow": "东方财富主力资金流",
+    Fundamentals: "东方财富财务指标",
+    Announcements: "东方财富公司公告",
   },
   "sina finance": {
     "Price History": "新浪美股日线行情",
@@ -150,6 +157,9 @@ export function localizeSourceName(source: string): string {
   if (clean.startsWith("eastmoney:") || clean.startsWith("eastmoney_")) {
     return "东方财富";
   }
+  if (clean.startsWith("ths_fuyao:") || clean.startsWith("ths_fuyao_")) {
+    return "同花顺扶摇";
+  }
   if (clean.startsWith("sina:") || clean.startsWith("sina_")) {
     return "新浪财经";
   }
@@ -186,6 +196,9 @@ export function localizeEvidenceTitle(title: string, source?: string): string {
   const lowerClean = clean.toLowerCase();
   if (TOOL_LABELS[lowerClean]) {
     return TOOL_LABELS[lowerClean];
+  }
+  if (lowerClean.startsWith("ths_fuyao_") || lowerClean.startsWith("ths_fuyao:")) {
+    return "同花顺扶摇";
   }
 
   const yahooTickerMatch = clean.match(/^Yahoo Finance\s+([^:]+):\s*(.+)$/i);
