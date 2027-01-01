@@ -3228,3 +3228,241 @@ test("E2E-NEW-01/02/03: report view tabs keep live scroll position, sync TOC, an
     ws.cleanup();
   }
 });
+
+test("TC-E2E-01: save thesis from report, show watchlist pill, track assumptions, reload persistence, and archive review", async ({
+  page,
+}) => {
+  const ws = createTempWorkspace("anchor-thesis-e2e-01-");
+  const profiles = createMockAgentProfiles();
+  const dates = Array.from({ length: 30 }, (_, index) =>
+    new Date(Date.UTC(2026, 11, 19 - 29 + index)).toISOString().slice(0, 10),
+  );
+
+  const bridge = await startAnchorBridge({
+    port: 0,
+    dbPath: ws.dbPath,
+    credentialsPath: ws.credentialsPath,
+    discoveryHomeDir: ws.tempDir,
+    webDistDir: WEB_DIST_DIR,
+    agentProfiles: profiles,
+    detectAgents: createDetectAgents(profiles),
+    providers: {
+      yahooQuote: async (ticker) => ({
+        ticker,
+        marketTimeKnown: true,
+        marketSymbolKnown: true,
+        shortName: "Apple Inc.",
+        longName: "Apple Inc.",
+        currency: "USD",
+        price: 228.5,
+        changePercent: 1.42,
+        marketCap: 3450000000000,
+        trailingPE: 28.4,
+        fiftyTwoWeekLow: 165,
+        fiftyTwoWeekHigh: 250,
+        asOf: "2026-12-19T12:00:00.000Z",
+        sourceUrl: `https://finance.yahoo.com/quote/${ticker}`,
+      }),
+      yahooPriceHistory: async (ticker) => ({
+        ticker,
+        marketTimeKnown: true,
+        marketSymbolKnown: true,
+        currency: "USD",
+        range: "1mo",
+        interval: "1d",
+        dates,
+        closes: dates.map((_, i) => 200 + i),
+        opens: dates.map(() => null),
+        highs: dates.map(() => null),
+        lows: dates.map(() => null),
+        volumes: dates.map(() => null),
+        perYear: 252,
+        asOf: "2026-12-19T12:00:00.000Z",
+        sourceUrl: `https://finance.yahoo.com/quote/${ticker}/history`,
+      }),
+    },
+    createRunner: (runnerOptions: AcpSessionRunnerOptions): AcpSessionRunnerLike =>
+      new AcpSessionRunner({
+        ...runnerOptions,
+        extraEnv: { ...runnerOptions.extraEnv, MOCK_ACP_SCENARIO: "research_overview_full" },
+      }),
+  });
+
+  try {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(bridge.baseUrl);
+    await page.getByTestId("research-prompt-input").fill("分析 AAPL 基本面、核心逻辑与主要风险");
+    await page.getByTestId("research-ticker-input").fill("AAPL");
+    await page.getByTestId("start-research-btn").click();
+
+    await expect(page.getByTestId("conversation-turn-1")).toHaveAttribute(
+      "data-turn-status",
+      "COMPLETED",
+    );
+
+    // 1. Open SaveThesisDialog from header action button
+    await page.getByTestId("header-save-thesis-btn").click();
+    await expect(page.getByTestId("save-thesis-symbol-input")).toHaveValue("AAPL");
+    await expect(page.getByTestId("save-thesis-watchlist-checkbox")).toBeChecked();
+
+    // Ensure at least one assumption exists if the mock overview didn't include one
+    const firstAssumption = page.getByTestId("save-thesis-assumption-input-0");
+    if ((await firstAssumption.count()) === 0) {
+      await page.getByTestId("save-thesis-add-assumption-btn").click();
+      await page
+        .getByTestId("save-thesis-assumption-input-0")
+        .fill("服务业务毛利率保持在 70% 以上");
+    }
+
+    await page.getByTestId("save-thesis-submit-btn").click();
+    await expect(page.getByTestId("save-thesis-submit-btn")).toHaveCount(0);
+
+    // 2. Watchlist pill displays in sidebar
+    await expect(page.getByTestId("watchlist-thesis-pill-AAPL")).toBeVisible();
+
+    // 3. Navigate to Thesis Library and toggle assumption to confirmed
+    await page.getByTestId("sidebar-theses-btn").click();
+    await expect(page.getByTestId("thesis-library-view")).toBeVisible();
+    await expect(page.getByTestId("thesis-detail-symbol")).toHaveText("AAPL");
+
+    const confirmAssumptionBtn = page.getByTestId("assumption-status-a1-confirmed");
+    await confirmAssumptionBtn.click();
+    await expect(confirmAssumptionBtn).toHaveAttribute("aria-pressed", "true");
+
+    // 4. Reload page to verify SQLite persistence
+    await page.reload();
+    await expect(page.getByTestId("thesis-library-view")).toBeVisible();
+    await expect(page.getByTestId("thesis-detail-symbol")).toHaveText("AAPL");
+    await expect(page.getByTestId("assumption-status-a1-confirmed")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    // 5. Archive with review outcome and note
+    await page.getByTestId("thesis-open-archive-btn").click();
+    await page.getByTestId("archive-outcome-right_logic_profit").click();
+    await page
+      .getByTestId("thesis-review-note-input")
+      .fill("服务业务高毛利假设兑现，纪律执行良好。");
+    await page.getByTestId("thesis-confirm-archive-btn").click();
+
+    await page.getByTestId("thesis-tab-archived").click();
+    await expect(page.getByTestId("thesis-archived-outcome")).toContainText("逻辑对赚钱");
+    await expect(page.getByTestId("thesis-archived-note")).toContainText(
+      "服务业务高毛利假设兑现，纪律执行良好。",
+    );
+  } finally {
+    await bridge.close();
+    ws.cleanup();
+  }
+});
+
+test("TC-E2E-02: one-click AI review launches a new research session with original thesis and kill criteria", async ({
+  page,
+}) => {
+  const ws = createTempWorkspace("anchor-thesis-e2e-02-");
+  const profiles = createMockAgentProfiles();
+  const capturedPrompts: string[] = [];
+  const dates = Array.from({ length: 30 }, (_, index) =>
+    new Date(Date.UTC(2026, 11, 20 - 29 + index)).toISOString().slice(0, 10),
+  );
+
+  // Pre-seed an active thesis directly in SQLite
+  const seedRepo = new AnchorRepository(ws.dbPath);
+  seedRepo.createThesis({
+    symbol: "AAPL",
+    name: "Apple Inc.",
+    rating: "buy",
+    coreClaim: "端侧 AI 换机周期与高毛利服务业务双轮驱动。",
+    assumptions: [{ id: "a1", text: "服务业务维持两位数增速", status: "confirmed" }],
+    killCriteria: ["服务营收连续两季同比下滑"],
+    baselinePrice: 200,
+    baselineCurrency: "USD",
+    baselineAt: "2026-12-19T10:00:00Z",
+    sourceSessionId: null,
+    sourceTurnId: null,
+  });
+  seedRepo.db.close();
+
+  const bridge = await startAnchorBridge({
+    port: 0,
+    dbPath: ws.dbPath,
+    credentialsPath: ws.credentialsPath,
+    discoveryHomeDir: ws.tempDir,
+    webDistDir: WEB_DIST_DIR,
+    agentProfiles: profiles,
+    detectAgents: createDetectAgents(profiles),
+    providers: {
+      yahooQuote: async (ticker) => ({
+        ticker,
+        marketTimeKnown: true,
+        marketSymbolKnown: true,
+        shortName: "Apple Inc.",
+        longName: "Apple Inc.",
+        currency: "USD",
+        price: 220,
+        changePercent: 1.5,
+        marketCap: 3400000000000,
+        trailingPE: 28.0,
+        fiftyTwoWeekLow: 165,
+        fiftyTwoWeekHigh: 250,
+        asOf: "2026-12-20T12:00:00.000Z",
+        sourceUrl: `https://finance.yahoo.com/quote/${ticker}`,
+      }),
+      yahooPriceHistory: async (ticker) => ({
+        ticker,
+        marketTimeKnown: true,
+        marketSymbolKnown: true,
+        currency: "USD",
+        range: "1mo",
+        interval: "1d",
+        dates,
+        closes: dates.map((_, i) => 200 + i),
+        opens: dates.map(() => null),
+        highs: dates.map(() => null),
+        lows: dates.map(() => null),
+        volumes: dates.map(() => null),
+        perYear: 252,
+        asOf: "2026-12-20T12:00:00.000Z",
+        sourceUrl: `https://finance.yahoo.com/quote/${ticker}/history`,
+      }),
+    },
+    createRunner: (runnerOptions: AcpSessionRunnerOptions): AcpSessionRunnerLike => {
+      const inner = new AcpSessionRunner({
+        ...runnerOptions,
+        extraEnv: { ...runnerOptions.extraEnv, MOCK_ACP_SCENARIO: "research_overview_full" },
+      });
+      return {
+        async run(prompt: string) {
+          capturedPrompts.push(prompt);
+          return inner.run(prompt);
+        },
+        async terminate() {
+          await inner.terminate();
+        },
+      };
+    },
+  });
+
+  try {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`${bridge.baseUrl}/theses`);
+
+    await expect(page.getByTestId("thesis-library-view")).toBeVisible();
+    await expect(page.getByTestId("thesis-detail-symbol")).toHaveText("AAPL");
+
+    await page.getByTestId("thesis-review-btn").click();
+    await expect(page.getByTestId("conversation-turn-1")).toHaveAttribute(
+      "data-turn-status",
+      "COMPLETED",
+    );
+
+    expect(capturedPrompts.length).toBeGreaterThanOrEqual(1);
+    expect(capturedPrompts[0]).toContain("端侧 AI 换机周期与高毛利服务业务双轮驱动");
+    expect(capturedPrompts[0]).toContain("服务营收连续两季同比下滑");
+    expect(capturedPrompts[0]).toContain("[已兑现]");
+  } finally {
+    await bridge.close();
+    ws.cleanup();
+  }
+});

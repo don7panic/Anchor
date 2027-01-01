@@ -10,6 +10,7 @@ import {
   type SessionTurn,
   type SkillGroup,
   type SkillSummary,
+  type ThesisRecord,
   WORKBENCH_SCHEMA_VERSION,
   type WorkbenchEvent,
 } from "@anchor/shared";
@@ -23,6 +24,7 @@ import {
   resetBridgeClient,
   useBridgeClient,
 } from "../src/composables/useBridgeClient.js";
+import { createAppRouter } from "../src/router.js";
 
 class MockWebSocket implements BridgeWebSocket {
   static instances: MockWebSocket[] = [];
@@ -1732,5 +1734,206 @@ describe("latest navigation wins", () => {
     expect(client.turns.value[0]?.status).toBe("RUNNING");
     expect(client.turnStreams.value[turnId]?.clarification?.status).toBe("answered");
     client.disconnect();
+  });
+});
+
+describe("thesis library client & routes", () => {
+  beforeEach(() => {
+    MockWebSocket.instances = [];
+    resetBridgeClient();
+  });
+
+  afterEach(() => {
+    resetBridgeClient();
+  });
+
+  it("listTheses({ silent: true }) skips isLoading and preserves apiError on failure", async () => {
+    let releasePending: (() => void) | null = null;
+    let markStarted: (() => void) | null = null;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    let mode: "http-error" | "network-error" = "http-error";
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/auth/session") return new Response(null, { status: 204 });
+      if (url === "/api/theses") {
+        if (mode === "http-error") {
+          markStarted?.();
+          await new Promise<void>((resolve) => {
+            releasePending = resolve;
+          });
+          return makeResponse({ error: "逻辑库不可用" }, 500);
+        }
+        throw new Error("Network down");
+      }
+      return makeResponse({ message: "Not found" }, 404);
+    });
+
+    const client = createBridgeClient({
+      fetchImpl,
+      WebSocketImpl: MockWebSocket as unknown as WebSocketConstructor,
+    });
+    client.apiError.value = "既有前台错误";
+
+    const pending = client.listTheses({ silent: true });
+    await started;
+    expect(client.isLoading.value).toBe(false);
+    expect(client.apiError.value).toBe("既有前台错误");
+
+    releasePending?.();
+    await expect(pending).rejects.toThrow("逻辑库不可用");
+    expect(client.isLoading.value).toBe(false);
+    expect(client.apiError.value).toBe("既有前台错误");
+
+    mode = "network-error";
+    await expect(client.listTheses({ silent: true })).rejects.toThrow("Network down");
+    expect(client.isLoading.value).toBe(false);
+    expect(client.apiError.value).toBe("既有前台错误");
+    client.disconnect();
+  });
+
+  it("supports thesis CRUD with updatedAt descending sync and filtered list queries", async () => {
+    const older: ThesisRecord = {
+      id: "thesis_001",
+      symbol: "AAPL",
+      name: "Apple",
+      rating: "buy",
+      coreClaim: "服务收入增速稳健",
+      assumptions: [{ id: "a1", text: "毛利率维持高位", status: "pending", note: null }],
+      killCriteria: ["服务增速低于 8%"],
+      baselinePrice: 190,
+      baselineCurrency: "USD",
+      baselineAt: "2026-12-01T10:00:00.000Z",
+      sourceSessionId: null,
+      sourceTurnId: null,
+      status: "active",
+      reviewOutcome: null,
+      reviewNote: null,
+      createdAt: "2026-12-01T10:00:00.000Z",
+      updatedAt: "2026-12-01T10:00:00.000Z",
+      archivedAt: null,
+    };
+    const newer: ThesisRecord = {
+      ...older,
+      id: "thesis_002",
+      symbol: "NVDA",
+      name: "NVIDIA",
+      coreClaim: "数据中心需求延续",
+      createdAt: "2026-12-05T10:00:00.000Z",
+      updatedAt: "2026-12-05T10:00:00.000Z",
+    };
+    const created: ThesisRecord = {
+      ...older,
+      id: "thesis_003",
+      symbol: "MSFT",
+      name: "Microsoft",
+      coreClaim: "Copilot 渗透提升",
+      createdAt: "2026-12-03T10:00:00.000Z",
+      updatedAt: "2026-12-03T10:00:00.000Z",
+    };
+    const updatedOlder: ThesisRecord = {
+      ...older,
+      assumptions: [{ id: "a1", text: "毛利率维持高位", status: "confirmed", note: null }],
+      updatedAt: "2026-12-10T10:00:00.000Z",
+    };
+
+    const requests: Array<{ url: string; method: string; body?: unknown }> = [];
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/auth/session") return new Response(null, { status: 204 });
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      requests.push({ url, method, ...(body !== undefined ? { body } : {}) });
+
+      if (url === "/api/theses?status=active&symbol=AAPL" && method === "GET") {
+        return makeResponse({ theses: [older] });
+      }
+      if (url === "/api/theses" && method === "GET") {
+        return makeResponse({ theses: [older, newer] });
+      }
+      if (url === "/api/theses" && method === "POST") {
+        return makeResponse({ thesis: created }, 201);
+      }
+      if (url === "/api/theses/thesis_001" && method === "PATCH") {
+        return makeResponse({ thesis: updatedOlder });
+      }
+      if (url === "/api/theses/thesis_002" && method === "DELETE") {
+        return makeResponse({ id: "thesis_002", deleted: true });
+      }
+      if (url === "/api/theses/thesis_003" && method === "DELETE") {
+        return makeResponse({ id: "thesis_003", deleted: false });
+      }
+      return makeResponse({ message: "Not found" }, 404);
+    });
+
+    const client = createBridgeClient({
+      fetchImpl,
+      WebSocketImpl: MockWebSocket as unknown as WebSocketConstructor,
+    });
+    client.apiError.value = "保留错误";
+
+    const silentLoaded = await client.listTheses({ silent: true });
+    expect(silentLoaded.map((item) => item.id)).toEqual(["thesis_002", "thesis_001"]);
+    expect(client.theses.value.map((item) => item.id)).toEqual(["thesis_002", "thesis_001"]);
+    expect(client.apiError.value).toBe("保留错误");
+
+    const filtered = await client.listTheses({ status: "active", symbol: " aapl " });
+    expect(filtered.map((item) => item.id)).toEqual(["thesis_001"]);
+    expect(requests.at(-1)).toEqual({
+      url: "/api/theses?status=active&symbol=AAPL",
+      method: "GET",
+    });
+    expect(client.apiError.value).toBeNull();
+
+    // Restore full list before verifying create/update ordering
+    await client.listTheses();
+    const createRes = await client.createThesis({
+      symbol: "MSFT",
+      name: "Microsoft",
+      rating: "buy",
+      coreClaim: "Copilot 渗透提升",
+      assumptions: [{ id: "a1", text: "毛利率维持高位", status: "pending", note: null }],
+      killCriteria: ["服务增速低于 8%"],
+      baselinePrice: 190,
+      baselineCurrency: "USD",
+      baselineAt: "2026-12-03T10:00:00.000Z",
+    });
+    expect(createRes.id).toBe("thesis_003");
+    expect(client.theses.value.map((item) => item.id)).toEqual([
+      "thesis_002",
+      "thesis_003",
+      "thesis_001",
+    ]);
+
+    const patchRes = await client.updateThesis("thesis_001", {
+      assumptions: [{ id: "a1", text: "毛利率维持高位", status: "confirmed", note: null }],
+    });
+    expect(patchRes.assumptions[0]?.status).toBe("confirmed");
+    expect(client.theses.value.map((item) => item.id)).toEqual([
+      "thesis_001",
+      "thesis_002",
+      "thesis_003",
+    ]);
+
+    const delRes = await client.deleteThesis("thesis_002");
+    expect(delRes).toEqual({ id: "thesis_002", deleted: true });
+    expect(client.theses.value.map((item) => item.id)).toEqual(["thesis_001", "thesis_003"]);
+
+    const notDeleted = await client.deleteThesis("thesis_003");
+    expect(notDeleted).toEqual({ id: "thesis_003", deleted: false });
+    expect(client.theses.value.map((item) => item.id)).toEqual(["thesis_001", "thesis_003"]);
+    client.disconnect();
+  });
+
+  it("resolves /theses and /theses/:id routes in createAppRouter()", async () => {
+    const router = createAppRouter();
+    await router.push("/theses");
+    expect(router.currentRoute.value.name).toBe("theses");
+    expect(router.currentRoute.value.path).toBe("/theses");
+
+    await router.push("/theses/thesis_abc123");
+    expect(router.currentRoute.value.name).toBe("thesis");
+    expect(router.currentRoute.value.params.id).toBe("thesis_abc123");
   });
 });
