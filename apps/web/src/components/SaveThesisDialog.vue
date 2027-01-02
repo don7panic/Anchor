@@ -29,31 +29,33 @@ const MAX_LIST_ITEMS = 10;
 const RATING_OPTIONS: ReadonlyArray<{
   value: ThesisRating;
   label: string;
-  activeClass: string;
+  dotClass: string;
 }> = [
   {
     value: "buy",
     label: "买入",
-    activeClass: "border-bull/50 bg-bull/10 text-bull",
+    dotClass: "bg-emerald-500",
   },
   {
     value: "hold",
     label: "持有",
-    activeClass: "border-primary/50 bg-primary/10 text-primary",
+    dotClass: "bg-teal-500",
   },
   {
     value: "neutral",
     label: "中性",
-    activeClass: "border-border bg-secondary text-foreground",
+    dotClass: "bg-slate-400",
   },
   {
     value: "avoid",
     label: "回避",
-    activeClass: "border-bear/50 bg-bear/10 text-bear",
+    dotClass: "bg-rose-500",
   },
 ];
 
 const CURRENCY_SUGGESTIONS = ["USD", "HKD", "CNY", "USDT", "EUR", "GBP", "JPY", "SGD"] as const;
+const ITEM_COUNTER_THRESHOLD = 240;
+const NAME_COUNTER_THRESHOLD = 160;
 
 interface EditableAssumption {
   id: string;
@@ -283,11 +285,13 @@ function handleSubmit(): void {
   <Dialog :open="open" @update:open="handleOpenChange">
     <DialogContent
       data-testid="save-thesis-dialog"
-      class="flex max-h-[88vh] max-w-2xl flex-col gap-0 overflow-hidden p-0"
+      class="flex max-h-[88vh] max-w-[calc(100vw-2rem)] flex-col gap-0 overflow-hidden rounded-[12px] border border-border/70 bg-background p-0 shadow-2xl sm:max-w-[660px] sm:rounded-[12px]"
     >
-      <DialogHeader class="border-b border-border/70 px-6 py-4">
-        <DialogTitle class="text-base font-semibold">沉淀投资逻辑卡</DialogTitle>
-        <DialogDescription class="text-xs text-muted-foreground">
+      <DialogHeader class="space-y-1 border-b border-border/50 px-6 pb-4 pt-5">
+        <DialogTitle class="text-[15px] font-semibold tracking-tight text-foreground">
+          沉淀投资逻辑卡
+        </DialogTitle>
+        <DialogDescription class="text-xs leading-relaxed text-muted-foreground">
           保存当前研判的核心逻辑、关键假设与失效红线，便于后续持续跟踪与复盘。
         </DialogDescription>
       </DialogHeader>
@@ -296,108 +300,101 @@ function handleSubmit(): void {
         class="flex min-h-0 flex-1 flex-col"
         @submit.prevent="handleSubmit"
       >
-        <div class="min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-4">
+        <div class="min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-5">
           <Alert
             v-if="displayedError"
             variant="destructive"
             data-testid="save-thesis-error"
             :description="displayedError"
-            class="py-3"
+            class="rounded-[8px] py-3"
           />
 
-          <!-- 标的与名称 -->
-          <div class="grid gap-3 sm:grid-cols-2">
-            <div class="space-y-1.5">
-              <label for="thesis-symbol" class="text-xs font-medium text-foreground">
-                标的代码 <span class="text-destructive">*</span>
-              </label>
-              <Input
-                id="thesis-symbol"
-                v-model="symbol"
-                data-testid="save-thesis-symbol-input"
-                placeholder="例如 AAPL、0700.HK"
-                autocomplete="off"
-                class="h-9 font-mono uppercase"
-                :disabled="saving"
-              />
-            </div>
-
-            <div class="space-y-1.5">
-              <div class="flex items-center justify-between">
-                <label for="thesis-name" class="text-xs font-medium text-foreground">
-                  标的名称（选填）
-                </label>
-                <span class="text-[11px] tabular-nums text-muted-foreground">
-                  {{ name.length }}/{{ MAX_NAME_LENGTH }}
-                </span>
+          <!-- 标的元数据与基准价（单层紧凑 12 列网格，像素级对齐） -->
+          <div class="space-y-2">
+            <div class="grid grid-cols-12 gap-x-3 gap-y-3">
+              <div class="col-span-5 space-y-1.5 sm:col-span-3">
+                <div class="flex h-5 items-center justify-between">
+                  <label
+                    for="thesis-symbol"
+                    class="text-[11px] font-medium text-muted-foreground"
+                  >
+                    标的代码 <span class="text-destructive">*</span>
+                  </label>
+                </div>
+                <Input
+                  id="thesis-symbol"
+                  v-model="symbol"
+                  data-testid="save-thesis-symbol-input"
+                  placeholder="AAPL / 0700.HK"
+                  autocomplete="off"
+                  class="h-9 rounded-[8px] border-border/80 bg-background/80 px-3 font-mono text-[13px] font-medium uppercase shadow-none placeholder:text-muted-foreground/55 focus-visible:border-primary/50 focus-visible:ring-2 focus-visible:ring-primary/15 focus-visible:ring-offset-0"
+                  :disabled="saving"
+                />
               </div>
-              <Input
-                id="thesis-name"
-                v-model="name"
-                data-testid="save-thesis-name-input"
-                placeholder="例如 Apple Inc."
-                :maxlength="MAX_NAME_LENGTH"
-                class="h-9"
-                :disabled="saving"
-              />
-            </div>
-          </div>
 
-          <!-- 评级选择 -->
-          <div class="space-y-1.5">
-            <span class="text-xs font-medium text-foreground">投资评级</span>
-            <div class="grid grid-cols-4 gap-2" role="radiogroup" aria-label="投资评级">
-              <button
-                v-for="option in RATING_OPTIONS"
-                :key="option.value"
-                type="button"
-                role="radio"
-                :aria-checked="rating === option.value"
-                :data-testid="`save-thesis-rating-${option.value}`"
-                :disabled="saving"
-                class="rounded-md border px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                :class="
-                  rating === option.value
-                    ? option.activeClass
-                    : 'border-border/70 bg-background text-muted-foreground hover:bg-accent/50 hover:text-foreground'
-                "
-                @click="rating = option.value"
-              >
-                {{ option.label }}
-              </button>
-            </div>
-          </div>
+              <div class="col-span-7 space-y-1.5 sm:col-span-4">
+                <div class="flex h-5 items-center justify-between gap-2">
+                  <label
+                    for="thesis-name"
+                    class="truncate text-[11px] font-medium text-muted-foreground"
+                  >
+                    标的名称
+                  </label>
+                  <span
+                    v-if="name.length >= NAME_COUNTER_THRESHOLD"
+                    class="shrink-0 text-[10px] tabular-nums text-muted-foreground/80"
+                  >
+                    {{ name.length }}/{{ MAX_NAME_LENGTH }}
+                  </span>
+                </div>
+                <Input
+                  id="thesis-name"
+                  v-model="name"
+                  data-testid="save-thesis-name-input"
+                  placeholder="Apple Inc."
+                  :maxlength="MAX_NAME_LENGTH"
+                  class="h-9 rounded-[8px] border-border/80 bg-background/80 px-3 text-[13px] shadow-none placeholder:text-muted-foreground/55 focus-visible:border-primary/50 focus-visible:ring-2 focus-visible:ring-primary/15 focus-visible:ring-offset-0"
+                  :disabled="saving"
+                />
+              </div>
 
-          <!-- 基准价与币种 -->
-          <div class="space-y-1.5 rounded-lg border border-border/70 bg-muted/25 p-3">
-            <div class="grid gap-3 sm:grid-cols-2">
-              <div class="space-y-1">
-                <label for="thesis-baseline-price" class="text-xs font-medium text-foreground">
-                  研判基准价（选填）
-                </label>
+              <div class="col-span-7 space-y-1.5 sm:col-span-3">
+                <div class="flex h-5 items-center justify-between">
+                  <label
+                    for="thesis-baseline-price"
+                    class="text-[11px] font-medium text-muted-foreground"
+                  >
+                    研判基准价
+                  </label>
+                </div>
                 <Input
                   id="thesis-baseline-price"
                   v-model="baselinePriceText"
                   data-testid="save-thesis-baseline-price-input"
                   type="text"
                   inputmode="decimal"
-                  placeholder="例如 185.50"
-                  class="h-9 tabular-nums"
+                  placeholder="185.50"
+                  class="h-9 rounded-[8px] border-border/80 bg-background/80 px-3 font-mono text-[13px] tabular-nums shadow-none placeholder:text-muted-foreground/55 focus-visible:border-primary/50 focus-visible:ring-2 focus-visible:ring-primary/15 focus-visible:ring-offset-0"
                   :disabled="saving"
                 />
               </div>
 
-              <div class="space-y-1">
-                <label for="thesis-baseline-currency" class="text-xs font-medium text-foreground">
-                  基准币种（选填）
-                </label>
+              <div class="col-span-5 space-y-1.5 sm:col-span-2">
+                <div class="flex h-5 items-center justify-between">
+                  <label
+                    for="thesis-baseline-currency"
+                    class="text-[11px] font-medium text-muted-foreground"
+                  >
+                    基准币种
+                  </label>
+                </div>
                 <Input
                   id="thesis-baseline-currency"
                   v-model="baselineCurrency"
                   data-testid="save-thesis-baseline-currency-input"
                   list="thesis-currency-list"
-                  placeholder="例如 USD / HKD / CNY"
-                  class="h-9 font-mono uppercase"
+                  placeholder="USD"
+                  class="h-9 rounded-[8px] border-border/80 bg-background/80 px-2.5 font-mono text-[13px] uppercase shadow-none placeholder:text-muted-foreground/55 focus-visible:border-primary/50 focus-visible:ring-2 focus-visible:ring-primary/15 focus-visible:ring-offset-0"
                   :disabled="saving"
                 />
                 <datalist id="thesis-currency-list">
@@ -409,22 +406,62 @@ function handleSubmit(): void {
                 </datalist>
               </div>
             </div>
+
             <p
               data-testid="save-thesis-baseline-hint"
-              class="text-[11px]"
+              class="text-[11px] leading-snug"
               :class="
                 baselinePairHint.tone === 'warning'
                   ? 'font-medium text-destructive'
-                  : 'text-muted-foreground'
+                  : 'text-muted-foreground/80'
               "
             >
               {{ baselinePairHint.text }}
             </p>
           </div>
 
-          <!-- 核心逻辑 -->
+          <!-- 投资评级（Segmented Control） -->
           <div class="space-y-1.5">
-            <div class="flex items-center justify-between">
+            <div class="flex h-5 items-center">
+              <span class="text-[11px] font-medium text-muted-foreground">投资评级</span>
+            </div>
+            <div
+              class="grid grid-cols-4 gap-1 rounded-[8px] border border-border/50 bg-muted/60 p-1"
+              role="radiogroup"
+              aria-label="投资评级"
+            >
+              <button
+                v-for="option in RATING_OPTIONS"
+                :key="option.value"
+                type="button"
+                role="radio"
+                :aria-checked="rating === option.value"
+                :data-testid="`save-thesis-rating-${option.value}`"
+                :disabled="saving"
+                class="inline-flex items-center justify-center gap-1.5 rounded-[6px] py-1.5 text-xs font-medium transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+                :class="
+                  rating === option.value
+                    ? 'bg-background text-foreground shadow-sm ring-1 ring-border/70'
+                    : 'text-muted-foreground hover:text-foreground'
+                "
+                @click="rating = option.value"
+              >
+                <span
+                  class="size-1.5 shrink-0 rounded-full transition-opacity"
+                  :class="[
+                    option.dotClass,
+                    rating === option.value ? 'opacity-100' : 'opacity-45',
+                  ]"
+                  aria-hidden="true"
+                />
+                {{ option.label }}
+              </button>
+            </div>
+          </div>
+
+          <!-- 核心逻辑 -->
+          <div class="space-y-1.5 border-t border-border/50 pt-5">
+            <div class="flex h-5 items-center justify-between">
               <label for="thesis-core-claim" class="text-xs font-medium text-foreground">
                 核心逻辑 <span class="text-destructive">*</span>
               </label>
@@ -434,7 +471,7 @@ function handleSubmit(): void {
                 :class="
                   coreClaim.length > MAX_CORE_CLAIM_LENGTH
                     ? 'font-medium text-destructive'
-                    : 'text-muted-foreground'
+                    : 'text-muted-foreground/80'
                 "
               >
                 {{ coreClaim.length }} / {{ MAX_CORE_CLAIM_LENGTH }}
@@ -447,25 +484,25 @@ function handleSubmit(): void {
               :maxlength="MAX_CORE_CLAIM_LENGTH"
               rows="4"
               placeholder="概括本次研判最核心的投资论点与驱动因素..."
-              class="resize-y text-sm leading-relaxed"
+              class="min-h-[108px] resize-y rounded-[8px] border-border/80 bg-background/80 px-3.5 py-2.5 text-[13.5px] leading-relaxed shadow-none placeholder:text-muted-foreground/55 focus-visible:border-primary/50 focus-visible:ring-2 focus-visible:ring-primary/15 focus-visible:ring-offset-0"
               :disabled="saving"
             />
           </div>
 
           <!-- 支撑假设 -->
-          <div class="space-y-2">
+          <div class="space-y-2.5 border-t border-border/50 pt-5">
             <div class="flex items-center justify-between">
-              <span class="text-xs font-medium text-foreground">
-                支撑假设
-                <span class="ml-1 font-normal tabular-nums text-muted-foreground">
-                  ({{ assumptions.length }}/{{ MAX_LIST_ITEMS }})
+              <div class="flex items-baseline gap-1.5">
+                <span class="text-xs font-medium text-foreground">支撑假设</span>
+                <span class="font-mono text-[11px] tabular-nums text-muted-foreground/80">
+                  {{ assumptions.length }}/{{ MAX_LIST_ITEMS }}
                 </span>
-              </span>
+              </div>
               <Button
                 type="button"
-                variant="outline"
+                variant="ghost"
                 size="sm"
-                class="h-7 px-2.5 text-xs"
+                class="h-7 gap-1 rounded-[6px] px-2 text-xs font-medium text-muted-foreground hover:bg-muted/70 hover:text-foreground"
                 data-testid="save-thesis-add-assumption-btn"
                 :disabled="saving || assumptions.length >= MAX_LIST_ITEMS"
                 @click="addAssumption"
@@ -475,7 +512,10 @@ function handleSubmit(): void {
               </Button>
             </div>
 
-            <p v-if="assumptions.length === 0" class="text-xs text-muted-foreground">
+            <p
+              v-if="assumptions.length === 0"
+              class="rounded-[8px] border border-dashed border-border/60 bg-muted/15 px-3.5 py-2.5 text-xs text-muted-foreground"
+            >
               暂无支撑假设，可点击「添加假设」补充需要持续跟踪的关键前提。
             </p>
 
@@ -483,29 +523,35 @@ function handleSubmit(): void {
               <div
                 v-for="(item, index) in assumptions"
                 :key="item.id"
-                class="flex items-start gap-2"
+                class="group flex items-start gap-2.5"
               >
-                <span class="mt-2 w-5 shrink-0 text-right font-mono text-xs text-muted-foreground">
-                  {{ index + 1 }}.
+                <span
+                  class="mt-2.5 w-5 shrink-0 text-right font-mono text-[11px] font-medium tabular-nums text-muted-foreground/65"
+                >
+                  {{ String(index + 1).padStart(2, "0") }}
                 </span>
-                <div class="min-w-0 flex-1 space-y-0.5">
-                  <Input
+                <div class="relative min-w-0 flex-1">
+                  <Textarea
                     v-model="item.text"
+                    rows="2"
                     :data-testid="`save-thesis-assumption-input-${index}`"
                     :maxlength="MAX_ITEM_TEXT_LENGTH"
                     placeholder="输入可验证的关键假设（最多 300 字）"
-                    class="h-9 text-xs"
+                    class="min-h-[54px] resize-none rounded-[8px] border-border/80 bg-background/80 px-3 py-2 text-[13px] leading-relaxed shadow-none placeholder:text-muted-foreground/55 focus-visible:border-primary/50 focus-visible:ring-2 focus-visible:ring-primary/15 focus-visible:ring-offset-0"
                     :disabled="saving"
                   />
-                  <div class="text-right text-[10px] tabular-nums text-muted-foreground">
+                  <span
+                    v-if="item.text.length >= ITEM_COUNTER_THRESHOLD"
+                    class="pointer-events-none absolute bottom-1.5 right-2.5 rounded bg-background/90 px-1 text-[10px] tabular-nums text-muted-foreground"
+                  >
                     {{ item.text.length }}/{{ MAX_ITEM_TEXT_LENGTH }}
-                  </div>
+                  </span>
                 </div>
                 <Button
                   type="button"
                   variant="ghost"
                   size="icon"
-                  class="mt-0.5 size-8 shrink-0 text-muted-foreground hover:text-destructive"
+                  class="mt-1 size-7 shrink-0 rounded-[6px] text-muted-foreground opacity-35 transition-opacity hover:bg-destructive/10 hover:text-destructive group-hover:opacity-100 focus-visible:opacity-100"
                   :data-testid="`save-thesis-remove-assumption-${index}`"
                   :aria-label="`删除第 ${index + 1} 条假设`"
                   :disabled="saving"
@@ -518,19 +564,20 @@ function handleSubmit(): void {
           </div>
 
           <!-- 失效红线 -->
-          <div class="space-y-2">
+          <div class="space-y-2.5 border-t border-border/50 pt-5">
             <div class="flex items-center justify-between">
-              <span class="text-xs font-medium text-foreground">
-                失效红线
-                <span class="ml-1 font-normal tabular-nums text-muted-foreground">
-                  ({{ killCriteria.length }}/{{ MAX_LIST_ITEMS }})
+              <div class="flex items-center gap-1.5">
+                <span class="size-1.5 rounded-full bg-rose-500/80" aria-hidden="true" />
+                <span class="text-xs font-medium text-foreground">失效红线</span>
+                <span class="font-mono text-[11px] tabular-nums text-muted-foreground/80">
+                  {{ killCriteria.length }}/{{ MAX_LIST_ITEMS }}
                 </span>
-              </span>
+              </div>
               <Button
                 type="button"
-                variant="outline"
+                variant="ghost"
                 size="sm"
-                class="h-7 px-2.5 text-xs"
+                class="h-7 gap-1 rounded-[6px] px-2 text-xs font-medium text-muted-foreground hover:bg-muted/70 hover:text-foreground"
                 data-testid="save-thesis-add-kill-btn"
                 :disabled="saving || killCriteria.length >= MAX_LIST_ITEMS"
                 @click="addKillCriterion"
@@ -540,7 +587,10 @@ function handleSubmit(): void {
               </Button>
             </div>
 
-            <p v-if="killCriteria.length === 0" class="text-xs text-muted-foreground">
+            <p
+              v-if="killCriteria.length === 0"
+              class="rounded-[8px] border border-dashed border-border/60 bg-muted/15 px-3.5 py-2.5 text-xs text-muted-foreground"
+            >
               暂无失效红线，建议明确触发止损或推翻逻辑的客观条件。
             </p>
 
@@ -548,29 +598,35 @@ function handleSubmit(): void {
               <div
                 v-for="(item, index) in killCriteria"
                 :key="item.key"
-                class="flex items-start gap-2"
+                class="group flex items-start gap-2.5"
               >
-                <span class="mt-2 w-5 shrink-0 text-right font-mono text-xs text-muted-foreground">
-                  {{ index + 1 }}.
+                <span
+                  class="mt-2.5 w-5 shrink-0 text-right font-mono text-[11px] font-medium tabular-nums text-rose-500/75"
+                >
+                  {{ String(index + 1).padStart(2, "0") }}
                 </span>
-                <div class="min-w-0 flex-1 space-y-0.5">
-                  <Input
+                <div class="relative min-w-0 flex-1">
+                  <Textarea
                     v-model="item.text"
+                    rows="2"
                     :data-testid="`save-thesis-kill-input-${index}`"
                     :maxlength="MAX_ITEM_TEXT_LENGTH"
                     placeholder="例如：核心业务营收连续两季同比下滑（最多 300 字）"
-                    class="h-9 text-xs"
+                    class="min-h-[54px] resize-none rounded-[8px] border-border/80 border-l-2 border-l-rose-500/40 bg-background/80 px-3 py-2 text-[13px] leading-relaxed shadow-none placeholder:text-muted-foreground/55 focus-visible:border-rose-500/50 focus-visible:ring-2 focus-visible:ring-rose-500/15 focus-visible:ring-offset-0"
                     :disabled="saving"
                   />
-                  <div class="text-right text-[10px] tabular-nums text-muted-foreground">
+                  <span
+                    v-if="item.text.length >= ITEM_COUNTER_THRESHOLD"
+                    class="pointer-events-none absolute bottom-1.5 right-2.5 rounded bg-background/90 px-1 text-[10px] tabular-nums text-muted-foreground"
+                  >
                     {{ item.text.length }}/{{ MAX_ITEM_TEXT_LENGTH }}
-                  </div>
+                  </span>
                 </div>
                 <Button
                   type="button"
                   variant="ghost"
                   size="icon"
-                  class="mt-0.5 size-8 shrink-0 text-muted-foreground hover:text-destructive"
+                  class="mt-1 size-7 shrink-0 rounded-[6px] text-muted-foreground opacity-35 transition-opacity hover:bg-destructive/10 hover:text-destructive group-hover:opacity-100 focus-visible:opacity-100"
                   :data-testid="`save-thesis-remove-kill-${index}`"
                   :aria-label="`删除第 ${index + 1} 条失效红线`"
                   :disabled="saving"
@@ -584,7 +640,7 @@ function handleSubmit(): void {
         </div>
 
         <DialogFooter
-          class="flex flex-col gap-3 border-t border-border/70 bg-muted/20 px-6 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+          class="flex flex-col gap-3 border-t border-border/60 bg-muted/20 px-6 py-3.5 sm:flex-row sm:items-center sm:justify-between"
         >
           <div class="flex items-center">
             <span
@@ -603,7 +659,7 @@ function handleSubmit(): void {
                 v-model="addToWatchlist"
                 type="checkbox"
                 data-testid="save-thesis-watchlist-checkbox"
-                class="size-4 rounded border-input accent-primary"
+                class="size-3.5 rounded-[4px] border-input accent-primary"
                 :disabled="saving"
               />
               同步加入自选观察
@@ -615,6 +671,7 @@ function handleSubmit(): void {
               type="button"
               variant="outline"
               size="sm"
+              class="h-8 rounded-[8px] border-border/80 px-3.5 text-xs font-medium"
               data-testid="save-thesis-cancel-btn"
               :disabled="saving"
               @click="handleOpenChange(false)"
@@ -624,6 +681,7 @@ function handleSubmit(): void {
             <Button
               type="submit"
               size="sm"
+              class="h-8 rounded-[8px] px-4 text-xs font-medium shadow-sm"
               data-testid="save-thesis-submit-btn"
               :disabled="saving"
             >
