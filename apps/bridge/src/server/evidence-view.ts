@@ -259,6 +259,16 @@ const computeFields = [
   "last_end",
   "discount_factor",
   "present_value",
+  "discount_pct",
+  "terminal_growth_pct",
+  "net_debt",
+  "shares",
+  "market_cap",
+  "mid_year",
+  "base",
+  "stages",
+  "years",
+  "growth_pct",
 ];
 const numericString = /^-?\d{1,22}(?:\.\d{1,16})?%?$/;
 const dateString = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?$/;
@@ -287,6 +297,7 @@ const dateFields = new Set([
 function project(value: unknown, fields: readonly string[], depth = 0, field = ""): unknown {
   if (depth > 5) return undefined;
   if (field === "alignmentDroppedDates") return typeof value === "boolean" ? value : undefined;
+  if (field === "mid_year") return typeof value === "boolean" ? value : undefined;
   if (field === "priceBasis")
     return typeof value === "string" &&
       ["provider_close", "unadjusted", "split_dividend_adjusted", "unknown"].includes(value)
