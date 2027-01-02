@@ -340,6 +340,7 @@ export function researchReportView(
   const structured = hasVerdict || hasAnalysts || hasDebate || hasRisk;
   return {
     // A version-only overview or one with no usable modules must leave the Markdown visible.
+    valid,
     structured,
     hasVerdict,
     hasAnalysts,
