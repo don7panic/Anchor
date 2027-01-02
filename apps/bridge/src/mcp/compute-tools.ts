@@ -681,7 +681,17 @@ function executeQuantDcf(
     ok: true,
     source: "quant:dcf",
     title: "DCF Valuation",
-    computed: dcf,
+    computed: {
+      ...dcf,
+      discount_pct: parsed.discount_pct,
+      terminal_growth_pct: parsed.terminal_growth_pct,
+      net_debt: parsed.net_debt,
+      mid_year: parsed.mid_year === true,
+      ...(parsed.shares !== undefined ? { shares: parsed.shares } : {}),
+      ...(parsed.market_cap !== undefined ? { market_cap: parsed.market_cap } : {}),
+      ...(parsed.base !== undefined ? { base: parsed.base } : {}),
+      ...(parsed.stages !== undefined ? { stages: parsed.stages } : {}),
+    },
     inputEvidenceIds: inputs,
   };
 }
