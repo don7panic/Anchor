@@ -1534,3 +1534,66 @@ it("EV-03: keeps ths_fuyao:* outbound evidence strictly rawPayload: null without
   expect(frozen.frozenEvidence[0]?.rawPayload).toBeNull();
   expect(frozen.frozenEvidence[0]?.url).toBeNull();
 });
+
+it("DCF-04: allows validated DCF input fields and strips malicious or invalid fields", () => {
+  const validDcfRecord: EvidenceRecord = {
+    ...record,
+    kind: "compute",
+    source: "quant:dcf",
+    rawPayload: {
+      enterprise_value: 20_000,
+      equity_value: 20_200,
+      discount_pct: 9.5,
+      terminal_growth_pct: 2.5,
+      net_debt: -200,
+      shares: 100,
+      market_cap: 15_000,
+      mid_year: true,
+      base: 1000,
+      stages: [
+        { years: 3, growth_pct: 8, note: "<script>alert(1)</script>" },
+        { years: 2, growth_pct: 5 },
+      ],
+      note: "<script>alert(1)</script>",
+      unknownField: "should-be-dropped",
+    },
+  };
+
+  expect(evidenceView(validDcfRecord).rawPayload).toEqual({
+    enterprise_value: 20_000,
+    equity_value: 20_200,
+    discount_pct: 9.5,
+    terminal_growth_pct: 2.5,
+    net_debt: -200,
+    shares: 100,
+    market_cap: 15_000,
+    mid_year: true,
+    base: 1000,
+    stages: [
+      { years: 3, growth_pct: 8 },
+      { years: 2, growth_pct: 5 },
+    ],
+  });
+
+  const invalidMidYearRecord: EvidenceRecord = {
+    ...validDcfRecord,
+    rawPayload: {
+      enterprise_value: 20_000,
+      discount_pct: 9.5,
+      terminal_growth_pct: 2.5,
+      net_debt: -200,
+      mid_year: "yes",
+      note: "<script>",
+    },
+  };
+
+  const projectedInvalid = evidenceView(invalidMidYearRecord).rawPayload;
+  expect(projectedInvalid).toEqual({
+    enterprise_value: 20_000,
+    discount_pct: 9.5,
+    terminal_growth_pct: 2.5,
+    net_debt: -200,
+  });
+  expect(projectedInvalid).not.toHaveProperty("mid_year");
+  expect(projectedInvalid).not.toHaveProperty("note");
+});

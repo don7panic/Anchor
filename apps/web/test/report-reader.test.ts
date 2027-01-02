@@ -1140,4 +1140,237 @@ describe("ReportReader, CitationDrawer & Workbench Views", () => {
     expect(headerText).not.toContain("ZDR");
     expect(headerText).not.toContain("Codex");
   });
+
+  it("FIN-09: renders FinancialTrendChart alongside QuantSummaryPanel in overview and opens citation drawer on badge click", async () => {
+    const finEv = makeEvidence({
+      evidenceId: "ev_f0900001",
+      sessionId: "sess_fin_09",
+      kind: "data",
+      source: "eastmoney:fundamentals",
+      title: "600519.SH 财务摘要",
+      rawPayload: {
+        market: "a_share",
+        ticker: "600519.SH",
+        name: "贵州茅台",
+        reportingCurrency: "CNY",
+        periods: [
+          {
+            reportDate: "2022-12-31",
+            reportType: "2022年报",
+            revenue: 127_554_000_000,
+            revenueYoY: 16.53,
+            netProfit: 62_716_000_000,
+            netProfitYoY: 19.55,
+          },
+          {
+            reportDate: "2023-12-31",
+            reportType: "2023年报",
+            revenue: 150_560_000_000,
+            revenueYoY: 18.04,
+            netProfit: 74_734_000_000,
+            netProfitYoY: 19.16,
+          },
+          {
+            reportDate: "2024-12-31",
+            reportType: "2024年报",
+            revenue: 174_144_000_000,
+            revenueYoY: 15.66,
+            netProfit: 86_228_000_000,
+            netProfitYoY: 15.38,
+          },
+        ],
+      },
+    });
+    const dcfEv = makeEvidence({
+      evidenceId: "ev_d0900001",
+      sessionId: "sess_fin_09",
+      kind: "compute",
+      source: "quant:dcf",
+      title: "DCF 估值模型 (600519.SH)",
+      rawPayload: {
+        enterprise_value: 2_300_000_000_000,
+        equity_value: 2_450_000_000_000,
+        per_share: 1950.25,
+        vs_market_cap_pct: 18.4,
+        terminal_share_pct: 64.2,
+      },
+    });
+    const bundle: ReportBundle = {
+      schemaVersion: 1,
+      sessionId: "sess_fin_09",
+      title: "贵州茅台研究报告",
+      markdown: "营收稳步增长 [ev_f0900001]，DCF 估值给出安全边际 [ev_d0900001]。",
+      frozenEvidence: [finEv, dcfEv],
+      audit: {
+        validCitations: ["ev_f0900001", "ev_d0900001"],
+        missingCitations: [],
+        unusedEvidenceIds: [],
+      },
+      researchOverview: {
+        version: 1,
+        verdict: {
+          rating: "buy",
+          summary: "核心品牌壁垒稳固",
+          evidenceIds: ["ev_f0900001"],
+        },
+      },
+    };
+
+    const wrapper = mountReportWithDrawer(bundle);
+    mountedWrappers.push(wrapper);
+
+    expect(wrapper.find('[data-testid="report-panel-overview"]').exists()).toBe(true);
+    const chart = wrapper.get('[data-testid="financial-trend-chart"]');
+    expect(chart.text()).toContain("600519.SH");
+    expect(chart.text()).toContain("CNY");
+    expect(wrapper.find('[data-testid="quant-summary-panel"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="quant-dcf-card"]').exists()).toBe(true);
+
+    await chart.get('[data-testid="overview-reference-1"]').trigger("click");
+    await nextTick();
+    const drawer = document.body.querySelector('[data-testid="citation-drawer"]');
+    expect(drawer).not.toBeNull();
+    expect(drawer?.querySelector('[data-testid="citation-evidence-id"]')?.textContent).toContain(
+      "ev_f0900001",
+    );
+
+    // Unstructured fallback view also renders FinancialTrendChart when view.valid is true
+    const fallbackWrapper = mount(ReportReader, {
+      props: {
+        bundle: { ...bundle, researchOverview: undefined },
+        ticker: "600519.SH",
+      },
+    });
+    mountedWrappers.push(fallbackWrapper);
+    expect(fallbackWrapper.find('[data-testid="report-view-tabs"]').exists()).toBe(false);
+    expect(fallbackWrapper.find('[data-testid="financial-trend-chart"]').exists()).toBe(true);
+  });
+
+  it("FIN-12: gates FinancialTrendChart on plan/missingCitations and bridges unused financial evidence to CitationDrawer", async () => {
+    const finEv = makeEvidence({
+      evidenceId: "ev_f1200001",
+      sessionId: "sess_fin_12",
+      kind: "data",
+      source: "eastmoney:fundamentals",
+      title: "AAPL 财务摘要",
+      rawPayload: {
+        market: "a_share",
+        ticker: "AAPL",
+        name: "Apple Inc.",
+        reportingCurrency: "USD",
+        periods: [
+          {
+            reportDate: "2023-12-31",
+            reportType: "2023年报",
+            revenue: 383_000_000_000,
+            netProfit: 97_000_000_000,
+          },
+          {
+            reportDate: "2024-12-31",
+            reportType: "2024年报",
+            revenue: 391_000_000_000,
+            netProfit: 100_000_000_000,
+          },
+        ],
+      },
+    });
+    const otherDataEv = makeEvidence({
+      evidenceId: "ev_d1200002",
+      sessionId: "sess_fin_12",
+      kind: "data",
+      source: "yahoo:quote",
+      title: "AAPL 行情快照",
+    });
+
+    const validBaseBundle: ReportBundle = {
+      schemaVersion: 1,
+      sessionId: "sess_fin_12",
+      title: "AAPL 分析",
+      markdown: "参考财报 [ev_f1200001]。",
+      frozenEvidence: [finEv],
+      audit: {
+        validCitations: ["ev_f1200001"],
+        missingCitations: [],
+        unusedEvidenceIds: [],
+      },
+      researchOverview: {
+        version: 1,
+        verdict: {
+          rating: "hold",
+          summary: "基本面稳健",
+          evidenceIds: ["ev_f1200001"],
+        },
+      },
+    };
+
+    // 1. plan: true hides FinancialTrendChart
+    const planWrapper = mount(ReportReader, {
+      props: { bundle: validBaseBundle, ticker: "AAPL", plan: true },
+    });
+    mountedWrappers.push(planWrapper);
+    expect(planWrapper.find('[data-testid="financial-trend-chart"]').exists()).toBe(false);
+
+    // 2. dangling citation in markdown hides FinancialTrendChart
+    const danglingWrapper = mount(ReportReader, {
+      props: {
+        bundle: {
+          ...validBaseBundle,
+          markdown: "参考财报 [ev_f1200001] 与悬空引用 [ev_deadbeef]。",
+        },
+        ticker: "AAPL",
+      },
+    });
+    mountedWrappers.push(danglingWrapper);
+    expect(danglingWrapper.find('[data-testid="financial-trend-chart"]').exists()).toBe(false);
+
+    // 3. missingCitations in bundle.audit hides FinancialTrendChart
+    const auditMissingWrapper = mount(ReportReader, {
+      props: {
+        bundle: {
+          ...validBaseBundle,
+          audit: {
+            validCitations: ["ev_f1200001"],
+            missingCitations: ["ev_e1200001"],
+            unusedEvidenceIds: [],
+          },
+        },
+        ticker: "AAPL",
+      },
+    });
+    mountedWrappers.push(auditMissingWrapper);
+    expect(auditMissingWrapper.find('[data-testid="financial-trend-chart"]').exists()).toBe(false);
+
+    // 4. Unused same-session financial evidence matching requestedTicker emits selectUnusedEvidence -> opens CitationDrawer
+    const unusedFinBundle: ReportBundle = {
+      schemaVersion: 1,
+      sessionId: "sess_fin_12",
+      title: "AAPL 概览",
+      markdown: "参考行情 [ev_d1200002]。",
+      frozenEvidence: [otherDataEv, finEv],
+      audit: {
+        validCitations: ["ev_d1200002"],
+        missingCitations: [],
+        unusedEvidenceIds: ["ev_f1200001"],
+      },
+      researchOverview: {
+        version: 1,
+        verdict: {
+          rating: "hold",
+          summary: "观察业绩趋势",
+          evidenceIds: ["ev_d1200002"],
+        },
+      },
+    };
+    const unusedWrapper = mountReportWithDrawer(unusedFinBundle);
+    mountedWrappers.push(unusedWrapper);
+
+    const unusedBtn = unusedWrapper.get('[data-testid="financial-unused-evidence-AAPL"]');
+    await unusedBtn.trigger("click");
+    await nextTick();
+    const drawer = document.body.querySelector('[data-testid="citation-drawer"]');
+    expect(drawer).not.toBeNull();
+    expect(drawer?.querySelector('[data-testid="citation-evidence-id"]')?.textContent).toContain(
+      "ev_f1200001",
+    );
+  });
 });
