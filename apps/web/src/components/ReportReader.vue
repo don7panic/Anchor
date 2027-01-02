@@ -2,6 +2,7 @@
 import AnalystsOverview from "@/components/AnalystsOverview.vue";
 import BullBearDebate from "@/components/BullBearDebate.vue";
 import ExecutiveVerdictCard from "@/components/ExecutiveVerdictCard.vue";
+import FinancialTrendChart from "@/components/FinancialTrendChart.vue";
 import QuantSummaryPanel from "@/components/QuantSummaryPanel.vue";
 import ReportReferences, {
   localizeEvidenceTitle,
@@ -14,6 +15,7 @@ import Alert from "@/components/ui/Alert.vue";
 import Badge from "@/components/ui/Badge.vue";
 import Button from "@/components/ui/Button.vue";
 import type { SpecialistActivityState } from "@/composables/useBridgeClient";
+import { extractFinancialSeries } from "@/utils/adapters/financial-series";
 import { researchReportView } from "@/utils/adapters/research-report";
 import {
   type ReportExportMeta,
@@ -145,6 +147,14 @@ const view = computed(() =>
     },
     audit.value,
   ),
+);
+const financialSeriesList = computed(() =>
+  view.value.valid
+    ? extractFinancialSeries(props.bundle, {
+        requestedTicker: view.value.requestedTicker,
+        citedIds: new Set(view.value.sources.map((source) => source.evidenceId)),
+      })
+    : [],
 );
 const tabIdPrefix = useId();
 const overviewTabId = `${tabIdPrefix}-tab-overview`;
@@ -489,6 +499,16 @@ const displayModelName = computed(() => {
         >
           <ExecutiveVerdictCard v-if="view.hasVerdict" id="section-verdict" :verdict="view.verdict" :sources="view.sources" @select-citation="handleSourceClick" />
           <TickerHeader v-if="!plan && view.markets.length" id="section-market" :markets="view.markets" :single-symbol="view.singleSymbol" :requested-ticker="view.requestedTicker" :sources="view.sources" @select-citation="handleSourceClick" />
+          <FinancialTrendChart
+            v-if="view.valid && financialSeriesList.length"
+            id="section-financials"
+            :series-list="financialSeriesList"
+            :sources="view.sources"
+            :evidence="bundle.frozenEvidence"
+            :valid="view.valid"
+            @select-citation="handleSourceClick"
+            @select-unused-evidence="emit('selectUnusedEvidence', $event)"
+          />
           <QuantSummaryPanel v-if="!plan" :evidence="bundle.frozenEvidence" :sources="view.sources" @select-citation="handleSourceClick" />
           <AnalystsOverview v-if="view.hasAnalysts" id="section-analysts" :dimensions="view.dimensions" :specialists="view.specialists" :sources="view.sources" @select-citation="handleSourceClick" @open-report="openReport" />
           <BullBearDebate v-if="view.hasDebate" id="section-debate" :debate="view.debate" :sources="view.sources" @select-citation="handleSourceClick" />
@@ -535,6 +555,16 @@ const displayModelName = computed(() => {
         </section>
 
         <TickerHeader v-if="!plan && view.markets.length" id="section-market" :markets="view.markets" :single-symbol="view.singleSymbol" :requested-ticker="view.requestedTicker" :sources="view.sources" @select-citation="handleSourceClick" />
+        <FinancialTrendChart
+          v-if="view.valid && financialSeriesList.length"
+          id="section-financials"
+          :series-list="financialSeriesList"
+          :sources="view.sources"
+          :evidence="bundle.frozenEvidence"
+          :valid="view.valid"
+          @select-citation="handleSourceClick"
+          @select-unused-evidence="emit('selectUnusedEvidence', $event)"
+        />
         <QuantSummaryPanel v-if="!plan" :evidence="bundle.frozenEvidence" :sources="view.sources" @select-citation="handleSourceClick" />
         <div class="space-y-6">
           <ResearchMarkdown
