@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { dcfOf as sharedDcfOf, waccOf as sharedWaccOf } from "@anchor/shared";
 import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import { LEAST, relativeOf, riskOf } from "../src/mcp/compute/risk.js";
@@ -240,6 +241,63 @@ describe("compute/valuation", () => {
         net_debt: 0,
       }),
     ).toHaveProperty("error");
+  });
+
+  it("DCF-01: exports dcfOf and waccOf from @anchor/shared identically to bridge re-export", () => {
+    expect(sharedDcfOf).toBe(dcfOf);
+    expect(sharedWaccOf).toBe(waccOf);
+
+    const dcfInputs = {
+      flows: [100, 110, 121],
+      terminal_growth_pct: 3,
+      discount_pct: 10,
+      net_debt: 200,
+      shares: 100,
+      market_cap: 1500,
+      grid: {
+        discount_pcts: [9, 10],
+        growth_pcts: [2, 3],
+      },
+    };
+    const fromShared = sharedDcfOf(dcfInputs);
+    const fromBridge = dcfOf(dcfInputs);
+    expect(fromShared).toEqual(fromBridge);
+    expect("error" in fromShared).toBe(false);
+    if ("error" in fromShared) return;
+    expect(fromShared.enterprise_value).toBe(1610);
+    expect(fromShared.equity_value).toBe(1410);
+    expect(fromShared.per_share).toBe(14.1);
+    expect(fromShared.grid?.equity_values).toEqual([
+      [1439, 1682],
+      [1232, 1410],
+    ]);
+  });
+
+  it("DCF-02: enforces boundary guardrails on @anchor/shared dcfOf without NaN/Infinity", () => {
+    const lowDiscount = sharedDcfOf({
+      flows: [100, 110],
+      discount_pct: 0.5,
+      terminal_growth_pct: 0.2,
+      net_debt: 0,
+    });
+    expect("error" in lowDiscount && typeof lowDiscount.error === "string").toBe(true);
+
+    const equalRates = sharedDcfOf({
+      flows: [100, 110],
+      discount_pct: 8,
+      terminal_growth_pct: 8,
+      net_debt: 0,
+    });
+    expect("error" in equalRates && typeof equalRates.error === "string").toBe(true);
+
+    const nonPositiveBase = sharedDcfOf({
+      base: -10,
+      stages: [{ years: 3, growth_pct: 5 }],
+      discount_pct: 9,
+      terminal_growth_pct: 2.5,
+      net_debt: 0,
+    });
+    expect("error" in nonPositiveBase && typeof nonPositiveBase.error === "string").toBe(true);
   });
 });
 

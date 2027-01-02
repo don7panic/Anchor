@@ -189,6 +189,58 @@ describe("quant_* compute-tools execution & Pre-validation resolveReferences", (
     expect(typeof waccRes.computed.wacc_pct).toBe("number");
   });
 
+  it("DCF-03: exposes validated DCF input parameters in executeQuantDcf computed payload", async () => {
+    const stages = [
+      { years: 3, growth_pct: 8 },
+      { years: 2, growth_pct: 5 },
+    ];
+    const execution = await executeQuantTool(
+      "quant_dcf",
+      {
+        base: 1000,
+        stages,
+        discount_pct: 9.5,
+        terminal_growth_pct: 2.5,
+        net_debt: -200,
+        shares: 100,
+        market_cap: 15000,
+        mid_year: true,
+      },
+      source,
+    );
+    expect(execution.ok).toBe(true);
+    if (!execution.ok) return;
+    expect(execution.source).toBe("quant:dcf");
+    expect(execution.computed).toMatchObject({
+      base: 1000,
+      stages,
+      discount_pct: 9.5,
+      terminal_growth_pct: 2.5,
+      net_debt: -200,
+      shares: 100,
+      market_cap: 15000,
+      mid_year: true,
+    });
+
+    const defaultMidYear = await executeQuantTool(
+      "quant_dcf",
+      {
+        flows: [100, 110, 121],
+        discount_pct: 10,
+        terminal_growth_pct: 3,
+        net_debt: 200,
+      },
+      source,
+    );
+    expect(defaultMidYear.ok).toBe(true);
+    if (!defaultMidYear.ok) return;
+    expect(defaultMidYear.computed.mid_year).toBe(false);
+    expect(defaultMidYear.computed).not.toHaveProperty("shares");
+    expect(defaultMidYear.computed).not.toHaveProperty("market_cap");
+    expect(defaultMidYear.computed).not.toHaveProperty("base");
+    expect(defaultMidYear.computed).not.toHaveProperty("stages");
+  });
+
   it("executes quant_risk (single + benchmark relative) with references", async () => {
     const single = await executeQuantTool(
       "quant_risk",
